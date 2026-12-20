@@ -1617,7 +1617,7 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     #[test]
     fn url_解析各种形态() {
@@ -1915,24 +1915,14 @@ mod tests {
         addr
     }
 
-    /// 选一个本机可绑定的黑洞 IPv4 地址。Linux/Windows 用回环别名
-    /// 127.0.0.2；macOS 默认 lo0 只有 127.0.0.1，退回出站网卡的本机地址。
+    /// Linux/Windows 整个 127/8 可绑定，用 127.0.0.2 做本机黑洞；macOS 默认
+    /// lo0 只有 127.0.0.1，无法绑定别名。
     async fn blackhole_ipv4() -> Option<Ipv4Addr> {
         let alias = Ipv4Addr::new(127, 0, 0, 2);
         if tokio::net::TcpListener::bind((alias, 0)).await.is_ok() {
             return Some(alias);
         }
-        let probe = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-            .await
-            .ok()?;
-        probe
-            .connect((Ipv4Addr::new(192, 0, 2, 1), 80))
-            .await
-            .ok()?;
-        match probe.local_addr().ok()?.ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
-            _ => None,
-        }
+        None
     }
 
     /// 在 `ip:port` 上造一个**真黑洞** TCP 监听：`listen(0)` 的 accept 队列
@@ -1954,13 +1944,19 @@ mod tests {
     /// 现在 250ms 错峰后必须连上第二个地址并拿到 HTTP 响应。
     #[tokio::test]
     async fn blackhole_first_address_falls_back_to_live_second() {
-        let Some(blocked_ip) = blackhole_ipv4().await else {
-            eprintln!("skip: 本机没有可用于黑洞监听的非回环 IPv4 地址");
-            return;
-        };
         let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = live_listener.local_addr().unwrap().port();
-        let (bh_listener, _filler) = blackhole_listener(blocked_ip, port).await;
+        // 没有回环别名时（macOS）改用 TEST-NET-1 不可路由地址模拟黑洞：
+        // 本机网卡地址上的 listen(0) 在 macOS 上仍可能完成握手，不会触发
+        // Happy Eyeballs 的“首地址超时后回退”，因此不能拿它当黑洞。
+        let blocked_ip = blackhole_ipv4()
+            .await
+            .unwrap_or(Ipv4Addr::new(192, 0, 2, 1));
+        let local_blackhole = if blocked_ip == Ipv4Addr::new(127, 0, 0, 2) {
+            Some(blackhole_listener(blocked_ip, port).await)
+        } else {
+            None
+        };
         let dns = spawn_mock_dns_a(&[blocked_ip, Ipv4Addr::LOCALHOST]).await;
 
         let server = tokio::spawn(async move {
@@ -1990,7 +1986,7 @@ mod tests {
             "首地址黑洞不能拖满 3 秒请求超时（实际 {elapsed:?}）"
         );
         server.await.unwrap();
-        drop(bh_listener);
+        drop(local_blackhole);
     }
 
     /// 全是黑洞时整组共享同一个 deadline：必须按剩余预算返回超时，而不是
