@@ -303,7 +303,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-Linux で自動テスト 2810 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+Linux で自動テスト 2812 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -879,7 +879,7 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2810 通過 / 0 失敗 / 13 ignored（Linux）
+cargo test --workspace                                  # 2812 通過 / 0 失敗 / 13 ignored（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
