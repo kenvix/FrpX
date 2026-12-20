@@ -561,6 +561,10 @@ criteria = "safe-to-deploy"
 version = "0.7.17"
 criteria = "safe-to-deploy"
 
+[[exemptions.ipnetwork]]
+version = "0.20.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.is_terminal_polyfill]]
 version = "1.70.2"
 criteria = "safe-to-deploy"
@@ -615,6 +619,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.matchers]]
 version = "0.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.maxminddb]]
+version = "0.24.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.md-5]]
