@@ -1351,13 +1351,6 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
-        // Linux/Windows 整个 127/8 可用；macOS 默认只配置 127.0.0.1，回环别名
-        // 可能绑定失败，此时退回本机回环地址仍能验证 proxyURL 不解析目标主机名。
-        let local_ip = if tokio::net::TcpListener::bind("127.0.0.2:0").await.is_ok() {
-            "127.0.0.2"
-        } else {
-            "127.0.0.1"
-        };
         let proxy_task = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -1624,6 +1617,13 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
+        // Linux/Windows 整个 127/8 可用；macOS 默认只配置 127.0.0.1，回环别名
+        // 可能绑定失败，此时退回本机回环地址仍能验证 proxyURL 不解析目标主机名。
+        let local_ip = if tokio::net::TcpListener::bind("127.0.0.2:0").await.is_ok() {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
         let seen_peer = Arc::new(std::sync::Mutex::new(None));
         let seen_peer2 = seen_peer.clone();
         let proxy_task = tokio::spawn(async move {
