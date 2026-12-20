@@ -49,7 +49,7 @@ impl VisitorEntry {
     /// 这正是本轮的成因。现在**没有只比内容的入口**：想校验签名就必须
     /// 提供时间窗口（`skew = 0` 是显式的"我要关掉它"，不是默认值）。
     pub fn check_sign(&self, sign_key: &str, timestamp: i64, skew: u64) -> bool {
-        nfrp_common::security::verify_shared_secret_proof(
+        frpx_common::security::verify_shared_secret_proof(
             &self.secret_key,
             sign_key,
             timestamp,
@@ -95,9 +95,9 @@ impl VisitorEntry {
     /// 会话）；OIDC 的空 `sub` 是服务端验签后的结果，不是客户端自报的
     /// `Login.user`。所以这里的空串是"已认证但无租户标识"，`"*"` 放行安全。
     ///
-    /// 判据集中在 [`nfrp_common::security::allow_users_permits`]。
+    /// 判据集中在 [`frpx_common::security::allow_users_permits`]。
     pub fn check_user(&self, visitor_user: &str) -> bool {
-        nfrp_common::security::allow_users_permits(
+        frpx_common::security::allow_users_permits(
             &self.allow_users,
             &self.provider_user,
             visitor_user,
@@ -146,27 +146,27 @@ impl VisitorTable {
             .cloned()
     }
 
-    /// 按**访客实际使用的线上名**查记录，兼容官方 frpc / NFRP OIDC 混用的命名。
+    /// 按**访客实际使用的线上名**查记录，兼容官方 frpc / FrpX OIDC 混用的命名。
     ///
     /// 官方 frpc 的 visitor 只按自己配置的顶层 `user` 拼 `{user}.{name}`（OIDC
-    /// 下常为空 ⇒ `name`）；NFRP OIDC 客户端按服务端回显的 sub 拼 `{sub}.{name}`。
-    /// 同一 NFRP 服务端上两种客户端可能混用，而 provider 的注册名由它自己的
-    /// 客户端类型决定。先精确查；再尝试剥掉访客自己的前缀（NFRP visitor →
+    /// 下常为空 ⇒ `name`）；FrpX OIDC 客户端按服务端回显的 sub 拼 `{sub}.{name}`。
+    /// 同一 FrpX 服务端上两种客户端可能混用，而 provider 的注册名由它自己的
+    /// 客户端类型决定。先精确查；再尝试剥掉访客自己的前缀（FrpX visitor →
     /// 官方 provider 的 `name`）与补上访客自己的前缀（官方 visitor → 同 sub 的
-    /// NFRP provider 的 `{sub}.{name}`）。不跨 user 猜测；`allow_users` 校验仍
+    /// FrpX provider 的 `{sub}.{name}`）。不跨 user 猜测；`allow_users` 校验仍
     /// 由调用方按找到的条目执行。
     pub fn get_for_visitor(&self, visitor_user: &str, name: &str) -> Option<Arc<VisitorEntry>> {
         if let Some(e) = self.get(name) {
             return Some(e);
         }
-        let stripped = nfrp_common::util::strip_user_prefix(visitor_user, name);
+        let stripped = frpx_common::util::strip_user_prefix(visitor_user, name);
         if stripped != name {
             if let Some(e) = self.get(stripped) {
                 return Some(e);
             }
         }
         if !visitor_user.is_empty() {
-            let prefixed = nfrp_common::util::add_user_prefix(visitor_user, name);
+            let prefixed = frpx_common::util::add_user_prefix(visitor_user, name);
             if prefixed != name {
                 if let Some(e) = self.get(&prefixed) {
                     return Some(e);
@@ -379,10 +379,10 @@ mod tests {
         assert!(t.get("b.s").is_some(), "别人的不该被清掉");
     }
 
-    /// Round 29：同一 NFRP OIDC 服务端上，官方 frpc 与 NFRP 客户端混用时
+    /// Round 29：同一 FrpX OIDC 服务端上，官方 frpc 与 FrpX 客户端混用时
     /// visitor 的线上名有两种（`name` / `{sub}.name`）；按访客身份兼容查找。
     #[test]
-    fn get_for_visitor_兼容官方与_nfrp_oidc_线上名() {
+    fn get_for_visitor_兼容官方与_frpx_oidc_线上名() {
         let c = dummy_client("run-wire-compat");
         // provider 是官方 OIDC 客户端：注册无前缀 `echo`。
         let official_provider = VisitorTable::default();
@@ -393,12 +393,12 @@ mod tests {
             .is_some());
         assert!(official_provider.get_for_visitor("", "echo").is_some());
 
-        // provider 是 NFRP OIDC 客户端：注册 `{sub}.echo`。
-        let nfrp_provider = VisitorTable::default();
-        nfrp_provider.register(entry("sub.echo", &c)).unwrap();
-        assert!(nfrp_provider.get_for_visitor("sub", "sub.echo").is_some());
-        assert!(nfrp_provider.get_for_visitor("sub", "echo").is_some());
+        // provider 是 FrpX OIDC 客户端：注册 `{sub}.echo`。
+        let frpx_provider = VisitorTable::default();
+        frpx_provider.register(entry("sub.echo", &c)).unwrap();
+        assert!(frpx_provider.get_for_visitor("sub", "sub.echo").is_some());
+        assert!(frpx_provider.get_for_visitor("sub", "echo").is_some());
         // 访客与 provider 的 sub 不同：不能凭空猜中。
-        assert!(nfrp_provider.get_for_visitor("other", "echo").is_none());
+        assert!(frpx_provider.get_for_visitor("other", "echo").is_none());
     }
 }

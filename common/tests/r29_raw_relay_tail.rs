@@ -20,11 +20,11 @@
 
 use std::time::Duration;
 
-use nfrp_common::frp::{
+use frpx_common::frp::{
     stream::BoxStream,
     tls::{self, ClientTlsOptions},
 };
-use nfrp_common::util::relay_between;
+use frpx_common::util::relay_between;
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
 /// 尾部的字节数随 TLS 记录 / 内核缓冲大小浮动；1 MiB 留足余量。

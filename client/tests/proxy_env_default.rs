@@ -2,7 +2,7 @@
 //! 回落到环境变量 `http_proxy`（`util.EmptyOr(c.ProxyURL, os.Getenv("http_proxy"))`）。
 //! 放在独立测试二进制里，避免进程级环境变量影响其它测试。
 
-use nfrp_common::config::parse_client_toml;
+use frpx_common::config::parse_client_toml;
 
 #[test]
 fn proxy_url_defaults_to_http_proxy_env_and_explicit_value_wins() {

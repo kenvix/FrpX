@@ -139,9 +139,9 @@ impl<'de> Deserialize<'de> for PortSpec {
                 // * 缺失字段按 Go 零值 0 处理（`{}` = Start=End=Single=0）；
                 // * `single > 0` 优先于 start/end（`{start=1,end=2,single=8443}` 只放行 8443）；
                 // * **不校验 start <= end**：官方 verify 接受 `start > end`，运行时该
-                //   项一个端口都不放行（for 条件一开始就为假）；NFRP 用 start<=port<=end
+                //   项一个端口都不放行（for 条件一开始就为假）；FrpX 用 start<=port<=end
                 //   的 `contains` 同样得到空集。以前这里直接报"区间反了"。
-                // * 只写 `start` 缺 `end` → End=0 → 官方一个端口都不放行（以前 NFRP
+                // * 只写 `start` 缺 `end` → End=0 → 官方一个端口都不放行（以前 FrpX
                 //   把它当单端口；现在按官方语义保留 `start..0` 空区间）。
                 let (single, start, end) =
                     (single.unwrap_or(0), start.unwrap_or(0), end.unwrap_or(0));

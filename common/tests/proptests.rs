@@ -8,9 +8,9 @@
 //! 3. CIDR 规则一旦解析成功，必须命中它自己的网络地址，且不得跨地址族匹配。
 
 use bytes::BytesMut;
-use nfrp_common::protocol::{ControlCodec, ControlMessage};
-use nfrp_common::proxy_protocol;
-use nfrp_common::security::Cidr;
+use frpx_common::protocol::{ControlCodec, ControlMessage};
+use frpx_common::proxy_protocol;
+use frpx_common::security::Cidr;
 use proptest::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio_util::codec::{Decoder, Encoder};

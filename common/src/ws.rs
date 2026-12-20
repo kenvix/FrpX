@@ -69,7 +69,7 @@ impl WebSocketConfig {
     /// 服务端嗅探 WebSocket 升级请求所需的请求行前缀：`GET ` + [`Self::effective_path`]。
     ///
     /// 官方 frps 只用固定前缀 `GET /~!frp`（`server/service.go` 的
-    /// `websocketPrefix`）；NFRP 把 `[transport.websocket] path` 暴露成可配置项，
+    /// `websocketPrefix`）；FrpX 把 `[transport.websocket] path` 暴露成可配置项，
     /// 所以主端口 mux 分类与首字节嗅探必须用同一份 [`Self::effective_path`]，
     /// 而不是写死默认路径 —— 否则自定义路径永远到不了 [`accept`]。
     ///
@@ -2446,7 +2446,7 @@ mod tests {
     }
 
     /// > [`MAX_FRAME`]（16 MiB）的一整块输入必须被拆成多个 ≤ [`WRITE_CHUNK`]
-    /// 的合法 WebSocket 帧；旧实现会合成一个 16 MiB+ 的单帧，NFRP 服务端按
+    /// 的合法 WebSocket 帧；旧实现会合成一个 16 MiB+ 的单帧，FrpX 服务端按
     /// `MAX_FRAME` 直接拒收（x01-outbox 的第二个后果）。
     #[tokio::test]
     async fn oversized_write_is_split_into_frames_below_max_frame() {

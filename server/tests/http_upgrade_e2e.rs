@@ -11,7 +11,7 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
@@ -22,7 +22,7 @@ use nfrp_common::{
     security::Credential,
     util, ws,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -71,12 +71,12 @@ async fn open_upgrade_stream(
     port: u16,
     tls: bool,
     cfg: &HttpUpgradeConfig,
-) -> anyhow::Result<nfrp_common::frp::stream::BoxStream> {
+) -> anyhow::Result<frpx_common::frp::stream::BoxStream> {
     let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
-    let stream: nfrp_common::frp::stream::BoxStream = if tls {
-        nfrp_common::frp::tls::connect_client(
+    let stream: frpx_common::frp::stream::BoxStream = if tls {
+        frpx_common::frp::tls::connect_client(
             Box::pin(tcp),
-            &nfrp_common::frp::tls::ClientTlsOptions {
+            &frpx_common::frp::tls::ClientTlsOptions {
                 enable: true,
                 server_name: "127.0.0.1",
                 disable_custom_first_byte: true,
@@ -276,7 +276,7 @@ async fn http_upgrade_control_and_proxy_echo_through_real_server() {
             tcp_mux: false,
             transport_protocol: case.protocol.into(),
             vhost_http_port: case.http_mux.then_some(port),
-            websocket: nfrp_common::ws::WebSocketConfig {
+            websocket: frpx_common::ws::WebSocketConfig {
                 path: case.ws_path.into(),
                 ..Default::default()
             },

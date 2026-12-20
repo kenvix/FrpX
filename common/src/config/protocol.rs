@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 ///   无魔术字，`[类型字节][i64 长度][JSON]`，登录后套 AES-128-CFB。
 ///   樱花这类第三方 frps 分支基本只认它。
 /// * `frp-v2`    —— v0.70 引入的新协议，魔术字 + Hello 协商 + AEAD 帧流。
-///   需要服务端也显式启用（官方 frps 会按魔术字自动识别，nfrp-server 同理）。
-/// * `nfrp` 为保留的协议名称，当前版本不支持。
+///   需要服务端也显式启用（官方 frps 会按魔术字自动识别，frpx-server 同理）。
+/// * `frpx` 为保留的协议名称，当前版本不支持。
 ///
 /// 想写哪种都行：`"v1"` / `"v2"` / `"frp-v1"` / `"frp-v2"` 都认，
 /// 也可以直接照抄 frp 配置里的 `[transport] wireProtocol = "v2"`。
@@ -25,7 +25,7 @@ pub enum Protocol {
     #[default]
     FrpV1,
     FrpV2,
-    NFrp,
+    FrpX,
 }
 
 impl Protocol {
@@ -33,16 +33,16 @@ impl Protocol {
         match self {
             Protocol::FrpV1 => "frp-v1",
             Protocol::FrpV2 => "frp-v2",
-            Protocol::NFrp => "nfrp",
+            Protocol::FrpX => "frpx",
         }
     }
 
-    /// 对应的 frp 线协议版本；`nfrp` 自研协议没有对应版本。
+    /// 对应的 frp 线协议版本；`frpx` 自研协议没有对应版本。
     pub fn wire_version(&self) -> Option<crate::frp::WireVersion> {
         match self {
             Protocol::FrpV1 => Some(crate::frp::WireVersion::V1),
             Protocol::FrpV2 => Some(crate::frp::WireVersion::V2),
-            Protocol::NFrp => None,
+            Protocol::FrpX => None,
         }
     }
 }
@@ -60,9 +60,9 @@ impl std::str::FromStr for Protocol {
             // 照抄 frp 的 `wireProtocol = "v1"` 也认；空值按官方 EmptyOr 的语义落到 v1
             "" | "v1" | "frp-v1" | "frpv1" | "frp" => Ok(Protocol::FrpV1),
             "v2" | "frp-v2" | "frpv2" => Ok(Protocol::FrpV2),
-            "nfrp" | "native" => Ok(Protocol::NFrp),
+            "frpx" | "native" => Ok(Protocol::FrpX),
             other => Err(format!(
-                "未知协议 {other}，可选：frp-v1（默认）/ frp-v2 / nfrp"
+                "未知协议 {other}，可选：frp-v1（默认）/ frp-v2 / frpx"
             )),
         }
     }

@@ -1,8 +1,8 @@
-# NFRP local patch: rustls 0.23.46
+# FrpX local patch: rustls 0.23.46
 
 This directory is an unmodified copy of the `rustls` 0.23.46 crate (the
 version pinned by `Cargo.lock` at HEAD) except for one match arm in
-`src/server/hs.rs` (search for `NFRP-PATCH`). The same hunk applies to the
+`src/server/hs.rs` (search for `FRPX-PATCH`). The same hunk applies to the
 0.23.49 patch release.
 
 ## Why
@@ -23,10 +23,10 @@ official `frps` and by an official provider) accepts and ignores the malformed
 SNI instead, which is why official↔official xtcp QUIC works.
 
 Result before the patch: an official frpc xtcp visitor could not complete the
-QUIC handshake against an NFRP provider (`CRYPTO_ERROR 0x12f ... peer
+QUIC handshake against an FrpX provider (`CRYPTO_ERROR 0x12f ... peer
 misbehaved: ServerNameMustContainOneHostName`), even though UDP hole punching
 itself succeeded. That is the `ONO` / `NNO` mixed matrix (official visitor,
-NFRP provider).
+FrpX provider).
 
 ## Change
 
@@ -43,7 +43,7 @@ NFRP provider).
 ```
 
 i.e. treat a malformed SNI exactly like the already-lenient IP-literal SNI
-case: the handshake proceeds as if no SNI was sent. NFRP always serves a
+case: the handshake proceeds as if no SNI was sent. FrpX always serves a
 single self-signed certificate and never selects a certificate by SNI, and
 the client does not verify the certificate (`InsecureSkipVerify`), so ignoring
 this value has no security or routing effect.
@@ -60,7 +60,7 @@ backport of the same "ignore invalid SNI" behavior.
   registry cache during the audit)
 - Files copied unchanged except `src/server/hs.rs`: `Cargo.toml`,
   `Cargo.toml.orig`, `build.rs`, `src/`, `README.md`, `LICENSE-*`.
-- The only functional change is the `NFRP-PATCH` hunk; `cargo` wires it in via
+- The only functional change is the `FRPX-PATCH` hunk; `cargo` wires it in via
   `[patch.crates-io] rustls = { path = "third_party/rustls" }` at the root.
 
 When upstream rustls 0.24 (with `InvalidSniPolicy::IgnoreAll`) becomes usable

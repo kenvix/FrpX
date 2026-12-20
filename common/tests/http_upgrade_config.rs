@@ -1,16 +1,16 @@
 //! HTTP Upgrade 配置解析回归：`[transport.httpUpgrade]`（camel/underscore）、
 //! 协议别名、默认值与非法值校验。
 
-use nfrp_common::{
+use frpx_common::{
     config::{parse_client_toml, parse_server_toml, ClientConfig, ServerConfig},
     http_upgrade::{HttpUpgradeConfig, FRP_HTTP_UPGRADE_PATH},
 };
 
-fn client_with(extra: &str) -> nfrp_common::Result<ClientConfig> {
+fn client_with(extra: &str) -> frpx_common::Result<ClientConfig> {
     parse_client_toml(&format!("serverAddr = \"127.0.0.1\"\n{extra}\n"))
 }
 
-fn server_with(extra: &str) -> nfrp_common::Result<ServerConfig> {
+fn server_with(extra: &str) -> frpx_common::Result<ServerConfig> {
     parse_server_toml(&format!("bindPort = 7000\n{extra}\n"))
 }
 

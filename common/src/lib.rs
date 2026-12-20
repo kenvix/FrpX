@@ -1,4 +1,4 @@
-//! `nfrp-common`：服务端与客户端共享的公共库。
+//! `frpx-common`：服务端与客户端共享的公共库。
 //!
 //! 包含八部分：
 //! - [`protocol`]：FrpX 原生线协议（4 字节大端长度前缀 + JSON）；
@@ -12,14 +12,14 @@
 //!
 //! 本 crate 不含任何平台特定代码，Windows / Linux 行为一致。
 //!
-//! # 作为库使用（不跑 nfrp 的二进制）
+//! # 作为库使用（不跑 frpx 的二进制）
 //!
-//! 整个项目是「`nfrp-server` / `nfrp-client` 两个可执行文件 + 本库」。
+//! 整个项目是「`frpx-server` / `frpx-client` 两个可执行文件 + 本库」。
 //! **只想用协议 / 配置 / 加密，不想跑穿透服务**时，直接依赖本 crate 即可：
 //!
 //! ```toml
 //! [dependencies]
-//! nfrp-common = "0.6"
+//! frpx-common = "0.6"
 //! ```
 //!
 //! ## 你大概想要哪一块
@@ -42,7 +42,7 @@
 //!   `bindPort` 不同 —— 后者由 [`frp_config`] 那一层负责兼容。
 //!
 //! ```
-//! use nfrp_common::config::ServerConfig;
+//! use frpx_common::config::ServerConfig;
 //!
 //! let cfg: ServerConfig = toml::from_str(r#"
 //!     bind_port = 7000
@@ -58,7 +58,7 @@
 //! ## 示例：v1 控制通道的密钥派生（与官方 frp 字节级一致）
 //!
 //! ```
-//! use nfrp_common::frp::v1::derive_key;
+//! use frpx_common::frp::v1::derive_key;
 //!
 //! let key = derive_key(b"my-token");
 //! assert_eq!(key.len(), 16); // AES-128
@@ -97,7 +97,7 @@ pub mod httpc;
 /// 可选的 Linux io_uring 原始 TCP 中继后端（feature `io-uring`；默认关闭）。
 ///
 /// 未开 feature 时只有开关解析/计数等纯逻辑，不引入任何 Linux 专属依赖；
-/// 打开 feature 并在运行期设置 `NFRP_IO_URING=1|auto|require` 后，
+/// 打开 feature 并在运行期设置 `FRPX_IO_URING=1|auto|require` 后，
 /// [`util::relay_between`] 会对两端都是裸 TCP 的连接尝试 io_uring 快路径，
 /// 安装失败自动回退 epoll。详见模块文档。
 pub mod io_uring_relay;
@@ -137,7 +137,7 @@ pub mod vnet_config;
 #[cfg(feature = "vnet")]
 pub mod vnet;
 // 未编译 VirtualNet 运行时时的兼容门面：只保留配置类型与默认端口，让
-// `nfrp_common::vnet::VirtualNetConfig` 等既有路径在裁剪构建里仍然可用。
+// `frpx_common::vnet::VirtualNetConfig` 等既有路径在裁剪构建里仍然可用。
 #[cfg(not(feature = "vnet"))]
 pub mod vnet {
     pub use crate::vnet_config::{Subnet, VirtualNetConfig, DEFAULT_VNET_SERVER_PORT};

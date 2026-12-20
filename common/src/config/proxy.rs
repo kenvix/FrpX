@@ -154,7 +154,7 @@ pub struct ProxyConfig {
     ///
     /// 官方语义（`pkg/config/load.go` 的 `FilterClientConfigurers`）：`enabled = false`
     /// 的代理 / 访客在**加载期**就被摘掉，之后完全等同于"没配" —— 不注册、
-    /// 不进本地表、不进面板。nfrp 在 [`parse_client`] 里做同一件事。
+    /// 不进本地表、不进面板。frpx 在 [`parse_client`] 里做同一件事。
     ///
     /// 用 `Option<bool>` 而不是 `bool` + `serde(default = "true")`：
     /// `ProxyConfig` 有 `#[derive(Default)]`，bool 版本会让"程序内构造"与
@@ -211,7 +211,7 @@ pub struct ProxyConfig {
     ///
     /// 当前只承载 `disableAssistedAddrs`：开启后官方 NatHole 的 Prepare 不再
     /// 把本机网卡 IPv4（同监听 UDP 端口）作为 assisted address 放进
-    /// `NatHoleClient`。NFRP 私有的 RTNL 打洞没有 assisted-address 概念，
+    /// `NatHoleClient`。FrpX 私有的 RTNL 打洞没有 assisted-address 概念，
     /// 该开关在那里没有额外效果。
     #[serde(
         default,
@@ -492,7 +492,7 @@ pub struct VisitorConfig {
     /// 官方 xtcp visitor 的 `protocol`：打洞协议，只认 `kcp` / `quic`（留空 =
     /// 官方 `Complete()` 默认的 `quic`）。
     ///
-    /// NFRP 的 xtcp visitor 用它覆盖顶层的 `xtcp_transport`（NFRP 私有扩展，
+    /// FrpX 的 xtcp visitor 用它覆盖顶层的 `xtcp_transport`（FrpX 私有扩展，
     /// 同时配置 provider/visitor 两侧）；留空时沿用 `xtcp_transport`（其默认
     /// 值也是 `quic`，与官方 `Complete()` 一致）。官方
     /// `validateXTCPVisitorConfig` 会校验取值，`verify` 必须与官方一样拒绝
@@ -647,7 +647,7 @@ impl VisitorConfig {
         std::time::Duration::from_secs(secs.clamp(1, 365 * 24 * 3600) as u64)
     }
 
-    /// xtcp visitor 有效打洞协议：显式 `protocol` 优先，留空时沿用 NFRP 的
+    /// xtcp visitor 有效打洞协议：显式 `protocol` 优先，留空时沿用 FrpX 的
     /// `xtcp_transport`（默认 `quic`）。只认 `kcp`，其余值按上游默认 `quic`。
     pub fn effective_protocol<'a>(&'a self, fallback: &'a str) -> &'a str {
         let configured = self.protocol.trim();
@@ -770,7 +770,7 @@ mod visitor_fallback_tests {
         assert!(cfg.nat_traversal.disable_assisted_addrs);
         assert_eq!(cfg.effective_protocol("quic"), "kcp");
 
-        // 留空 protocol 时沿用 NFRP 顶层 xtcp_transport（默认 quic）。
+        // 留空 protocol 时沿用 FrpX 顶层 xtcp_transport（默认 quic）。
         cfg.protocol.clear();
         assert_eq!(cfg.effective_protocol("kcp"), "kcp");
         assert_eq!(cfg.effective_protocol("quic"), "quic");

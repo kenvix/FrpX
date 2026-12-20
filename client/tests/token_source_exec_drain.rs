@@ -9,7 +9,7 @@
 //! 路径：既检查耗时与日志里没有超时，也检查 helper 只执行一次
 //! （`auth.tokenSource` 在启动时一次性解析，不是每次登录重跑）。
 //!
-//! 连接阶段打的是不可达的本地端口；NFRP 对“网络未就绪”的首次登录失败会退避
+//! 连接阶段打的是不可达的本地端口；FrpX 对“网络未就绪”的首次登录失败会退避
 //! 重试，所以测试等到启动日志出现后就主动收掉客户端进程，不依赖其退出。
 
 #![cfg(any(windows, unix))]
@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// 工作区里真实构建出来的客户端二进制（Cargo 保证 build 先于测试）。
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 /// 单个管道里塞的填充字节数：256 KiB 远大于 Windows / Unix 管道缓冲区。
 const PIPE_PAD_BYTES: usize = 256 * 1024;
@@ -36,7 +36,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-token-source-drain-{tag}-{}-{nanos}",
+            "frpx-token-source-drain-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -195,12 +195,12 @@ fn run_case(tag: &str, pad_on_stderr: bool) {
     hide_window(&mut cmd);
 
     let started = Instant::now();
-    let mut child = KillOnDrop(cmd.spawn().expect("启动 nfrp-client"));
+    let mut child = KillOnDrop(cmd.spawn().expect("启动 frpx-client"));
     let mut started_up = false;
     loop {
         let out = std::fs::read_to_string(&stdout_path).unwrap_or_default();
         let err = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        if out.contains("nfrp-client 启动") {
+        if out.contains("frpx-client 启动") {
             started_up = true;
             break;
         }

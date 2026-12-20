@@ -14,7 +14,7 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
@@ -22,7 +22,7 @@ use nfrp_common::{
         WireVersion,
     },
 };
-use nfrp_server::{observability, serve_on, Registry};
+use frpx_server::{observability, serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -63,7 +63,7 @@ async fn login(port: u16, token: &str, user: &str) -> (FrpConn, String) {
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         Box::pin(stream),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "admin-api-r28",
         user,
         &metas,

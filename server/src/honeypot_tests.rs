@@ -204,7 +204,7 @@ fn honeypot_rejects_invalid_files() {
 #[test]
 fn honeypot_security_context_respects_configuration_and_live_changes() {
     use crate::guard::SecurityContext;
-    use nfrp_common::config::parse_server_toml_with_strict;
+    use frpx_common::config::parse_server_toml_with_strict;
 
     let f = Fixture::new();
     let address = ip("192.0.2.40");

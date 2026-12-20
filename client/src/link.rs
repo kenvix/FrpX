@@ -12,7 +12,7 @@
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
-use nfrp_common::{
+use frpx_common::{
     config::{is_quic, ClientConfig},
     frp::{
         self,
@@ -47,7 +47,7 @@ pub(crate) struct ServerLink {
     quic: Option<(quinn::Endpoint, quinn::Connection)>,
     /// 本次会话协商出的 UDP 报文编码（true = 二进制），工作连接要跟着用。
     pub(crate) udp_binary: std::sync::atomic::AtomicBool,
-    /// 本次会话协商出的 v1 UDP 大报文能力（`_nfrp.udp_large`，只对 v1 生效）。
+    /// 本次会话协商出的 v1 UDP 大报文能力（`_frpx.udp_large`，只对 v1 生效）。
     ///
     /// 工作连接与 SUDP visitor 新建的 `FrpConn` 必须继承它：否则对端发来的
     /// 65,507 B 二进制 UDP 帧会被本端 10,240 的入站上限拒掉。
@@ -62,7 +62,7 @@ pub(crate) struct ServerLink {
     /// 工作连接也要现取 access token（见 [`current_credential`]），
     /// 而工作连接只拿得到 `Arc<ServerLink>`。放在这里就不用把
     /// `token_source` 一路透传到 `spawn_work_conn` 的每个调用点。
-    pub(crate) token_source: Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
+    pub(crate) token_source: Option<Arc<frpx_common::auth::oidc::TokenSource>>,
 }
 
 /// NLink QUIC 是否应在本会话尝试。
@@ -74,7 +74,7 @@ pub(crate) struct ServerLink {
 fn nlink_quic_requested(cfg: &ClientConfig) -> bool {
     cfg.nlink.enable
         && cfg.nlink.quic
-        && nfrp_common::nlink::compiled_caps().contains(nfrp_common::nlink::CAP_QUIC)
+        && frpx_common::nlink::compiled_caps().contains(frpx_common::nlink::CAP_QUIC)
 }
 
 impl ServerLink {
@@ -91,16 +91,16 @@ impl ServerLink {
     /// 变成一次重试；`run_session` 因此先 `current_credential` 再调用这里。
     pub(crate) async fn open(
         cfg: Arc<ClientConfig>,
-        token_source: Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
+        token_source: Option<Arc<frpx_common::auth::oidc::TokenSource>>,
     ) -> Result<Self> {
         let wire = cfg.protocol.wire_version().ok_or_else(|| {
             anyhow!("当前版本尚未实现 FrpX 自研协议，请把 protocol 设为 frp-v1 或 frp-v2")
         })?;
         // QUIC 自带加密与多路复用，所以 tls / tcp_mux 这两层都跳过。
         //
-        // NLink 的 QUIC 用另一个 ALPN（`nfrp-nlink`）与独立端口，
+        // NLink 的 QUIC 用另一个 ALPN（`frpx-nlink`）与独立端口，
         // 优先级高于标准 `transport_protocol = "quic"`：两个都配时按 NLink 走
-        // （否则 preamble 会发到只认 `nfrp-frp` 的端点上，握手失败）。
+        // （否则 preamble 会发到只认 `frp` 的端点上，握手失败）。
         //
         // 判据必须看**编译期能力 ∩ 便利开关**，而不是裸 `features()`：
         //   `quic = true` 会由 `ClientNLink::from_config` 隐式补上 CAP_QUIC，
@@ -134,7 +134,7 @@ impl ServerLink {
                 let (endpoint, conn) = frp::quic::connect_with_tls_deadline_and_options(
                     &addr,
                     None,
-                    nfrp_common::nlink::ALPN,
+                    frpx_common::nlink::ALPN,
                     tls_cfg,
                     server_name,
                     deadline,
@@ -146,7 +146,7 @@ impl ServerLink {
             .await;
             match attempt {
                 Ok((addr, endpoint, conn)) => {
-                    info!(%addr, alpn = "nfrp-nlink", "NLink QUIC 传输已建立");
+                    info!(%addr, alpn = "frpx-nlink", "NLink QUIC 传输已建立");
                     Some((endpoint, conn))
                 }
                 Err(e) => {
@@ -239,12 +239,12 @@ impl ServerLink {
     }
 
     /// 本会话协商出来的 NLink 能力位。
-    pub(crate) fn nlink_caps(&self) -> nfrp_common::nlink::Caps {
-        nfrp_common::nlink::Caps(self.nlink_caps.load(std::sync::atomic::Ordering::Relaxed))
+    pub(crate) fn nlink_caps(&self) -> frpx_common::nlink::Caps {
+        frpx_common::nlink::Caps(self.nlink_caps.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// 登录成功后由 `run_session` 写入。
-    pub(crate) fn set_nlink_caps(&self, caps: nfrp_common::nlink::Caps) {
+    pub(crate) fn set_nlink_caps(&self, caps: frpx_common::nlink::Caps) {
         self.nlink_caps
             .store(caps.bits(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -408,7 +408,7 @@ mod tests {
         // 不能被"裸 features 列表里没有 quic"挡成 TCP。
         assert_eq!(
             nlink_quic_requested(&cfg),
-            nfrp_common::nlink::compiled_caps().contains(nfrp_common::nlink::CAP_QUIC),
+            frpx_common::nlink::compiled_caps().contains(frpx_common::nlink::CAP_QUIC),
             "quic = true 应由便利开关隐式启用"
         );
 
@@ -482,7 +482,7 @@ mod tests {
     async fn quic_迁移器_首次通配_tick_不迁移_出口变化才迁移() {
         let server = frp::quic::listen_with_alpn(
             &"127.0.0.1:0".parse().expect("服务端地址"),
-            nfrp_common::nlink::ALPN,
+            frpx_common::nlink::ALPN,
         )
         .await
         .expect("监听 NLink QUIC");
@@ -504,7 +504,7 @@ mod tests {
         let (endpoint, conn) = frp::quic::connect_with_timeout_alpn(
             &server_addr,
             None,
-            nfrp_common::nlink::ALPN,
+            frpx_common::nlink::ALPN,
             Duration::from_secs(5),
         )
         .await

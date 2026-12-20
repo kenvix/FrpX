@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::config::{MetricsServerConfig, ServerConfig};
-use nfrp_server::{serve_on, Registry};
+use frpx_common::config::{MetricsServerConfig, ServerConfig};
+use frpx_server::{serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -138,7 +138,7 @@ async fn loopback_metrics_server_rejects_dns_rebinding_hosts() {
     ] {
         let r = raw_http(addr, &get(&host, "/metrics", "")).await;
         assert!(r.starts_with("HTTP/1.1 200"), "{host}: {r}");
-        assert!(r.contains("nfrp_"), "{host}: {r}");
+        assert!(r.contains("frpx_"), "{host}: {r}");
     }
     assert!(raw_http(addr, &get("localhost", "/healthz", ""))
         .await
@@ -216,7 +216,7 @@ async fn non_loopback_metrics_server_keeps_unrestricted_hosts() {
         )
         .await;
         assert!(r.starts_with("HTTP/1.1 200"), "{host}: {r}");
-        assert!(r.contains("nfrp_"), "{host}: {r}");
+        assert!(r.contains("frpx_"), "{host}: {r}");
     }
     // 非回环监听不做写方法来源校验（保持原有行为）。
     let r = raw_http(

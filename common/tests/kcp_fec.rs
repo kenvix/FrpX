@@ -11,7 +11,7 @@
 
 #![cfg(feature = "kcp")]
 
-use nfrp_common::frp::kcp_fec::{
+use frpx_common::frp::kcp_fec::{
     FecDecoder, FecEncoder, FecPayload, DATA_SHARDS, FEC_HEADER_SIZE_PLUS2, PARITY_SHARDS,
     SHARD_SIZE, TYPE_DATA, TYPE_PARITY,
 };
@@ -77,7 +77,7 @@ fn parity_coefficients_match_klauspost_reedsolomon() {
     let v = fixture();
     let expected = hex_list(&v, "coefficients");
     assert_eq!(expected.len(), PARITY_SHARDS);
-    let got = nfrp_common::frp::kcp_fec::parity_matrix();
+    let got = frpx_common::frp::kcp_fec::parity_matrix();
     for (r, row) in expected.iter().enumerate() {
         assert_eq!(
             row.len(),
@@ -101,7 +101,7 @@ fn encoder_matches_kcp_go_byte_for_byte() {
     let mut wire: Vec<Vec<u8>> = Vec::new();
     for (i, p) in pkts[..DATA_SHARDS].iter().enumerate() {
         assert_eq!(
-            nfrp_common::frp::kcp_fec::flag_of(p),
+            frpx_common::frp::kcp_fec::flag_of(p),
             Some(TYPE_DATA),
             "golden 第 {i} 包应是数据分片"
         );
@@ -171,7 +171,7 @@ fn decoder_recovers_two_missing_data_shards_like_kcp_go() {
     // 恢复值的布局：[2 字节 size][KCP 报文][补零]。去掉 size/补零后必须等于原包。
     for (i, missing) in [2usize, 7].into_iter().enumerate() {
         let payload =
-            nfrp_common::frp::kcp_fec::recovered_payload(&recovered[i]).expect("size 合法");
+            frpx_common::frp::kcp_fec::recovered_payload(&recovered[i]).expect("size 合法");
         assert_eq!(
             payload,
             &pkts[missing][FEC_HEADER_SIZE_PLUS2..],
@@ -180,7 +180,7 @@ fn decoder_recovers_two_missing_data_shards_like_kcp_go() {
     }
     // 校验分片标记
     assert_eq!(
-        nfrp_common::frp::kcp_fec::flag_of(&pkts[12]),
+        frpx_common::frp::kcp_fec::flag_of(&pkts[12]),
         Some(TYPE_PARITY)
     );
 }
@@ -200,7 +200,7 @@ fn decoder_recovers_three_missing_data_shards_like_kcp_go() {
     }
     for (i, missing) in [0usize, 4, 9].into_iter().enumerate() {
         let payload =
-            nfrp_common::frp::kcp_fec::recovered_payload(&recovered[i]).expect("size 合法");
+            frpx_common::frp::kcp_fec::recovered_payload(&recovered[i]).expect("size 合法");
         assert_eq!(payload, &pkts[missing][FEC_HEADER_SIZE_PLUS2..]);
     }
 }
@@ -216,7 +216,7 @@ fn decoder_handles_skipped_parity_and_seqid_gap() {
     assert_eq!(group1.len(), SHARD_SIZE);
     assert_eq!(expected.len(), 2);
     assert_eq!(
-        nfrp_common::frp::kcp_fec::seqid_of(&group1[0]),
+        frpx_common::frp::kcp_fec::seqid_of(&group1[0]),
         Some(SHARD_SIZE as u32),
         "第二组应从 seqid 13 开始（第 0 组跳过了 3 个校验 seqid）"
     );
@@ -229,7 +229,7 @@ fn decoder_handles_skipped_parity_and_seqid_gap() {
         assert_eq!(hex(got), hex(want), "跳组场景下恢复值与 kcp-go 不一致");
     }
     for (i, missing) in [1usize, 6].into_iter().enumerate() {
-        let payload = nfrp_common::frp::kcp_fec::recovered_payload(&recovered[i]).unwrap();
+        let payload = frpx_common::frp::kcp_fec::recovered_payload(&recovered[i]).unwrap();
         assert_eq!(payload, &group1[missing][FEC_HEADER_SIZE_PLUS2..]);
     }
 }

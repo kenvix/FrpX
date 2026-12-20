@@ -8,7 +8,7 @@
 //!   （替换系统根；`insecureSkipVerify` 时不读文件）；
 //! * `insecureSkipVerify` → 不校验证书。
 //!
-//! 修复前 NFRP 的 OIDC 走共享 `httpc` 的默认策略：内置 `webpki_roots` 公开根
+//! 修复前 FrpX 的 OIDC 走共享 `httpc` 的默认策略：内置 `webpki_roots` 公开根
 //! **加上** `trustedCaFile`。后果：
 //!
 //! * 只配一个私有 CA 时，`example.com` 等公网证书仍被信任（官方是 unknown authority）；
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nfrp_common::auth::oidc::{ClientOidcConfig, OidcVerifier, ServerOidcConfig, TokenSource};
+use frpx_common::auth::oidc::{ClientOidcConfig, OidcVerifier, ServerOidcConfig, TokenSource};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -85,7 +85,7 @@ impl TempPem {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "nfrp-oidc-trust-{tag}-{}-{uniq}.pem",
+            "frpx-oidc-trust-{tag}-{}-{uniq}.pem",
             std::process::id()
         ));
         std::fs::write(&path, pem).unwrap();
@@ -118,7 +118,7 @@ fn tls_server_material() -> (Arc<rustls::ServerConfig>, String) {
 
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params =
-        CertificateParams::new(vec!["nfrp-oidc-trust-test-ca".to_string()]).unwrap();
+        CertificateParams::new(vec!["frpx-oidc-trust-test-ca".to_string()]).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,
@@ -136,7 +136,7 @@ fn tls_server_material() -> (Arc<rustls::ServerConfig>, String) {
         .signed_by(&server_key, &ca_cert, &ca_key)
         .unwrap();
 
-    let cfg = rustls::ServerConfig::builder_with_provider(nfrp_common::frp::tls::crypto_provider())
+    let cfg = rustls::ServerConfig::builder_with_provider(frpx_common::frp::tls::crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .unwrap()
         .with_no_client_auth()
@@ -352,7 +352,7 @@ async fn oidc_client_ca_file_errors_and_insecure_override() {
 
     // 不存在的 CA 文件：即使系统根能通过，也必须报读取错误。
     let missing = std::env::temp_dir().join(format!(
-        "nfrp-oidc-trust-missing-{}.pem",
+        "frpx-oidc-trust-missing-{}.pem",
         std::process::id()
     ));
     let mut cfg = client_cfg(&idp.token_url());

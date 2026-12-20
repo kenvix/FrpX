@@ -6,10 +6,10 @@
 //! 所以 `fd00::2/64` 是合法配置。FrpX 以前校验只接受 IPv4、`destinationIP`
 //! 显式拒绝 IPv6；这里锁住修复后的行为，同时确认 IPv4 仍不受影响。
 
-use nfrp_common::config::{
+use frpx_common::config::{
     parse_client_toml, parse_client_toml_with_strict, validate_virtual_net_preflight,
 };
-use nfrp_common::vnet_config::Subnet;
+use frpx_common::vnet_config::Subnet;
 
 fn ipv6_vnet_config() -> String {
     r#"
@@ -45,7 +45,7 @@ fn official_ipv6_address_only_config_passes_verify_and_defaults_port() {
     assert_eq!(cfg.virtual_net.server_port, 0);
     assert_eq!(
         cfg.virtual_net.effective_server_port(),
-        nfrp_common::vnet_config::DEFAULT_VNET_SERVER_PORT
+        frpx_common::vnet_config::DEFAULT_VNET_SERVER_PORT
     );
     assert!(
         validate_virtual_net_preflight(&cfg).is_ok(),
@@ -157,7 +157,7 @@ virtualNet.mode = "official"
             true,
         )
         .is_ok(),
-        "strict 模式也要接受 NFRP 的 virtualNet.mode 扩展"
+        "strict 模式也要接受 FrpX 的 virtualNet.mode 扩展"
     );
 }
 

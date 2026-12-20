@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::{
+use frpx_common::{
     config::{ProxyConfig, ServerConfig},
     frp::msg::{self, NewProxy, ServerCmd},
 };
@@ -213,7 +213,7 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     // 线上名前缀用 `wire_user` 而非 `user`：OIDC 下官方 frpc 按配置 user
     // 拼名字（可能为空），服务端 `user` 却是验签后的 sub。见
     // `ClientState::wire_user` 的说明。
-    let wire_name = nfrp_common::util::canonical_wire_name(&client.wire_user(), name);
+    let wire_name = frpx_common::util::canonical_wire_name(&client.wire_user(), name);
     // 同样带上归属，避免误删其它租户的同名 visitor 记录。
     registry.visitors.remove(&client, &wire_name);
     if let Some(t) = registry.vhosts() {
@@ -262,7 +262,7 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     // `wire_name` 既然已是 canonical 全名，剥掉前缀就是客户端契约里的名字；
     // 客户端侧另有兜底（兼容"客户端先升级、服务端还是旧版"的滚动升级窗口）。
     let local_name =
-        nfrp_common::util::strip_user_prefix(&client.wire_user(), &wire_name).to_string();
+        frpx_common::util::strip_user_prefix(&client.wire_user(), &wire_name).to_string();
     match ask(
         &client,
         ServerCmd {
@@ -363,7 +363,7 @@ async fn ask(client: &Arc<ClientState>, cmd: ServerCmd) -> Result<Option<String>
 }
 
 fn new_cmd_id() -> String {
-    nfrp_common::util::new_run_id()
+    frpx_common::util::new_run_id()
 }
 
 /// `(run_id, 线上代理名)` → 串行化同名面板新增的异步锁。
@@ -438,7 +438,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -519,7 +519,7 @@ mod tests {
     async fn kick_必须写审计() {
         let r = Arc::new(Registry::unlimited());
         // 换一个**开启审计**的安全上下文（内存模式，不落盘）
-        let mut cfg = nfrp_common::config::ServerConfig::default();
+        let mut cfg = frpx_common::config::ServerConfig::default();
         cfg.audit.enable = true;
         cfg.audit.path = String::new(); // 只留内存
         cfg.audit.max_entries = 128;
@@ -580,7 +580,7 @@ allowProxyTypes = ["http"]
 portRange = "30000-30010"
 maxProxies = 1
 "#;
-        let cfg: ServerConfig = nfrp_common::config::parse_server_toml(toml).expect("解析角色");
+        let cfg: ServerConfig = frpx_common::config::parse_server_toml(toml).expect("解析角色");
         r.set_security(Arc::new(
             crate::guard::SecurityContext::from_config(&cfg).expect("构造安全上下文"),
         ));
@@ -659,7 +659,7 @@ maxProxies = 1
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -730,7 +730,7 @@ maxProxies = 1
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -791,7 +791,7 @@ maxProxies = 1
                     false,
                     &role,
                     &sec,
-                    &nfrp_common::frp::msg::Login::default(),
+                    &frpx_common::frp::msg::Login::default(),
                 )
                 .await
                 .expect("控制循环应完成面板新增注册");

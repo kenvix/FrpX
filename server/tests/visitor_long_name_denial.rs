@@ -15,7 +15,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
@@ -24,7 +24,7 @@ use nfrp_common::{
     },
     util,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
@@ -59,7 +59,7 @@ async fn login(port: u16, user: &str, wire: WireVersion, udp_large: bool) -> (Fr
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("连接服务端");
-    let caps = nfrp_common::frp::msg::NfrpCaps {
+    let caps = frpx_common::frp::msg::FrpxCaps {
         udp_binary: udp_large,
         udp_large,
         ..Default::default()
@@ -67,7 +67,7 @@ async fn login(port: u16, user: &str, wire: WireVersion, udp_large: bool) -> (Fr
     let (conn, run_id, _, accepted) = conn::client_handshake(
         Box::pin(stream),
         wire,
-        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        &frpx_common::security::Credential::Token(TOKEN.to_string()),
         "long-name-visitor-test",
         user,
         &Default::default(),
@@ -112,7 +112,7 @@ async fn register_proxy(conn: &mut FrpConn, proxy: NewProxy) -> NewProxyResp {
 
 fn body_limit(wire: WireVersion, udp_large: bool) -> usize {
     match wire {
-        WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        WireVersion::V2 => frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
         WireVersion::V1 if udp_large => v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
         WireVersion::V1 => v1::DEFAULT_MAX_MSG_LENGTH as usize,
     }

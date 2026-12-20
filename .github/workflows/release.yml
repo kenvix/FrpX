@@ -28,6 +28,11 @@ env:
   PYTHONUTF8: "1"
   MIPS_ONLY: ${{ inputs.mips_only || 'false' }}
 
+# 同一 tag 的发布/补发串行执行，避免两个 checksums job 交错上传不同批次。
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     if: ${{ !inputs.mips_only }}
@@ -40,26 +45,26 @@ jobs:
           - name: windows-amd64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: nfrp-windows-amd64.zip
+            asset: frpx-windows-amd64.zip
             platform: windows-amd64
             ipk_arch: ""
           - name: linux-amd64
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            asset: nfrp-linux-amd64.tar.gz
+            asset: frpx-linux-amd64.tar.gz
             platform: linux-amd64
             ipk_arch: x86_64
           - name: linux-arm64
             os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-            asset: nfrp-linux-arm64.tar.gz
+            asset: frpx-linux-arm64.tar.gz
             platform: linux-arm64
             ipk_arch: aarch64_cortex-a53
           # OpenWrt arm_cortex-a*_vfp（linux-arm-hf）。cross 镜像自带 musl-gcc。
           - name: linux-arm-hf
             os: ubuntu-latest
             target: armv7-unknown-linux-musleabihf
-            asset: nfrp-linux-arm-hf.tar.gz
+            asset: frpx-linux-arm-hf.tar.gz
             platform: linux-arm-hf
             ipk_arch: arm_cortex-a7_neon-vfpv4
     steps:
@@ -116,7 +121,7 @@ jobs:
           - name: linux-mipsle
             target: mipsel-unknown-linux-musl
             platform: linux-mipsle
-            asset: nfrp-linux-mipsle.tar.gz
+            asset: frpx-linux-mipsle.tar.gz
             ipk_arch: mipsel_24kc
             sdk_url: https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt76x8/openwrt-sdk-23.05.5-ramips-mt76x8_gcc-12.3.0_musl.Linux-x86_64.tar.xz
             sdk_sha: d3fc656e5ecc5099f16379860582c22fd57b9e03a81521b17c9ad31034cde1c0
@@ -124,7 +129,7 @@ jobs:
           - name: linux-mips
             target: mips-unknown-linux-musl
             platform: linux-mips
-            asset: nfrp-linux-mips.tar.gz
+            asset: frpx-linux-mips.tar.gz
             ipk_arch: mips_24kc
             sdk_url: https://downloads.openwrt.org/releases/23.05.5/targets/ath79/generic/openwrt-sdk-23.05.5-ath79-generic_gcc-12.3.0_musl.Linux-x86_64.tar.xz
             sdk_sha: dc2ffaf036929630e3de601be2006829d57ed30d018ed4e9e71496bd75d9cbb6
@@ -171,13 +176,13 @@ jobs:
           cargo +nightly build --release --workspace \
             -Z build-std=std,panic_abort \
             --target ${{ matrix.target }} \
-            -p nfrp-server -p nfrp-client
+            -p frpx-server -p frpx-client
 
       - name: Validate OpenWrt binaries
         shell: python
         run: |
           import re, subprocess
-          for name in ("nfrp-server", "nfrp-client"):
+          for name in ("frpx-server", "frpx-client"):
               path = f"target/${{ matrix.target }}/release/{name}"
               elf = subprocess.check_output(["file", "-b", path], text=True)
               if not (re.search("ELF 32-bit .*MIPS", elf) and
@@ -205,8 +210,288 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/publish_release.py ${{ matrix.asset }} ${{ matrix.ipk_arch }}
 
+  # ---------------------------------------------------------------------------
+  # 可选构建变体（仅正常发版；mips_only 是给历史 tag 补包，不重建变体）
+  #   performance   全局 O3，注重性能，不做 UPX。
+  #   min-size      全局 -Os，注重体积；仅当 UPX 实测更小且通过校验才压缩。
+  # ARMv7 / ARMv8 / OpenWrt x86_64、MIPS 均提供 performance 与 min-size；
+  # 仅 MIPS / MIPSLE 另外提供 min-size-oz（全局 -Oz，同样条件启用 UPX）。
+  # 默认 release 资产仍由上面的 build/build-mips 产出，短名完全兼容。
+  # ---------------------------------------------------------------------------
+  variants-linux:
+    if: ${{ !inputs.mips_only }}
+    name: variant-${{ matrix.variant }}-${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: performance
+            profile: performance
+            compress: false
+            platform: linux-amd64
+            target: x86_64-unknown-linux-musl
+            ipk_arch: x86_64
+            package: frpx-performance
+            asset: frpx-performance-linux-amd64.tar.gz
+          - variant: performance
+            profile: performance
+            compress: false
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            ipk_arch: aarch64_cortex-a53
+            package: frpx-performance
+            asset: frpx-performance-linux-arm64.tar.gz
+          - variant: performance
+            profile: performance
+            compress: false
+            platform: linux-arm-hf
+            target: armv7-unknown-linux-musleabihf
+            ipk_arch: arm_cortex-a7_neon-vfpv4
+            package: frpx-performance
+            asset: frpx-performance-linux-arm-hf.tar.gz
+          - variant: min-size
+            profile: min-size
+            compress: true
+            platform: linux-amd64
+            target: x86_64-unknown-linux-musl
+            ipk_arch: x86_64
+            package: frpx-min-size
+            asset: frpx-min-size-linux-amd64.tar.gz
+          - variant: min-size
+            profile: min-size
+            compress: true
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            ipk_arch: aarch64_cortex-a53
+            package: frpx-min-size
+            asset: frpx-min-size-linux-arm64.tar.gz
+          - variant: min-size
+            profile: min-size
+            compress: true
+            platform: linux-arm-hf
+            target: armv7-unknown-linux-musleabihf
+            ipk_arch: arm_cortex-a7_neon-vfpv4
+            package: frpx-min-size
+            asset: frpx-min-size-linux-arm-hf.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-targets: false
+      - name: Install cross
+        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2
+        with:
+          tool: cross
+
+      - name: Build ${{ matrix.variant }} (${{ matrix.profile }})
+        run: |
+          set -euo pipefail
+          cross build --locked --profile ${{ matrix.profile }} --workspace --target ${{ matrix.target }}
+        timeout-minutes: 45
+
+      - name: Validate variant binaries
+        run: |
+          set -euo pipefail
+          D="target/${{ matrix.target }}/${{ matrix.profile }}"
+          file "$D/frpx-server" "$D/frpx-client"
+          test -x "$D/frpx-server" && test -x "$D/frpx-client"
+
+      - name: Install pinned UPX 5.3.1
+        if: matrix.compress
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/upx.tar.xz" \
+            https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-amd64_linux.tar.xz
+          echo "a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad  $RUNNER_TEMP/upx.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/upx-bin"
+          tar -xJf "$RUNNER_TEMP/upx.tar.xz" -C "$RUNNER_TEMP/upx-bin" --strip-components=1
+          echo "$RUNNER_TEMP/upx-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/upx-bin/upx" --version | head -n 1
+
+      - name: UPX only when it makes the binaries smaller
+        if: matrix.compress
+        run: |
+          set -euo pipefail
+          D="target/${{ matrix.target }}/${{ matrix.profile }}"
+          python scripts/minify_binaries.py "$D/frpx-server" "$D/frpx-client" \
+            --report "dist/upx-${{ matrix.variant }}-${{ matrix.platform }}.json" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Package archive (${{ matrix.variant }})
+        run: >-
+          python scripts/release.py pack
+          --target ${{ matrix.platform }}:target/${{ matrix.target }}/${{ matrix.profile }}
+          --variant ${{ matrix.variant }} --out .
+
+      - name: Package OpenWrt (${{ matrix.variant }})
+        run: >-
+          python scripts/build_ipk.py
+          --bin-dir target/${{ matrix.target }}/${{ matrix.profile }}
+          --arch ${{ matrix.ipk_arch }} --package-name ${{ matrix.package }} --out .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: variant-${{ matrix.variant }}-${{ matrix.platform }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.package }}_*.ipk
+          if-no-files-found: error
+
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python scripts/publish_release.py --assets
+          ${{ matrix.asset }} ${{ matrix.package }}_*_${{ matrix.ipk_arch }}.ipk
+
+  variants-mips:
+    if: ${{ !inputs.mips_only }}
+    name: variant-${{ matrix.variant.name }}-${{ matrix.target.platform }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - platform: linux-mipsle
+            target: mipsel-unknown-linux-musl
+            ipk_arch: mipsel_24kc
+            sdk_url: https://downloads.openwrt.org/releases/23.05.5/targets/ramips/mt76x8/openwrt-sdk-23.05.5-ramips-mt76x8_gcc-12.3.0_musl.Linux-x86_64.tar.xz
+            sdk_sha: d3fc656e5ecc5099f16379860582c22fd57b9e03a81521b17c9ad31034cde1c0
+            gcc_prefix: mipsel-openwrt-linux-musl
+          - platform: linux-mips
+            target: mips-unknown-linux-musl
+            ipk_arch: mips_24kc
+            sdk_url: https://downloads.openwrt.org/releases/23.05.5/targets/ath79/generic/openwrt-sdk-23.05.5-ath79-generic_gcc-12.3.0_musl.Linux-x86_64.tar.xz
+            sdk_sha: dc2ffaf036929630e3de601be2006829d57ed30d018ed4e9e71496bd75d9cbb6
+            gcc_prefix: mips-openwrt-linux-musl
+        variant:
+          - name: performance
+            profile: performance
+            compress: false
+            package: frpx-performance
+          - name: min-size
+            profile: min-size
+            compress: true
+            package: frpx-min-size
+          - name: min-size-oz
+            profile: min-size-oz
+            compress: true
+            package: frpx-min-size-oz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Check packaging and size tools
+        run: |
+          python scripts/release.py pack --help
+          python scripts/build_ipk.py --help
+          python scripts/minify_binaries.py --help
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # nightly
+        with:
+          toolchain: nightly
+          components: rust-src
+
+      - name: Download & verify OpenWrt SDK
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o sdk.tar.xz "${{ matrix.target.sdk_url }}"
+          echo "${{ matrix.target.sdk_sha }}  sdk.tar.xz" | sha256sum -c -
+          mkdir -p sdk
+          tar -xJf sdk.tar.xz -C sdk --strip-components=1
+          GCC=$(find sdk/staging_dir -type f -name '${{ matrix.target.gcc_prefix }}-gcc' | head -n1)
+          test -n "$GCC" || { echo "SDK 里找不到交叉 gcc"; exit 1; }
+          echo "SDK_BIN=$(dirname "$(realpath "$GCC")")" >> "$GITHUB_ENV"
+          echo "STAGING_DIR=$PWD/sdk/staging_dir" >> "$GITHUB_ENV"
+
+      - name: Build ${{ matrix.variant.name }} (${{ matrix.variant.profile }}, -Zbuild-std)
+        env:
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.target.gcc_prefix }}-gcc
+          CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.target.gcc_prefix }}-gcc
+          CC_mipsel_unknown_linux_musl: ${{ matrix.target.gcc_prefix }}-gcc
+          CC_mips_unknown_linux_musl: ${{ matrix.target.gcc_prefix }}-gcc
+          AR_mipsel_unknown_linux_musl: ${{ matrix.target.gcc_prefix }}-ar
+          AR_mips_unknown_linux_musl: ${{ matrix.target.gcc_prefix }}-ar
+        run: |
+          set -euo pipefail
+          export PATH="$SDK_BIN:$PATH"
+          cargo +nightly build --locked --profile ${{ matrix.variant.profile }} --workspace \
+            -Z build-std=std,panic_abort \
+            --target ${{ matrix.target.target }} \
+            -p frpx-server -p frpx-client
+        timeout-minutes: 60
+
+      - name: Validate MIPS ELF profile output
+        run: |
+          set -euo pipefail
+          D="target/${{ matrix.target.target }}/${{ matrix.variant.profile }}"
+          file "$D/frpx-server" "$D/frpx-client"
+          for b in frpx-server frpx-client; do
+            F=$(file -b "$D/$b")
+            echo "$F" | grep -Eq 'ELF 32-bit .*MIPS' \
+              || { echo "$b 不是 32 位 MIPS ELF: $F"; exit 1; }
+            echo "$F" | grep -Eq 'statically linked|static-pie|interpreter /lib/ld-musl-' \
+              || { echo "$b 既不是静态也不是 musl 动态: $F"; exit 1; }
+          done
+
+      - name: Install pinned UPX 5.3.1
+        if: matrix.variant.compress
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/upx.tar.xz" \
+            https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-amd64_linux.tar.xz
+          echo "a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad  $RUNNER_TEMP/upx.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/upx-bin"
+          tar -xJf "$RUNNER_TEMP/upx.tar.xz" -C "$RUNNER_TEMP/upx-bin" --strip-components=1
+          echo "$RUNNER_TEMP/upx-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/upx-bin/upx" --version | head -n 1
+
+      - name: UPX only when it makes the binaries smaller
+        if: matrix.variant.compress
+        run: |
+          set -euo pipefail
+          D="target/${{ matrix.target.target }}/${{ matrix.variant.profile }}"
+          python scripts/minify_binaries.py "$D/frpx-server" "$D/frpx-client" \
+            --report "dist/upx-${{ matrix.variant.name }}-${{ matrix.target.platform }}.json" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Package archive (${{ matrix.variant.name }})
+        run: >-
+          python scripts/release.py pack
+          --target ${{ matrix.target.platform }}:target/${{ matrix.target.target }}/${{ matrix.variant.profile }}
+          --variant ${{ matrix.variant.name }} --out .
+
+      - name: Package OpenWrt (${{ matrix.variant.name }})
+        run: >-
+          python scripts/build_ipk.py
+          --bin-dir target/${{ matrix.target.target }}/${{ matrix.variant.profile }}
+          --arch ${{ matrix.target.ipk_arch }} --package-name ${{ matrix.variant.package }} --out .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: variant-${{ matrix.variant.name }}-${{ matrix.target.platform }}
+          path: |
+            frpx-${{ matrix.variant.name }}-${{ matrix.target.platform }}.tar.gz
+            ${{ matrix.variant.package }}_*.ipk
+          if-no-files-found: error
+
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python scripts/publish_release.py --assets
+          frpx-${{ matrix.variant.name }}-${{ matrix.target.platform }}.tar.gz
+          ${{ matrix.variant.package }}_*_${{ matrix.target.ipk_arch }}.ipk
+
   # Android 交付物：aarch64（真机）+ x86_64（模拟器）两套，打包成
-  # nfrp-android.zip。ubuntu-latest 自带 Android SDK / NDK，不必自己装。
+  # frpx-android.zip。ubuntu-latest 自带 Android SDK / NDK，不必自己装。
   build-android:
     if: ${{ !inputs.mips_only }}
     name: android
@@ -239,8 +524,8 @@ jobs:
           export CC_x86_64_linux_android="$BIN/x86_64-linux-android${API}-clang"
           export AR_x86_64_linux_android="$BIN/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$BIN/x86_64-linux-android${API}-clang"
-          cargo build --locked --release --target aarch64-linux-android -p nfrp-server -p nfrp-client
-          cargo build --locked --release --target x86_64-linux-android  -p nfrp-server -p nfrp-client
+          cargo build --locked --release --target aarch64-linux-android -p frpx-server -p frpx-client
+          cargo build --locked --release --target x86_64-linux-android  -p frpx-server -p frpx-client
         timeout-minutes: 40
 
       - name: package (pack_android.py)
@@ -251,22 +536,23 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android
-          path: nfrp-android.zip
+          path: frpx-android.zip
           if-no-files-found: error
 
       - name: Publish release assets
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/publish_release.py nfrp-android.zip
+        run: python scripts/publish_release.py frpx-android.zip
 
   checksums:
     name: checksums + signature
     runs-on: ubuntu-latest
-    needs: [build, build-mips, build-android]
+    needs: [build, build-mips, build-android, variants-linux, variants-mips]
     if: >-
       ${{ !cancelled() && needs.build-mips.result == 'success' &&
-          (inputs.mips_only || (needs.build.result == 'success' && needs.build-android.result == 'success')) }}
+          (inputs.mips_only || (needs.build.result == 'success' && needs.build-android.result == 'success' &&
+          needs.variants-linux.result == 'success' && needs.variants-mips.result == 'success')) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -303,6 +589,7 @@ jobs:
         run: |
           cd out
           sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
       - name: sign with cosign (keyless)

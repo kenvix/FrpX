@@ -44,7 +44,7 @@ class TestParseRss(unittest.TestCase):
     def test_read_rss_ok(self):
         cp = subprocess.CompletedProcess([], 0, stdout="VmRSS:\t2048 kB\n", stderr="")
         with mock.patch.object(e2e, "dexec", return_value=cp) as d:
-            got = e2e.read_rss("nfrp-server")
+            got = e2e.read_rss("frpx-server")
         self.assertEqual(got, "2048 kB")
         # 复核：read_rss 的确通过 dexec 走 docker exec sh -c，含 pgrep + /proc
         args = d.call_args.args
@@ -56,12 +56,12 @@ class TestParseRss(unittest.TestCase):
     def test_read_rss_no_rss(self):
         cp = subprocess.CompletedProcess([], 0, stdout="NO-RSS\n", stderr="")
         with mock.patch.object(e2e, "dexec", return_value=cp):
-            self.assertEqual(e2e.read_rss("nfrp-server"), "NO-RSS")
+            self.assertEqual(e2e.read_rss("frpx-server"), "NO-RSS")
 
     def test_read_rss_unparsed(self):
         cp = subprocess.CompletedProcess([], 0, stdout="garbage\n", stderr="")
         with mock.patch.object(e2e, "dexec", return_value=cp):
-            self.assertTrue(e2e.read_rss("nfrp-server").startswith("UNPARSED["))
+            self.assertTrue(e2e.read_rss("frpx-server").startswith("UNPARSED["))
 
 
 class TestProcdLog(unittest.TestCase):
@@ -147,7 +147,7 @@ class TestRunCommands(unittest.TestCase):
         # 逐条复核 docker run 参数：detach / name / host 网络 / entrypoint
         with mock.patch.object(e2e, "cleanup_container"), \
              mock.patch.object(e2e, "run", return_value=subprocess.CompletedProcess([], 0)) as r:
-            e2e.start_container("nfrp-openwrt:test")
+            e2e.start_container("frpx-openwrt:test")
         args = r.call_args.args[0]
         self.assertEqual(args[0], "docker")
         self.assertEqual(args[1], "run")
@@ -158,7 +158,7 @@ class TestRunCommands(unittest.TestCase):
         self.assertEqual(args[args.index("--network") + 1], "host")
         self.assertIn("--entrypoint", args)
         self.assertEqual(args[args.index("--entrypoint") + 1], "/bin/sh")
-        self.assertIn("nfrp-openwrt:test", args)
+        self.assertIn("frpx-openwrt:test", args)
         self.assertEqual(args[-1], "sleep infinity")
 
     def test_check_versions_judgement(self):

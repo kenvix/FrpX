@@ -1,5 +1,4 @@
-nfrp
-Copyright 2026 nfrp contributors
+FrpX
 
 This product is licensed under the Apache License, Version 2.0.
 The full license text is in the LICENSE file accompanying this distribution,
@@ -16,8 +15,8 @@ limitations under the License.
 -------------------------------------------------------------------------------
 Third-party components
 
-nfrp incorporates material from the projects listed below. The original
-copyright notices and the licenses under which nfrp received such
+FrpX incorporates material from the projects listed below. The original
+copyright notices and the licenses under which FrpX received such
 material are set forth below.
 
 The project links against open-source Rust crates, predominantly under the MIT

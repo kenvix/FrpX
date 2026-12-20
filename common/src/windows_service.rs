@@ -235,9 +235,9 @@ const NEED_TRAVERSE: u32 = FILE_TRAVERSE;
 /// 本产品可安装为 Windows 服务的两种角色；决定默认服务名、显示名与描述。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServiceKind {
-    /// `nfrp-server`
+    /// `frpx-server`
     Server,
-    /// `nfrp-client`
+    /// `frpx-client`
     Client,
 }
 
@@ -245,8 +245,8 @@ impl ServiceKind {
     /// 默认 SCM 服务名。
     pub const fn default_name(self) -> &'static str {
         match self {
-            Self::Server => "nfrp-server",
-            Self::Client => "nfrp-client",
+            Self::Server => "frpx-server",
+            Self::Client => "frpx-client",
         }
     }
 
@@ -266,11 +266,11 @@ impl ServiceKind {
         }
     }
 
-    /// 解析 `server` / `client`（也接受 `nfrp-server` / `nfrp-client`，忽略大小写）。
+    /// 解析 `server` / `client`（也接受 `frpx-server` / `frpx-client`，忽略大小写）。
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "server" | "nfrp-server" => Some(Self::Server),
-            "client" | "nfrp-client" => Some(Self::Client),
+            "server" | "frpx-server" => Some(Self::Server),
+            "client" | "frpx-client" => Some(Self::Client),
             _ => None,
         }
     }
@@ -2519,7 +2519,7 @@ where
     } else {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("nfrp-service")
+            .thread_name("frpx-service")
             .build()
             .context("为 Windows 服务创建 Tokio 多线程运行时失败")?;
         let h = rt.handle().clone();
@@ -2565,7 +2565,7 @@ where
                 bail!(
                     "无法连接 Windows 服务控制管理器（错误码 1063，ERROR_FAILED_SERVICE_CONTROLLER_CONNECT）：\
                      service run 只能由 SCM 作为服务启动，请使用 `service start --name <name>`；\
-                     在终端调试请直接以普通模式运行 nfrp-server/nfrp-client。"
+                     在终端调试请直接以普通模式运行 frpx-server/frpx-client。"
                 );
             }
             bail!(
@@ -2619,8 +2619,8 @@ mod tests {
 
     #[test]
     fn kind_defaults_and_parse() {
-        assert_eq!(ServiceKind::Server.default_name(), "nfrp-server");
-        assert_eq!(ServiceKind::Client.default_name(), "nfrp-client");
+        assert_eq!(ServiceKind::Server.default_name(), "frpx-server");
+        assert_eq!(ServiceKind::Client.default_name(), "frpx-client");
         assert_eq!(ServiceKind::Server.default_display_name(), "FrpX Server");
         assert_eq!(ServiceKind::Client.default_display_name(), "FrpX Client");
         assert!(!ServiceKind::Server.default_description().is_empty());
@@ -2628,8 +2628,8 @@ mod tests {
         assert!(ServiceKind::Client.default_description().contains("client"));
         assert_eq!(ServiceKind::parse("server"), Some(ServiceKind::Server));
         assert_eq!(ServiceKind::parse("CLIENT"), Some(ServiceKind::Client));
-        assert_eq!(ServiceKind::parse("nfrp-server"), Some(ServiceKind::Server));
-        assert_eq!(ServiceKind::parse("nfrp-client"), Some(ServiceKind::Client));
+        assert_eq!(ServiceKind::parse("frpx-server"), Some(ServiceKind::Server));
+        assert_eq!(ServiceKind::parse("frpx-client"), Some(ServiceKind::Client));
         assert_eq!(ServiceKind::parse("bogus"), None);
         assert_eq!(
             "server".parse::<ServiceKind>().unwrap(),
@@ -2668,10 +2668,10 @@ mod tests {
     #[test]
     fn service_name_validation_accepts_valid_and_rejects_invalid() {
         for good in [
-            "nfrp-server",
-            "nfrp-client",
+            "frpx-server",
+            "frpx-client",
             "my-service",
-            "my nfrp service",
+            "my frpx service",
             "服务一",
             "a_b.c",
         ] {
@@ -2723,32 +2723,32 @@ mod tests {
     #[test]
     fn command_line_is_quoted_and_handles_spaces() {
         let line = build_service_command_line(
-            Path::new(r"C:\Program Files\FrpX Server\nfrp server.exe"),
-            "my nfrp server",
+            Path::new(r"C:\Program Files\FrpX Server\frpx server.exe"),
+            "my frpx server",
             Path::new(r"C:\Program Data\FrpX\my config.toml"),
         );
         assert_eq!(
             line,
-            r#""C:\Program Files\FrpX Server\nfrp server.exe" service run --name "my nfrp server" --config "C:\Program Data\FrpX\my config.toml""#
+            r#""C:\Program Files\FrpX Server\frpx server.exe" service run --name "my frpx server" --config "C:\Program Data\FrpX\my config.toml""#
         );
         // 固定 CLI 契约：第一个参数是 service，随后 run，再 --name/--config。
         assert!(line.contains("service run --name"));
         assert!(line.ends_with("\""));
         // 无空格时也保持引用，行为一致。
         let simple = build_service_command_line(
-            Path::new(r"C:\nfrp\nfrp-server.exe"),
-            "nfrp-server",
-            Path::new(r"C:\nfrp\server.toml"),
+            Path::new(r"C:\frpx\frpx-server.exe"),
+            "frpx-server",
+            Path::new(r"C:\frpx\server.toml"),
         );
         assert_eq!(
             simple,
-            r#""C:\nfrp\nfrp-server.exe" service run --name "nfrp-server" --config "C:\nfrp\server.toml""#
+            r#""C:\frpx\frpx-server.exe" service run --name "frpx-server" --config "C:\frpx\server.toml""#
         );
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-windows-service-test-{}-{}-{}",
+            "frpx-windows-service-test-{}-{}-{}",
             std::process::id(),
             tag,
             std::time::SystemTime::now()
@@ -2784,26 +2784,26 @@ mod tests {
         std::fs::write(&config, "bindPort = 7000\n").unwrap();
         let spec = InstallSpec::new(ServiceKind::Server, &config).unwrap();
         assert_eq!(spec.kind(), ServiceKind::Server);
-        assert_eq!(spec.name(), "nfrp-server");
+        assert_eq!(spec.name(), "frpx-server");
         assert_eq!(spec.display_name(), "FrpX Server");
         assert_eq!(spec.start_mode(), ServiceStartMode::Auto);
         assert_eq!(spec.config_path(), std::fs::canonicalize(&config).unwrap());
         assert!(spec.executable().is_file());
         let line = spec.command_line();
         assert!(line.starts_with('"'));
-        assert!(line.contains(" service run --name \"nfrp-server\" --config \""));
+        assert!(line.contains(" service run --name \"frpx-server\" --config \""));
 
         let spec = spec
-            .with_name("my nfrp svc")
+            .with_name("my frpx svc")
             .unwrap()
-            .with_display_name("My NFRP")
+            .with_display_name("My FrpX")
             .with_description("custom description")
             .with_start_mode(ServiceStartMode::Demand);
-        assert_eq!(spec.name(), "my nfrp svc");
-        assert_eq!(spec.display_name(), "My NFRP");
+        assert_eq!(spec.name(), "my frpx svc");
+        assert_eq!(spec.display_name(), "My FrpX");
         assert_eq!(spec.description(), "custom description");
         assert_eq!(spec.start_mode(), ServiceStartMode::Demand);
-        assert!(spec.command_line().contains("--name \"my nfrp svc\""));
+        assert!(spec.command_line().contains("--name \"my frpx svc\""));
 
         let err = InstallSpec::new(ServiceKind::Client, &config)
             .unwrap()

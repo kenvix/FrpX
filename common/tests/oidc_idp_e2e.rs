@@ -25,8 +25,8 @@ use std::sync::Arc;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair};
-use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
-use nfrp_common::security::AuthProvider;
+use frpx_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+use frpx_common::security::AuthProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -275,7 +275,7 @@ fn sign_access_token(
     sub_field: &str,
     exp: u64,
 ) -> String {
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
     let claims = format!(
         "{{\"iss\":\"{issuer}\",\"aud\":\"{audience}\",{sub_field}\"exp\":{exp},\"iat\":{now}}}"
     );
@@ -301,12 +301,12 @@ async fn 真实_idp_discovery_与_jwks_与_es256_端到端() {
     let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
     let (issuer, _h) = spawn_idp(jwks).await;
 
-    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    let v = OidcVerifier::new(cfg_for(&issuer, "frpx-test")).expect("构造验证器");
     v.refresh().await.expect("拉取 discovery + JWKS 失败");
 
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
     let claims = format!(
-        "{{\"iss\":\"{issuer}\",\"aud\":\"nfrp-test\",\"sub\":\"alice\",\
+        "{{\"iss\":\"{issuer}\",\"aud\":\"frpx-test\",\"sub\":\"alice\",\
          \"exp\":{},\"iat\":{}}}",
         now + 3600,
         now
@@ -330,7 +330,7 @@ async fn 真实_idp_密钥轮换后仍能验证() {
     let v = OidcVerifier::new(cfg_for(&issuer, "")).expect("构造验证器");
     v.refresh().await.expect("首次拉 JWKS");
 
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
     let claims = format!(
         "{{\"iss\":\"{issuer}\",\"sub\":\"bob\",\"exp\":{}}}",
         now + 3600
@@ -368,7 +368,7 @@ async fn 未知_kid_必须拒绝() {
     let v = OidcVerifier::new(cfg_for(&issuer, "")).expect("构造验证器");
     v.refresh().await.expect("拉 JWKS");
 
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
     let claims = format!(
         "{{\"iss\":\"{issuer}\",\"sub\":\"x\",\"exp\":{}}}",
         now + 3600
@@ -390,7 +390,7 @@ async fn 签名被篡改必须拒绝() {
     let v = OidcVerifier::new(cfg_for(&issuer, "")).expect("构造验证器");
     v.refresh().await.expect("拉 JWKS");
 
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
     let claims = format!(
         "{{\"iss\":\"{issuer}\",\"sub\":\"x\",\"exp\":{}}}",
         now + 3600
@@ -440,7 +440,7 @@ async fn 恶意_jwks_垃圾坐标不崩溃() {
     let v = OidcVerifier::new(cfg_for(&issuer, "")).expect("构造验证器");
     // refresh 可能成功（JSON 结构合法），但用该 key 验签必须失败
     let _ = v.refresh().await;
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
     let claims = format!(
         "{{\"iss\":\"{issuer}\",\"sub\":\"x\",\"exp\":{}}}",
         now + 3600
@@ -520,24 +520,24 @@ async fn 明文_jwks_uri_默认必须拒绝() {
 
 /// 回归（Round 21）：OIDC client-credentials access token 常常缺失 `sub`
 /// 或把它设为 `null`；go-oidc 把两者都解成 `Subject == ""`，官方 frp 因而
-/// 接受。NFRP 的登录与后续校验必须同样接受，并把空 subject 正常绑定到会话。
+/// 接受。FrpX 的登录与后续校验必须同样接受，并把空 subject 正常绑定到会话。
 #[tokio::test]
 async fn 缺失_null_空_sub_的_token_可登录并完成后续校验() {
     let key = SigningKey::generate("kid-1");
     let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
     let (issuer, _h) = spawn_idp(jwks).await;
 
-    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    let v = OidcVerifier::new(cfg_for(&issuer, "frpx-test")).expect("构造验证器");
     v.refresh().await.expect("拉取 discovery + JWKS 失败");
     let auth = AuthProvider::Oidc(v.clone());
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
 
     for (label, sub_field) in [
         ("missing", ""),
         ("null", "\"sub\":null,"),
         ("empty", "\"sub\":\"\","),
     ] {
-        let tok = sign_access_token(&key, &issuer, "nfrp-test", sub_field, now + 3600);
+        let tok = sign_access_token(&key, &issuer, "frpx-test", sub_field, now + 3600);
         let run_id = format!("run-{label}");
         let (subject, pending) = auth
             .verify_login_pending(&tok, now as i64, &run_id, 300)
@@ -577,15 +577,15 @@ async fn 空_subject_的后续校验仍严格按会话绑定匹配() {
     let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
     let (issuer, _h) = spawn_idp(jwks).await;
 
-    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    let v = OidcVerifier::new(cfg_for(&issuer, "frpx-test")).expect("构造验证器");
     v.refresh().await.expect("拉取 discovery + JWKS 失败");
     let auth = AuthProvider::Oidc(v.clone());
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
 
-    let no_sub = sign_access_token(&key, &issuer, "nfrp-test", "", now + 3600);
-    let null_sub = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":null,", now + 3600);
-    let empty_sub = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":\"\",", now + 3600);
-    let alice = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":\"alice\",", now + 3600);
+    let no_sub = sign_access_token(&key, &issuer, "frpx-test", "", now + 3600);
+    let null_sub = sign_access_token(&key, &issuer, "frpx-test", "\"sub\":null,", now + 3600);
+    let empty_sub = sign_access_token(&key, &issuer, "frpx-test", "\"sub\":\"\",", now + 3600);
+    let alice = sign_access_token(&key, &issuer, "frpx-test", "\"sub\":\"alice\",", now + 3600);
 
     let (subject, pending) = auth
         .verify_login_pending(&no_sub, now as i64, "run-empty", 300)
@@ -670,15 +670,15 @@ async fn 缺失_sub_时_iss_aud_exp_校验仍必须生效() {
     let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
     let (issuer, _h) = spawn_idp(jwks).await;
 
-    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    let v = OidcVerifier::new(cfg_for(&issuer, "frpx-test")).expect("构造验证器");
     v.refresh().await.expect("拉取 discovery + JWKS 失败");
     let auth = AuthProvider::Oidc(v.clone());
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
 
     let cases = [
         (
             "wrong-iss",
-            sign_access_token(&key, "https://wrong.example", "nfrp-test", "", now + 3600),
+            sign_access_token(&key, "https://wrong.example", "frpx-test", "", now + 3600),
             "iss",
         ),
         (
@@ -688,7 +688,7 @@ async fn 缺失_sub_时_iss_aud_exp_校验仍必须生效() {
         ),
         (
             "expired",
-            sign_access_token(&key, &issuer, "nfrp-test", "", now.saturating_sub(60)),
+            sign_access_token(&key, &issuer, "frpx-test", "", now.saturating_sub(60)),
             "过期",
         ),
     ];
@@ -711,7 +711,7 @@ async fn 缺失_sub_时_iss_aud_exp_校验仍必须生效() {
     }
 
     // 完全没有 exp 的 token（也没有 sub）也必须拒绝。
-    let claims = format!("{{\"iss\":\"{issuer}\",\"aud\":\"nfrp-test\",\"iat\":{now}}}");
+    let claims = format!("{{\"iss\":\"{issuer}\",\"aud\":\"frpx-test\",\"iat\":{now}}}");
     let tok = sign_jwt(&key, &claims);
     let err = login_error(&auth, &tok, now as i64, "run-no-exp");
     assert!(err.contains("exp"), "缺 exp 必须被拒并指出 exp：{err}");
@@ -726,12 +726,12 @@ async fn 非字符串_sub_不能登录也不能作为后续凭证() {
     let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
     let (issuer, _h) = spawn_idp(jwks).await;
 
-    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    let v = OidcVerifier::new(cfg_for(&issuer, "frpx-test")).expect("构造验证器");
     v.refresh().await.expect("拉取 discovery + JWKS 失败");
     let auth = AuthProvider::Oidc(v.clone());
-    let now = nfrp_common::util::now_unix_secs();
+    let now = frpx_common::util::now_unix_secs();
 
-    let empty_tok = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":\"\",", now + 3600);
+    let empty_tok = sign_access_token(&key, &issuer, "frpx-test", "\"sub\":\"\",", now + 3600);
     let (subject, pending) = auth
         .verify_login_pending(&empty_tok, now as i64, "run-empty", 300)
         .expect("空串 sub 应能登录");
@@ -744,7 +744,7 @@ async fn 非字符串_sub_不能登录也不能作为后续凭证() {
         ("array", "\"sub\":[\"alice\"],"),
         ("object", "\"sub\":{\"name\":\"alice\"},"),
     ] {
-        let tok = sign_access_token(&key, &issuer, "nfrp-test", sub_field, now + 3600);
+        let tok = sign_access_token(&key, &issuer, "frpx-test", sub_field, now + 3600);
         // Round 29 对齐 go-oidc：`IDToken.Subject` 是 string，非字符串会让
         // `Verify` 在 JSON 解码阶段直接失败（不再先验签成功、到取 subject 才拒）。
         let err = v

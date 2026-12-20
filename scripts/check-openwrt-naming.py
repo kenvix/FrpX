@@ -4,13 +4,15 @@
 用途：汇总比对 install-openwrt.sh / release.py / release.yml / ci.yml /
 e2e_openwrt.py / openwrt/README.md / 下载页 / Android / 源码包脚本里的包名：
 
-  1. 只用连字符命名，且不带版本号：`nfrp-linux-amd64.tar.gz`；
+  1. 只用连字符命名，且不带版本号：`frpx-linux-amd64.tar.gz`；
   2. mipsel 写成 linux-mipsle（对齐官方 frp 的 mipsle，不是 mipsel 直译）；
   3. Windows 与 Android 用 .zip，其余平台用 .tar.gz；
   4. 三个权威来源（安装器 / release.yml / openwrt README）各自覆盖全部 5 个
      Linux 包名，缺一个就红。
+  5. 可选构建变体 `frpx-<variant>-<platform>.tar.gz` 必须同时使用合法的
+     variant 与 platform；`min-size-oz` 只允许出现在 MIPS / MIPSLE。
 
-历史说明：v0.7.7 之前有一版试过下划线（nfrp-linux_amd64.tar.gz），
+历史说明：v0.7.7 之前有一版试过下划线（frpx-linux_amd64.tar.gz），
 安装器保留了下划线回退兼容，所以 install-openwrt.sh 与 openwrt/README.md
 允许出现下划线形式，但只允许在历史说明/回退逻辑里，其它文件一律禁止。
 
@@ -32,6 +34,8 @@ CANONICAL = {
     "linux-mipsle",
     "linux-mips",
 }
+VARIANTS = ("performance", "min-size", "min-size-oz")
+OZ_PLATFORMS = {"linux-mipsle", "linux-mips"}
 # 下划线形式：只允许出现在历史兼容说明里
 LEGACY_UNDERSCORE = {
     "linux_amd64",
@@ -119,35 +123,41 @@ def main() -> int:
         if missing:
             errors.append(f"{rel} 缺少包名: {', '.join(sorted(missing))}")
 
-    # 4) 任何 nfrp-<linux-*>.<ext> 必须是规范名，且 Linux 包不能用 zip
-    pkg_re = re.compile(r"nfrp-(linux[-_][a-z0-9_-]+?)\.(tar\.gz|zip|tgz)")
+    # 4) 默认与变体包名都必须是规范名，且 Linux 包不能用 zip
+    pkg_re = re.compile(
+        r"frpx-(?:(?P<variant>min-size-oz|min-size|performance)-)?"
+        r"(?P<platform>linux[-_][a-z0-9_-]+?)\.(?P<ext>tar\.gz|zip|tgz)"
+    )
     for rel, text in scanned.items():
         if rel in UNDERSCORE_EXEMPT:
-            # 历史兼容说明里会出现旧的 nfrp-linux_xxx.tar.gz，属于有意保留
+            # 历史兼容说明里会出现旧的 frpx-linux_xxx.tar.gz，属于有意保留
             continue
         for m in pkg_re.finditer(text):
-            plat, ext = m.group(1), m.group(2)
+            variant, plat, ext = m.group("variant"), m.group("platform"), m.group("ext")
+            label = f"frpx-{variant + '-' if variant else ''}{plat}.{ext}"
             if plat not in CANONICAL:
-                errors.append(f"{rel} 出现非规范包名: nfrp-{plat}.{ext}")
+                errors.append(f"{rel} 出现非规范包名: {label}")
+            if variant == "min-size-oz" and plat not in OZ_PLATFORMS:
+                errors.append(f"{rel} 的 -Oz 极限体积包只能用于 MIPS/MIPSLE: {label}")
             if ext in ("zip", "tgz"):
-                errors.append(f"{rel} 的 Linux 包扩展名不对: nfrp-{plat}.{ext}")
+                errors.append(f"{rel} 的 Linux 包扩展名不对: {label}")
 
     # 5) Windows / Android 必须是 zip，且不带版本号
     for rel in [".github/workflows/release.yml", "docs/index.html"]:
         text = scanned[rel]
-        if "nfrp-windows-amd64.zip" not in text:
-            errors.append(f"{rel} 缺少 nfrp-windows-amd64.zip")
-        if re.search(r"nfrp-windows[_-]amd64\.(tar\.gz|tgz)", text):
+        if "frpx-windows-amd64.zip" not in text:
+            errors.append(f"{rel} 缺少 frpx-windows-amd64.zip")
+        if re.search(r"frpx-windows[_-]amd64\.(tar\.gz|tgz)", text):
             errors.append(f"{rel} 的 Windows 包不是 zip")
     android_py = scanned["scripts/pack_android.py"]
-    if "nfrp-android.zip" not in android_py:
-        errors.append("scripts/pack_android.py 未输出 nfrp-android.zip")
-    if re.search(r"nfrp-android-v", android_py):
+    if "frpx-android.zip" not in android_py:
+        errors.append("scripts/pack_android.py 未输出 frpx-android.zip")
+    if re.search(r"frpx-android-v", android_py):
         errors.append("scripts/pack_android.py 的 Android 包仍然带版本号")
 
     # 6) 源码包不带版本号
-    if "nfrp-src.tar.gz" not in scanned["scripts/make_src_tarball.py"]:
-        errors.append("scripts/make_src_tarball.py 未输出 nfrp-src.tar.gz")
+    if "frpx-src.tar.gz" not in scanned["scripts/make_src_tarball.py"]:
+        errors.append("scripts/make_src_tarball.py 未输出 frpx-src.tar.gz")
 
     if errors:
         print("命名一致性检查失败：")

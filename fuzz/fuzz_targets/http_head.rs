@@ -13,7 +13,7 @@
 //! （不碰网络、不写文件）。
 
 use libfuzzer_sys::fuzz_target;
-use nfrp_common::{http1, http_relay};
+use frpx_common::{http1, http_relay};
 use std::sync::Once;
 
 static LIMITS: Once = Once::new();

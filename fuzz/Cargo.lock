@@ -371,6 +371,61 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ce7134b9999ecaf8bcd65542e436736ef32ddca1b3e06094cb6ec5755203b80"
 
 [[package]]
+name = "frpx-common"
+version = "1.4.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "aws-lc-rs",
+ "base64",
+ "bytes",
+ "futures",
+ "hkdf",
+ "hmac",
+ "libc",
+ "md-5",
+ "miniz_oxide 0.8.9",
+ "portable-atomic",
+ "pprof",
+ "quinn",
+ "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "schannel",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "snap",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "unsafe-libyaml-norway",
+ "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
+ "yamux",
+]
+
+[[package]]
+name = "frpx-fuzz"
+version = "0.0.0"
+dependencies = [
+ "frpx-common",
+ "futures",
+ "libfuzzer-sys",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -725,60 +780,6 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
-
-[[package]]
-name = "nfrp-common"
-version = "1.2.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "anyhow",
- "aws-lc-rs",
- "base64",
- "bytes",
- "futures",
- "hkdf",
- "hmac",
- "libc",
- "md-5",
- "miniz_oxide 0.8.9",
- "portable-atomic",
- "pprof",
- "quinn",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "rustls-native-certs",
- "schannel",
- "serde",
- "serde_ignored",
- "serde_json",
- "sha1",
- "sha2",
- "snap",
- "socket2",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-subscriber",
- "unsafe-libyaml-norway",
- "webpki-roots 0.26.11",
- "yamux",
-]
-
-[[package]]
-name = "nfrp-fuzz"
-version = "0.0.0"
-dependencies = [
- "futures",
- "libfuzzer-sys",
- "nfrp-common",
- "serde_json",
- "toml",
-]
 
 [[package]]
 name = "nix"

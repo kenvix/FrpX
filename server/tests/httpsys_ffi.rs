@@ -3,7 +3,7 @@
 // across test threads. `#[tokio::test]` uses a current-thread runtime, so
 // holding that guard across await points cannot self-deadlock.
 #![allow(clippy::await_holding_lock)]
-//! Real-socket integration tests for `nfrp_server::httpsys_ffi`.
+//! Real-socket integration tests for `frpx_server::httpsys_ffi`.
 //!
 //! These bind loopback HTTP.sys URL prefixes on ephemeral high ports, so they
 //! run as a normal (non-admin) Windows user. HTTP.sys tests are serialised with
@@ -19,7 +19,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use nfrp_server::httpsys_ffi::{
+use frpx_server::httpsys_ffi::{
     HttpSysDispatch, HttpSysQueue, RawHttpRequest, MAX_BIND_URLS, MAX_RECEIVE_THREADS,
     MAX_REQUEST_HEADER_BYTES,
 };

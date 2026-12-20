@@ -1,7 +1,7 @@
 //! Round 21 extra x35-quic：服务端 QUIC 半开握手必须按 quic-go 的 5s
 //! `HandshakeIdleTimeout` 关闭，而不是等 quinn 的 60s `max_idle_timeout`。
 //!
-//! 这里起一个**真的** `nfrp-server` QUIC 监听：客户端在证书校验里卡住
+//! 这里起一个**真的** `frpx-server` QUIC 监听：客户端在证书校验里卡住
 //! （只发 ClientHello，迟迟不发 TLS Finished），超过 5s 后再放开。若服务端
 //! 没有握手 deadline，放开后握手会正常完成、连接继续保持；有 deadline 时
 //! 服务端早已发 CONNECTION_CLOSE，客户端应很快看到连接被关闭。
@@ -15,11 +15,11 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{self, quic},
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_rustls::rustls::{
     self,

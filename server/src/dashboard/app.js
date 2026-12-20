@@ -23,7 +23,7 @@ $('nav').innerHTML=Object.entries(tabs).map(([k,v])=>`<a href="#${k}">${v}</a>`)
 let tab,rows=[],filtered=[],columns=[],page=1,size=Number(localStorage.frpxSize)||20,sortKey='',dir=1,paused=false,busy=false,updated='',generation=0,clients=[],proxies=[],stats={},audit=[],ports=[],samples=[],current=null;
 const dialog=$('dialog');
 async function api(path,data){
- const r=await fetch(path,{cache:'no-store',...(data?{method:'POST',headers:{'Content-Type':'application/json','X-Nfrp-Csrf':'1'},body:JSON.stringify(data)}:{})});
+ const r=await fetch(path,{cache:'no-store',...(data?{method:'POST',headers:{'Content-Type':'application/json','X-Frpx-Csrf':'1'},body:JSON.stringify(data)}:{})});
  if(r.status===401){location.replace('/'+location.hash);throw Error('登录已过期')}
  const j=await r.json();if(!r.ok)throw Error(j.error?.message||j.msg||j.message||'请求失败 ('+r.status+')');
  return j.data??j

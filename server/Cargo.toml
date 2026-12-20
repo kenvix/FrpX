@@ -1,5 +1,5 @@
 [package]
-name = "nfrp-server"
+name = "frpx-server"
 description = "FrpX 服务端：控制连接 + 工作连接，TCP 端口转发"
 version.workspace = true
 edition.workspace = true
@@ -12,23 +12,23 @@ keywords = ["frp", "proxy", "tunnel", "server", "nat"]
 categories = ["network-programming"]
 
 [[bin]]
-name = "nfrp-server"
+name = "frpx-server"
 path = "src/main.rs"
 
 [features]
 # 可选数据面能力，默认全开 —— 发布产物的代码路径与行为跟以前完全一致。
 # 关掉只用于裁剪体积/攻击面（例如只做 tcp/http 转发的服务器不需要 vnet/kcp）。
-# ★ nfrp-common 由根 Cargo.toml 的 [workspace.dependencies] 以
+# ★ frpx-common 由根 Cargo.toml 的 [workspace.dependencies] 以
 #   default-features = false 提供（成员里的同名写法在 edition 2021 下会被
 #   Cargo 忽略）；所需能力必须在 default 里逐项转发。否则
-#   `--no-default-features` 仍会沿普通依赖边打开 nfrp-common 的 default
+#   `--no-default-features` 仍会沿普通依赖边打开 frpx-common 的 default
 #   （nlink/vnet/kcp/pprof 全在）。
 default = ["nlink", "vnet", "ssh_gateway", "kcp", "pprof"]
-nlink = ["nfrp-common/nlink"]
-vnet = ["nfrp-common/vnet"]
+nlink = ["frpx-common/nlink"]
+vnet = ["frpx-common/vnet"]
 ssh_gateway = ["dep:russh", "dep:rand010"]
-kcp = ["nfrp-common/kcp"]
-pprof = ["nfrp-common/pprof"]
+kcp = ["frpx-common/kcp"]
+pprof = ["frpx-common/pprof"]
 
 [dependencies]
 maxminddb = "0.24"
@@ -36,7 +36,7 @@ memmap2 = "0.9.12"
 portable-atomic = { workspace = true }
 quinn = { workspace = true }
 base64.workspace = true
-nfrp-common = { workspace = true, default-features = false }
+frpx-common = { workspace = true, default-features = false }
 
 anyhow = { workspace = true }
 bytes = { workspace = true }
@@ -84,7 +84,7 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [lib]
-name = "nfrp_server"
+name = "frpx_server"
 path = "src/lib.rs"
 
 [dev-dependencies]

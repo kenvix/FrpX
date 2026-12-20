@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use nfrp_common::frp::{quic, tls};
+use frpx_common::frp::{quic, tls};
 
 fn fixture(name: &str) -> String {
     format!(

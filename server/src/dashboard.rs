@@ -23,7 +23,7 @@ use crate::{
     observability::{encode_prometheus, Snapshot},
     registry::Registry,
 };
-use nfrp_common::{config::ServerConfig, http1};
+use frpx_common::{config::ServerConfig, http1};
 
 /// 面板的鉴权信息；`None` 表示不校验（只建议在回环地址上这样配）。
 pub(crate) mod geo;
@@ -38,13 +38,13 @@ pub type DashboardAuth = Arc<RwLock<Option<(String, String)>>>;
 pub const HEALTHZ_PATH: &str = "/api/healthz";
 
 /// 浏览器通过同源请求头确认写操作。
-pub const CSRF_HEADER: &str = "x-nfrp-csrf";
+pub const CSRF_HEADER: &str = "x-frpx-csrf";
 
 /// [`CSRF_HEADER`] 的唯一合法取值。
 pub const CSRF_HEADER_VALUE: &str = "1";
 
 /// Prometheus 指标名前缀。
-const METRIC_PREFIX: &str = "nfrp";
+const METRIC_PREFIX: &str = "frpx";
 
 /// 面板所有响应都会带的**安全响应头**。
 ///
@@ -96,7 +96,7 @@ const SEC_HEADERS: &[(&str, &str)] = &[
 
 /// 默认（未配置 `assetsDir`）时的内嵌 favicon：16×16 ICO（1 个 PNG 图块，
 /// 132 字节）。官方内嵌 dist 的 favicon 在默认配置下 `/favicon.ico` 回
-/// 200 `image/x-icon`；NFRP 没有前端 dist，用这个合法的小图标占位，避免
+/// 200 `image/x-icon`；FrpX 没有前端 dist，用这个合法的小图标占位，避免
 /// 默认面板 favicon 404。
 const FALLBACK_FAVICON_ICO_B64: &str = "AAABAAEAEBAAAAAAIABuAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/YQAAADVJREFUeJxjVNHU/89AAWCiRDNVDGBBF7h97QIKP3I5qvyZZgPquoBp1ACGUQMYGBiHfmYCAE7DCBc1GWttAAAAAElFTkSuQmCC";
 
@@ -142,7 +142,7 @@ pub async fn run_with_tls(
     // 这里也不看请求的 `Host`，否则攻击者随便填一个回环名字就绕过了。
     let loopback_only = match listener.local_addr() {
         Ok(a) => ip_is_loopback(a.ip()),
-        Err(_) => nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr()),
+        Err(_) => frpx_common::util::is_loopback_addr(cfg.effective_dashboard_addr()),
     };
     tracing::info!(
         "面板已启动：{}  （/ 面板、/metrics 指标、/api/status 状态，{}）",
@@ -391,7 +391,7 @@ where
     // `Host` 同源。攻击者页面 `http://evil.example:7500` 通过 DNS rebinding
     // 解析到 127.0.0.1 后，浏览器发出的 `Host` 和 `Origin` 都是
     // `evil.example:7500` ⇒ 同源校验照样通过；回环 + 无鉴权的面板于是对
-    // 任意网站开放（可读 `/api/status`，还能带 `X-Nfrp-Csrf: 1` 踢人 / 改代理）。
+    // 任意网站开放（可读 `/api/status`，还能带 `X-Frpx-Csrf: 1` 踢人 / 改代理）。
     //
     // 只要**监听器实际绑定在回环地址**上，这里在健康检查、会话认证 和
     // 任何 dispatch 之前先要求：`Host` 的 hostname 必须是 `localhost` 或
@@ -426,7 +426,7 @@ where
     // URL.Path 含 `//` / `.` / `..` 时官方 301 到 clean path（空 body、无
     // Content-Type、保留 query）。例：`/api//serverinfo`、
     // `/api/v2/clients/..%2F..%2Fusers?x=1`、`/debug/pprof//`。
-    if let Some(location) = nfrp_common::pprof_http::clean_path_redirect(path, query) {
+    if let Some(location) = frpx_common::pprof_http::clean_path_redirect(path, query) {
         let mut headers: Vec<(&str, &str)> = vec![("Location", location.as_str())];
         headers.extend_from_slice(SEC_HEADERS);
         send(&mut stream, 301, "", b"", &headers, head_only).await?;
@@ -441,7 +441,7 @@ where
     // 早先它排在鉴权后面，于是探针永远拿到 401 —— 容器会被反复重启。
     // 注意：`/metrics` 不在此列，它含业务信息，访问时需要有效会话。
     // 官方 webServer 的 `/healthz`：handler 只 `WriteHeader(200)`，任何方法都
-    // 回 200 空 body（官方真实探测；POST 也是 200）。NFRP 的 `/api/healthz`
+    // 回 200 空 body（官方真实探测；POST 也是 200）。FrpX 的 `/api/healthz`
     // 是扩展别名，保留 `ok\n` 给既有探针/测试。
     if path == "/healthz" {
         send(
@@ -486,14 +486,14 @@ where
     //
     // 官方 `pkg/util/http/server.go::registerPprofHandlers` 把 pprof 注册在**根**
     // router 上（带 会话认证 的 subrouter 之外）⇒ 匿名可访问、任意方法、
-    // 也没有 CSRF 要求。NFRP 之前把它排在鉴权与 CSRF 之后，而且只有 2 条路由。
+    // 也没有 CSRF 要求。FrpX 之前把它排在鉴权与 CSRF 之后，而且只有 2 条路由。
     // 这里按官方顺序在 `loopback_host_gate` 与 `/healthz` 之后、会话认证
     // 之前接管；路由矩阵与响应构造在 `common::pprof_http` 里（与 metricsServer
     // 共用一套，scope 不同）。
     //
     // 关闭时官方没有这些路由：未带凭据也应是 404（不是 401），所以关闭分支
-    // 同样放在鉴权之前，只回 NFRP 的可操作提示。
-    if nfrp_common::pprof_http::owns_path(nfrp_common::pprof_http::PprofScope::WebServer, path) {
+    // 同样放在鉴权之前，只回 FrpX 的可操作提示。
+    if frpx_common::pprof_http::owns_path(frpx_common::pprof_http::PprofScope::WebServer, path) {
         if !cfg.effective_pprof_enable() {
             send(
                 &mut stream,
@@ -507,14 +507,14 @@ where
             return Ok(());
         }
         let reply = if watch_disconnect {
-            nfrp_common::pprof_http::reply_watching_disconnect(
-                nfrp_common::pprof_http::PprofScope::WebServer,
+            frpx_common::pprof_http::reply_watching_disconnect(
+                frpx_common::pprof_http::PprofScope::WebServer,
                 &req,
                 &mut stream,
             )
             .await
         } else {
-            nfrp_common::pprof_http::reply(nfrp_common::pprof_http::PprofScope::WebServer, &req)
+            frpx_common::pprof_http::reply(frpx_common::pprof_http::PprofScope::WebServer, &req)
                 .await
         };
         if let Some(reply) = reply {
@@ -576,7 +576,7 @@ where
     // 会绕过下面「DELETE /api/proxies 必须过 CSRF」的闸门（r29 F6）。
     // 只对判定/错误信封用 decoded；传给 api_v2 的仍是原始 path（它自己解一次，
     // 避免 `%2570` 这类双重解码改变官方 URL.Path 语义）。
-    let decoded_path = nfrp_common::http1::percent_decode_path(path);
+    let decoded_path = frpx_common::http1::percent_decode_path(path);
 
     // ---- CSRF 防线：所有 POST（v1 与 v2）在**任何 dispatch 之前**统一校验 ----
     //
@@ -587,12 +587,12 @@ where
     // 2. **Sec-Fetch-Site 里只要出现 cross-site 令牌就拒绝**（包括 HTTP.sys /
     //    中间层把重复头合并成 `same-origin, cross-site` 的形态）；
     // 3. 只要请求带了 `Origin` / `Referer` / `Sec-Fetch-Site` 任意一个浏览器
-    //    元数据，就**必须**带自定义头 `X-Nfrp-Csrf: 1`。HTML 表单设置不了
+    //    元数据，就**必须**带自定义头 `X-Frpx-Csrf: 1`。HTML 表单设置不了
     //    自定义头；跨站 fetch 想加它要先过 CORS 预检，而面板不回预检 ⇒
     //    跨站脚本也发不出写请求。
     //
     // 官方 frps SDK / curl 等非浏览器调用方不带任何浏览器元数据，也不再强制
-    // 要求这个 NFRP 私有头（官方 frp v0.72.1 的写 API 因此可直接兼容）；若它们
+    // 要求这个 FrpX 私有头（官方 frp v0.72.1 的写 API 因此可直接兼容）；若它们
     // 显式带了该头，取值仍会校验。重复头（包括 HTTP.sys 合并成的 `1, 1`）逐
     // 令牌校验。
     //
@@ -638,12 +638,12 @@ where
     // ---- 官方 frp v0.72.1 的 v1 管理 API 兼容路由 ----
     //
     // 位置：鉴权 + CSRF 之后、非 v2 方法总闸与 `api_v2::route` 之前。
-    // * 放在鉴权/CSRF 之后 ⇒ 与 NFRP 面板同等权限与写保护；
+    // * 放在鉴权/CSRF 之后 ⇒ 与 FrpX 面板同等权限与写保护；
     // * 放在方法总闸之前 ⇒ `DELETE /api/proxies`（官方唯一非 POST 写接口）
     //   不会先被 405 拦住（它的 CSRF 已在上面的条件里覆盖）；
     // * 只接管 `/api/serverinfo`、`/api/proxy/*`、`/api/proxies/{name}`、
     //   `/api/traffic/*`、`/api/clients[/{key}]`、`DELETE /api/proxies`；
-    //   `POST /api/proxies/add|remove`、`POST /api/clients/kick` 等 NFRP
+    //   `POST /api/proxies/add|remove`、`POST /api/clients/kick` 等 FrpX
     //   既有路由在 `route_official` 里返回 None，仍走下面的老分支。
     if let Some(resp) = api_v2::route_official(&registry, &cfg, method, path, query) {
         // 官方 405（MethodNotAllowedHandler）是空 body 且没有 Content-Type；
@@ -693,7 +693,7 @@ where
     //   v1 那些老路径一个字节都不会被碰到。
     if let Some(resp) = api_v2::route(&registry, &cfg, method, path, query, body).await {
         // 官方未知 `/api/v2/*` 是纯文本 404（`404 page not found\n`）；
-        // NFRP 自己的 v2 路由仍回 JSON 信封。
+        // FrpX 自己的 v2 路由仍回 JSON 信封。
         let ctype = if resp.body.is_empty() {
             // 官方 v2 方法不对 = 405 空 body，无 Content-Type。
             ""
@@ -953,8 +953,8 @@ fn loopback_host_gate(
 ///
 /// * 带 `Origin` / `Referer` / `Sec-Fetch-Site` 任意一个（浏览器来源）：
 ///   Origin/Referer 必须同源，`Sec-Fetch-Site` 不得含 `cross-site` 令牌，
-///   且必须带合法的 `X-Nfrp-Csrf`；
-/// * 一个浏览器元数据都没有（官方 SDK / curl）：不强制 `X-Nfrp-Csrf`，
+///   且必须带合法的 `X-Frpx-Csrf`；
+/// * 一个浏览器元数据都没有（官方 SDK / curl）：不强制 `X-Frpx-Csrf`，
 ///   但若显式带了仍逐令牌校验；
 /// * 重复头按 RFC 逗号列表逐令牌解析（兼容 HTTP.sys 合并重复头）。
 fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
@@ -1190,7 +1190,7 @@ async fn admin_dispatch(
             let proxy = v
                 .get("proxy")
                 .ok_or_else(|| "缺少 proxy 配置".to_string())?;
-            let p: nfrp_common::config::ProxyConfig = serde_json::from_value(proxy.clone())
+            let p: frpx_common::config::ProxyConfig = serde_json::from_value(proxy.clone())
                 .map_err(|e| format!("proxy 配置解析失败：{e}"))?;
             admin::add_proxy(cfg, registry, &run_id, p).await
         }
@@ -1207,7 +1207,7 @@ async fn admin_dispatch(
 
 /// 定长比较：避免通过响应时间推测密码。
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    nfrp_common::frp::msg::constant_time_eq(a, b)
+    frpx_common::frp::msg::constant_time_eq(a, b)
 }
 
 static SEC_HEADERS_WITH_ALLOW: [(&str, &str); SEC_HEADERS.len() + 1] = concat_headers_allow();
@@ -1288,7 +1288,7 @@ where
 /// 面板通用安全头（同名不重复）。HEAD 仍只发头、`Content-Length` 用真实长度。
 async fn send_pprof<S>(
     stream: &mut S,
-    reply: nfrp_common::pprof_http::PprofReply,
+    reply: frpx_common::pprof_http::PprofReply,
     head_only: bool,
     watch_disconnect: bool,
 ) -> anyhow::Result<()>
@@ -1782,7 +1782,7 @@ mod tests {
         }
 
         // 对照：真正的 `/healthz` 仍然免鉴权回 200；官方 handler 只写状态码，
-        // 所以 body 为空（NFRP 的 `/api/healthz` 扩展仍回 `ok\n`）。
+        // 所以 body 为空（FrpX 的 `/api/healthz` 扩展仍回 `ok\n`）。
         let resp = raw_dashboard(
             Arc::new(Registry::unlimited()),
             b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(),
@@ -1817,7 +1817,7 @@ mod tests {
         request_bytes(
             "POST",
             "/api/session/login",
-            &["Content-Type: application/json", "X-Nfrp-Csrf: 1"],
+            &["Content-Type: application/json", "X-Frpx-Csrf: 1"],
             &body,
         )
     }
@@ -1999,7 +1999,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -2049,7 +2049,7 @@ mod tests {
         assert!(resp.contains("\"api\":\"v2\""), "缺少版本标识：{resp}");
 
         // ③ query 要真的生效：非法的分页参数必须被拒，而不是悄悄回第一页。
-        // 原生 NFRP 形状用 `?all=1` 显式选择（默认已是官方信封）。
+        // 原生 FrpX 形状用 `?all=1` 显式选择（默认已是官方信封）。
         let resp = http_get(addr, "/api/v2/clients?all=1&page=0", Some(("u", "p"))).await;
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
         assert!(resp.contains("bad_request"), "{resp}");
@@ -2464,7 +2464,7 @@ mod tests {
     fn csrf_check_对_host_歧义从严() {
         let only_origin = http1::parse_str(
             "POST /api/clients/kick HTTP/1.1\r\nOrigin: http://localhost\r\n\
-             X-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             X-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(
             csrf_check(&only_origin, "http").is_err(),
@@ -2473,7 +2473,7 @@ mod tests {
 
         let duplicate_ok = http1::parse_str(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\
-             Origin: http://localhost\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Origin: http://localhost\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(
             csrf_check(&duplicate_ok, "http").is_ok(),
@@ -2482,7 +2482,7 @@ mod tests {
 
         let duplicate_evil = http1::parse_str(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\
-             X-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             X-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(
             csrf_check(&duplicate_evil, "http").is_err(),
@@ -2491,7 +2491,7 @@ mod tests {
     }
 
     /// Round 27：官方 SDK / curl 不带任何浏览器元数据时不再强制
-    /// `X-Nfrp-Csrf`；但浏览器元数据（Origin / Referer / Sec-Fetch-Site）
+    /// `X-Frpx-Csrf`；但浏览器元数据（Origin / Referer / Sec-Fetch-Site）
     /// 一旦出现仍强制。HTTP.sys 合并后的逗号列表逐令牌校验。
     #[test]
     fn csrf_check_非浏览器可省略自定义头_浏览器元数据仍强制() {
@@ -2505,13 +2505,13 @@ mod tests {
         );
         assert!(
             csrf_check(&sdk, "http").is_ok(),
-            "非浏览器写请求不应强制 NFRP 私有 CSRF 头"
+            "非浏览器写请求不应强制 FrpX 私有 CSRF 头"
         );
 
         // 显式带了错误取值仍拒绝（不能因为“头可选”就放过错误值）。
         let wrong = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             X-Nfrp-Csrf: 0\r\nContent-Length: 0\r\n\r\n",
+             X-Frpx-Csrf: 0\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&wrong, "http").is_err());
 
@@ -2523,7 +2523,7 @@ mod tests {
         assert!(csrf_check(&sfs_only, "http").is_err());
         let sfs_only_ok = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Sec-Fetch-Site: same-origin\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Sec-Fetch-Site: same-origin\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&sfs_only_ok, "http").is_ok());
 
@@ -2531,13 +2531,13 @@ mod tests {
         // cross-site 就拒绝，即使带了正确 CSRF 头。
         let comma_cross = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             X-Nfrp-Csrf: 1\r\nSec-Fetch-Site: same-origin, cross-site\r\n\
+             X-Frpx-Csrf: 1\r\nSec-Fetch-Site: same-origin, cross-site\r\n\
              Content-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&comma_cross, "http").is_err());
         let dup_cross = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             X-Nfrp-Csrf: 1\r\nSec-Fetch-Site: same-origin\r\n\
+             X-Frpx-Csrf: 1\r\nSec-Fetch-Site: same-origin\r\n\
              Sec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&dup_cross, "http").is_err());
@@ -2546,19 +2546,19 @@ mod tests {
         // 任一不是 1（`1, 0`）仍拒绝。
         let dup_token_ok = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1\r\n\
-             X-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Origin: http://localhost:7500\r\nX-Frpx-Csrf: 1\r\n\
+             X-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&dup_token_ok, "http").is_ok());
         let comma_token_ok = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1, 1\r\n\
+             Origin: http://localhost:7500\r\nX-Frpx-Csrf: 1, 1\r\n\
              Content-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&comma_token_ok, "http").is_ok());
         let comma_token_bad = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1, 0\r\n\
+             Origin: http://localhost:7500\r\nX-Frpx-Csrf: 1, 0\r\n\
              Content-Length: 0\r\n\r\n",
         );
         assert!(csrf_check(&comma_token_bad, "http").is_err());
@@ -2626,18 +2626,18 @@ mod tests {
 
         let ok_tls = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Origin: https://localhost:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Origin: https://localhost:7500\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(loopback_host_gate(&ok_tls, "https", true).is_ok());
 
         let ok_v6 = req("POST /api/clients/kick HTTP/1.1\r\nHost: [::1]:7500\r\n\
-             Origin: http://[::1]:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n");
+             Origin: http://[::1]:7500\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n");
         assert!(loopback_host_gate(&ok_v6, "http", true).is_ok());
 
         // DNS rebinding 的典型请求：Host 与 Origin 都是攻击者域名（彼此自洽）。
         let rebind = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: evil.example:7500\r\n\
-             Origin: http://evil.example:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Origin: http://evil.example:7500\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         let (status, reason) = loopback_host_gate(&rebind, "http", true).unwrap_err();
         assert_eq!(status, 403, "{reason}");
@@ -2646,7 +2646,7 @@ mod tests {
         // Host 是回环名字，但 Origin 不同源 → 403。
         let bad_origin = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Origin: http://evil.example:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Origin: http://evil.example:7500\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         let (status, reason) = loopback_host_gate(&bad_origin, "http", true).unwrap_err();
         assert_eq!(status, 403, "{reason}");
@@ -2665,7 +2665,7 @@ mod tests {
         // TLS 监听器只认 https Origin。
         let http_on_tls = req(
             "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
-             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+             Origin: http://localhost:7500\r\nX-Frpx-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
         );
         assert_eq!(
             loopback_host_gate(&http_on_tls, "https", true)
@@ -2707,7 +2707,7 @@ mod tests {
         let kick = |host: &str, origin: &str, body: &str| -> Vec<u8> {
             format!(
                 "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
-                 X-Nfrp-Csrf: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                 X-Frpx-Csrf: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .into_bytes()
@@ -2725,7 +2725,7 @@ mod tests {
         );
         assert!(!resp.contains("\"clients\""), "不得泄露状态数据：{resp}");
 
-        // 写：旧实现里 Host/Origin 自洽 + X-Nfrp-Csrf 就能踢人。
+        // 写：旧实现里 Host/Origin 自洽 + X-Frpx-Csrf 就能踢人。
         let resp = raw_dashboard_loopback_no_auth(
             registry.clone(),
             kick("evil.example:7500", "http://evil.example:7500", &body),
@@ -2867,7 +2867,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Origin: http://evil.example", "X-Nfrp-Csrf: 1"],
+                &["Origin: http://evil.example", "X-Frpx-Csrf: 1"],
                 &body,
             ),
         )
@@ -2885,7 +2885,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Referer: http://evil.example/attack.html", "X-Nfrp-Csrf: 1"],
+                &["Referer: http://evil.example/attack.html", "X-Frpx-Csrf: 1"],
                 &body,
             ),
         )
@@ -2903,7 +2903,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Origin: null", "X-Nfrp-Csrf: 1"],
+                &["Origin: null", "X-Frpx-Csrf: 1"],
                 &body,
             ),
         )
@@ -2940,7 +2940,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Origin: http://localhost", "X-Nfrp-Csrf: 0"],
+                &["Origin: http://localhost", "X-Frpx-Csrf: 0"],
                 &body,
             ),
         )
@@ -2961,7 +2961,7 @@ mod tests {
                 &[
                     "Origin: http://localhost",
                     "Origin: http://evil.example",
-                    "X-Nfrp-Csrf: 1",
+                    "X-Frpx-Csrf: 1",
                 ],
                 &body,
             ),
@@ -2980,7 +2980,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Sec-Fetch-Site: cross-site", "X-Nfrp-Csrf: 1"],
+                &["Sec-Fetch-Site: cross-site", "X-Frpx-Csrf: 1"],
                 &body,
             ),
         )
@@ -3000,8 +3000,8 @@ mod tests {
                 "/api/clients/kick",
                 &[
                     "Origin: http://localhost",
-                    "X-Nfrp-Csrf: 1",
-                    "X-Nfrp-Csrf: 0",
+                    "X-Frpx-Csrf: 1",
+                    "X-Frpx-Csrf: 0",
                 ],
                 &body,
             ),
@@ -3036,7 +3036,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Origin: http://localhost", "X-Nfrp-Csrf: 1"],
+                &["Origin: http://localhost", "X-Frpx-Csrf: 1"],
                 &body,
             ),
             true,
@@ -3060,7 +3060,7 @@ mod tests {
                 &[
                     "Origin: http://127.0.0.1:7500",
                     "Content-Type: application/json",
-                    "X-Nfrp-Csrf: 1",
+                    "X-Frpx-Csrf: 1",
                 ],
                 &body,
             ),
@@ -3080,7 +3080,7 @@ mod tests {
             raw(
                 "127.0.0.1:7500",
                 "/api/v2/clients/kick",
-                &["Origin: http://127.0.0.1:7500", "X-Nfrp-Csrf: 1"],
+                &["Origin: http://127.0.0.1:7500", "X-Frpx-Csrf: 1"],
                 &body,
             ),
         )
@@ -3096,7 +3096,7 @@ mod tests {
         let body = kick_body("csrf-cli");
         let resp = raw_dashboard(
             registry.clone(),
-            raw("localhost", "/api/clients/kick", &["X-Nfrp-Csrf: 1"], &body),
+            raw("localhost", "/api/clients/kick", &["X-Frpx-Csrf: 1"], &body),
         )
         .await;
         assert!(
@@ -3112,7 +3112,7 @@ mod tests {
             raw(
                 "localhost:7500",
                 "/api/clients/kick",
-                &["Referer: http://localhost:7500/", "X-Nfrp-Csrf: 1"],
+                &["Referer: http://localhost:7500/", "X-Frpx-Csrf: 1"],
                 &body,
             ),
         )
@@ -3130,7 +3130,7 @@ mod tests {
             raw(
                 "localhost",
                 "/api/clients/kick",
-                &["Origin: https://localhost", "X-Nfrp-Csrf: 1"],
+                &["Origin: https://localhost", "X-Frpx-Csrf: 1"],
                 &body,
             ),
             true,
@@ -3221,10 +3221,10 @@ mod tests {
         let body = r#"{"password":"p"}"#;
         for headers in [
             vec!["Content-Type: application/json"],
-            vec!["Content-Type: application/json", "X-Nfrp-Csrf: 0"],
+            vec!["Content-Type: application/json", "X-Frpx-Csrf: 0"],
             vec![
                 "Content-Type: application/json",
-                "X-Nfrp-Csrf: 1",
+                "X-Frpx-Csrf: 1",
                 "Origin: http://evil.example",
             ],
         ] {
@@ -3262,7 +3262,7 @@ mod tests {
         let logout = send(request_bytes(
             "POST",
             "/api/session/logout",
-            &[&cookie_header, "X-Nfrp-Csrf: 1"],
+            &[&cookie_header, "X-Frpx-Csrf: 1"],
             "",
         ))
         .await;
@@ -3375,8 +3375,8 @@ mod tests {
         let registry = Registry::unlimited();
         let snap = registry.observ.snapshot();
         let out = encode_prometheus(&snap, METRIC_PREFIX);
-        assert!(out.contains("nfrp_uptime_seconds"));
-        assert!(out.contains("# TYPE nfrp_conns_active gauge"));
+        assert!(out.contains("frpx_uptime_seconds"));
+        assert!(out.contains("# TYPE frpx_conns_active gauge"));
     }
 
     /// `enablePrometheus` **默认关闭**（对齐官方 frps）。
@@ -3396,16 +3396,16 @@ mod tests {
     #[test]
     fn enable_prometheus_能读进来() {
         let a =
-            nfrp_common::config::parse_server_toml("bindPort = 7000\nenablePrometheus = true\n")
+            frpx_common::config::parse_server_toml("bindPort = 7000\nenablePrometheus = true\n")
                 .expect("解析失败");
         assert!(a.enable_prometheus, "camelCase 写法要认");
 
         let b =
-            nfrp_common::config::parse_server_toml("bind_port = 7000\nenable_prometheus = true\n")
+            frpx_common::config::parse_server_toml("bind_port = 7000\nenable_prometheus = true\n")
                 .expect("解析失败");
         assert!(b.enable_prometheus, "snake_case 写法要认");
 
-        let c = nfrp_common::config::parse_server_toml("bind_port = 7000\n").expect("解析失败");
+        let c = frpx_common::config::parse_server_toml("bind_port = 7000\n").expect("解析失败");
         assert!(!c.enable_prometheus, "不配就是关");
     }
 
@@ -3471,7 +3471,7 @@ mod tests {
     /// 真实 HTTPS 面板：自签证书 + rustls 客户端，验证 200 与 HSTS。
     #[tokio::test]
     async fn web_server_tls_真实_https_和_hsts() {
-        let dir = std::env::temp_dir().join(format!("nfrp-web-tls-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-web-tls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -3480,7 +3480,7 @@ mod tests {
         std::fs::write(&cert_path, cert.cert.pem()).unwrap();
         std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
 
-        let tls = nfrp_common::frp::tls::server_config_from_pem_with_ca(
+        let tls = frpx_common::frp::tls::server_config_from_pem_with_ca(
             cert_path.to_str().unwrap(),
             key_path.to_str().unwrap(),
             "",
@@ -3644,7 +3644,7 @@ mod tests {
 
     /// 造一个临时资源目录。
     fn tmp_assets(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("nfrp-assets-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("frpx-assets-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -3693,13 +3693,13 @@ mod tests {
         let parent = d
             .parent()
             .unwrap()
-            .join(format!("nfrp-secret-{}.txt", std::process::id()));
+            .join(format!("frpx-secret-{}.txt", std::process::id()));
         std::fs::write(&parent, b"TOP-SECRET").unwrap();
 
         let dir = d.to_string_lossy().into_owned();
 
         for evil in [
-            "../nfrp-secret-1.txt",
+            "../frpx-secret-1.txt",
             "/../index.html/../../etc/passwd",
             "..",
             "sub/../../x",
@@ -3844,16 +3844,16 @@ mod tests {
         let parent = d
             .parent()
             .unwrap()
-            .join(format!("nfrp-assets-secret-{}.txt", std::process::id()));
+            .join(format!("frpx-assets-secret-{}.txt", std::process::id()));
         std::fs::write(&parent, b"TOP-SECRET").unwrap();
         for (evil, location) in [
             (
-                "/static/../nfrp-assets-secret-1.txt",
-                "/nfrp-assets-secret-1.txt",
+                "/static/../frpx-assets-secret-1.txt",
+                "/frpx-assets-secret-1.txt",
             ),
             (
-                "/static/%2e%2e/nfrp-assets-secret-1.txt",
-                "/nfrp-assets-secret-1.txt",
+                "/static/%2e%2e/frpx-assets-secret-1.txt",
+                "/frpx-assets-secret-1.txt",
             ),
             ("/static/sub/../../x", "/x"),
         ] {
@@ -3882,7 +3882,7 @@ mod tests {
         assert!(http_req(addr2, "GET", "/static/app.js", Some(("u", "p")))
             .await
             .starts_with("HTTP/1.1 404"));
-        // 未配 assetsDir：官方内嵌 dist 有 favicon（200 image/x-icon）；NFRP
+        // 未配 assetsDir：官方内嵌 dist 有 favicon（200 image/x-icon）；FrpX
         // 用内嵌小图标对齐，而不是 404。
         let resp = http_req(addr2, "GET", "/favicon.ico", Some(("u", "p"))).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
@@ -4004,7 +4004,7 @@ mod tests {
 
         let get = http_req(addr, "GET", "/metrics", Some(("u", "p"))).await;
         assert!(get.starts_with("HTTP/1.1 200"), "开启后应当 200：{get}");
-        assert!(get.contains("nfrp_uptime_seconds"), "应当有指标内容：{get}");
+        assert!(get.contains("frpx_uptime_seconds"), "应当有指标内容：{get}");
 
         let head = http_req(addr, "HEAD", "/metrics", Some(("u", "p"))).await;
         let head_end = head.find("\r\n\r\n").expect("必须有头尾分隔");
@@ -4101,7 +4101,7 @@ mod tests {
         let reg = Arc::new(Registry::unlimited());
 
         // 官方 gorilla/mux `Methods("GET")`：HEAD 不是 GET ⇒ 405；POST/PUT 也是
-        // 405。官方 405 是空 body、无 Content-Type（不是 NFRP 之前 JSON 信封）。
+        // 405。官方 405 是空 body、无 Content-Type（不是 FrpX 之前 JSON 信封）。
         for (method, path) in [
             ("HEAD", "/api/serverinfo"),
             ("POST", "/api/serverinfo"),
@@ -4122,7 +4122,7 @@ mod tests {
             );
         }
 
-        // 官方未知 `/api/v2/*`：404 纯文本（不是 NFRP JSON 信封）。
+        // 官方未知 `/api/v2/*`：404 纯文本（不是 FrpX JSON 信封）。
         let raw = "GET /api/v2/nope HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\r\n".to_string();
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
@@ -4151,7 +4151,7 @@ mod tests {
                 "{method} /healthz 应是空 body：{resp}"
             );
         }
-        // NFRP 的 `/api/healthz` 扩展保持 `ok\n`（既有探针/测试约定）。
+        // FrpX 的 `/api/healthz` 扩展保持 `ok\n`（既有探针/测试约定）。
         let resp = raw_dashboard(
             reg.clone(),
             b"GET /api/healthz HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
@@ -4206,7 +4206,7 @@ mod tests {
     }
 
     /// `webServer.pprofEnable` 默认关闭：官方没注册 pprof 路由，所以**匿名也
-    /// 是 404**（不是 401）——与之前「数据面一律先 会话认证」不同，NFRP
+    /// 是 404**（不是 401）——与之前「数据面一律先 会话认证」不同，FrpX
     /// 关闭分支放在鉴权前。开启后的完整矩阵见下一条。
     #[tokio::test]
     async fn pprof_disabled_is_404_even_without_auth() {
@@ -4294,7 +4294,7 @@ mod tests {
         );
 
         // symbol：`num_symbols: 1`；POST（raw `0x...` body）也接受；带同源
-        // Origin 且没有 `X-Nfrp-Csrf` 仍是 200（pprof 在 CSRF 闸门之前）。
+        // Origin 且没有 `X-Frpx-Csrf` 仍是 200（pprof 在 CSRF 闸门之前）。
         let r = http_req(addr, "GET", "/debug/pprof/symbol", None).await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         assert!(r.ends_with("num_symbols: 1\n"), "{r}");
@@ -4433,7 +4433,7 @@ mod tests {
     }
 
     /// Windows 没有 perf signal/`ucontext_t`：官方在 Windows 上也返回 200 +
-    /// pprof protobuf。NFRP 这里退化为「进程级 CPU 时间」的单样本合成 CPU
+    /// pprof protobuf。FrpX 这里退化为「进程级 CPU 时间」的单样本合成 CPU
     /// profile（合法 protobuf + comment 说明），不再回 501。
     #[cfg(not(unix))]
     #[tokio::test]
@@ -4463,7 +4463,7 @@ mod tests {
             "{resp}"
         );
         assert!(
-            resp.contains("NFRP synthetic process-level CPU profile"),
+            resp.contains("FrpX synthetic process-level CPU profile"),
             "合成 CPU profile 要带可读的 comment：{resp}"
         );
     }
@@ -4536,12 +4536,12 @@ mod tests {
     }
 
     /// Round 24：官方 frp v0.72.1 管理 API 在**面板 HTTP 层**的鉴权 / CSRF /
-    /// Host 闸门行为，以及 NFRP 原写接口不被挤掉。
+    /// Host 闸门行为，以及 FrpX 原写接口不被挤掉。
     #[tokio::test]
     async fn official_admin_routes_follow_dashboard_auth_and_csrf() {
         let reg = Arc::new(Registry::unlimited());
 
-        // 未鉴权 → 401（官方路由与 NFRP 面板同一道 会话认证）。
+        // 未鉴权 → 401（官方路由与 FrpX 面板同一道 会话认证）。
         let resp = raw_dashboard(
             reg.clone(),
             b"GET /api/serverinfo HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
@@ -4556,7 +4556,7 @@ mod tests {
         assert!(resp.contains("\"version\""), "{resp}");
         assert!(resp.contains("\"bindPort\""), "{resp}");
 
-        // 官方 v2 `/api/v2/users`：官方 `{code,msg,data}` 信封，不走 NFRP 的 all=1 门槛。
+        // 官方 v2 `/api/v2/users`：官方 `{code,msg,data}` 信封，不走 FrpX 的 all=1 门槛。
         let raw = "GET /api/v2/users HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\r\n".to_string();
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
@@ -4605,7 +4605,7 @@ mod tests {
         assert!(resp.contains("\"Code\":200"), "{resp}");
         assert!(resp.contains("\"Msg\":\"success\""), "{resp}");
 
-        // 跨站 Origin 即使带了 CSRF 头也拒（沿用 NFRP csrf_check 的 Origin 同源校验）。
+        // 跨站 Origin 即使带了 CSRF 头也拒（沿用 FrpX csrf_check 的 Origin 同源校验）。
         let resp = raw_dashboard(
             reg.clone(),
             delete_req(&format!("{csrf}Origin: http://evil.example\r\n")).into_bytes(),
@@ -4679,7 +4679,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"cleared\":0"), "{resp}");
 
-        // NFRP 原有 `POST /api/proxies/add` 仍走 NFRP 写表，而不是被官方
+        // FrpX 原有 `POST /api/proxies/add` 仍走 FrpX 写表，而不是被官方
         // `/api/proxies/{name}` 误拦成 405/404。
         let body = r#"{"run_id":"nope","proxy":{"name":"x","type":"tcp","local_addr":"127.0.0.1:80","remote_port":9000}}"#;
         let raw = format!(
@@ -4690,7 +4690,7 @@ mod tests {
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(
             resp.starts_with("HTTP/1.1 400"),
-            "NFRP POST /api/proxies/add 仍应走原写接口：{resp}"
+            "FrpX POST /api/proxies/add 仍应走原写接口：{resp}"
         );
         assert!(resp.contains("\"ok\":false"), "{resp}");
     }

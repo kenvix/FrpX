@@ -32,7 +32,7 @@ use crate::frp::tls::crypto_provider;
 /// 官方 QUIC 的 ALPN 标识（`NextProtos = []string{"frp"}`）。
 pub const ALPN: &[u8] = b"frp";
 /// 服务端名字：证书自签且跳过校验，但 rustls 要求它是合法 DNS 名。
-pub const SERVER_NAME: &str = "nfrp.frp";
+pub const SERVER_NAME: &str = "frpx.frp";
 
 /// 服务端入站握手阶段的最长等待（对齐 quic-go 的 `HandshakeIdleTimeout`，默认 5s）。
 ///
@@ -147,7 +147,7 @@ static SERVER_CFG: OnceLock<ServerConfigCache> = OnceLock::new();
 /// 缓存按 **ALPN + 传输参数** 分桶。
 ///
 /// 0.6.x 用的是单槽 `OnceLock`，命中时还断言"本次 ALPN 必须与首次一致"。
-/// NLink 需要一个自己的 ALPN（`nfrp-nlink`）与标准 frp 的 `nfrp-frp` 并存，
+/// NLink 需要一个自己的 ALPN（`frpx-nlink`）与标准 frp 的 `frp` 并存，
 /// 单槽缓存就必然撞车。现在每个 ALPN 各存一份，两条路径互不影响。
 pub fn server_config(alpn: &[u8]) -> Result<quinn::ServerConfig> {
     server_config_with_options(alpn, QuicTransportOptions::default())
@@ -278,7 +278,7 @@ pub async fn listen(addr: &SocketAddr) -> Result<quinn::Endpoint> {
     listen_with_options(addr, ALPN, QuicTransportOptions::default()).await
 }
 
-/// 同 [`listen`]，但用指定的 ALPN（NLink 走 `b"nfrp-nlink"`）。
+/// 同 [`listen`]，但用指定的 ALPN（NLink 走 `b"frpx-nlink"`）。
 pub async fn listen_with_alpn(addr: &SocketAddr, alpn: &[u8]) -> Result<quinn::Endpoint> {
     listen_with_options(addr, alpn, QuicTransportOptions::default()).await
 }
@@ -447,7 +447,7 @@ pub async fn connect(
     connect_with_alpn(server, bind, ALPN).await
 }
 
-/// 同 [`connect`]，但用指定的 ALPN（NLink 走 `b"nfrp-nlink"`）。
+/// 同 [`connect`]，但用指定的 ALPN（NLink 走 `b"frpx-nlink"`）。
 pub async fn connect_with_alpn(
     server: &SocketAddr,
     bind: Option<SocketAddr>,
@@ -1221,15 +1221,15 @@ mod tests {
 
     /// 缓存**按 ALPN 分桶**。
     ///
-    /// 0.6.x 是单槽缓存 + "不同 ALPN 就报错"。NLink 需要 `nfrp-nlink`
-    /// 与标准的 `nfrp-frp` 并存，所以改成每 ALPN 一份配置。
+    /// 0.6.x 是单槽缓存 + "不同 ALPN 就报错"。NLink 需要 `frpx-nlink`
+    /// 与标准的 `frp` 并存，所以改成每 ALPN 一份配置。
     #[tokio::test]
     async fn 不同_alpn_各自独立且能同时服务() {
         // 两个 endpoint 各自用不同 ALPN
         let std_ep = listen(&"127.0.0.1:0".parse().unwrap())
             .await
             .expect("标准 ALPN 监听");
-        let nlink_ep = listen_with_alpn(&"127.0.0.1:0".parse().unwrap(), b"nfrp-nlink")
+        let nlink_ep = listen_with_alpn(&"127.0.0.1:0".parse().unwrap(), b"frpx-nlink")
             .await
             .expect("NLink ALPN 监听");
         let std_addr = std_ep.local_addr().unwrap();
@@ -1255,7 +1255,7 @@ mod tests {
         let (_e1, _c1) = connect(&std_addr, None)
             .await
             .expect("标准 ALPN 应当握上手");
-        let (_e2, _c2) = connect_with_alpn(&nlink_addr, None, b"nfrp-nlink")
+        let (_e2, _c2) = connect_with_alpn(&nlink_addr, None, b"frpx-nlink")
             .await
             .expect("NLink ALPN 应当握上手");
 
@@ -1266,7 +1266,7 @@ mod tests {
 
         // 重复取配置仍然正常（缓存命中路径）
         assert!(server_config(ALPN).is_ok());
-        assert!(server_config(b"nfrp-nlink").is_ok());
+        assert!(server_config(b"frpx-nlink").is_ok());
     }
 
     /// 真连一次：验证 listen/connect/QuicStream 这条链路能跑通数据。

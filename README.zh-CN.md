@@ -9,10 +9,13 @@ FrpX 是用 Rust 编写的反向代理工具，支持 frp v1 和 v2 协议。服
 使用 Rust 1.89 或更高版本，在仓库根目录执行以下命令。
 
 ```text
-cargo build --release --locked -p nfrp-server -p nfrp-client
+cargo build --release --locked -p frpx-server -p frpx-client
 ```
 
-将 `target/release` 下的 `nfrp-server` 放到服务器，将 `nfrp-client` 放到内网主机。以下示例假设程序已加入 PATH。如果发行包中的程序名是 `frps` 和 `frpc`，请相应替换命令名。
+将 `target/release` 下的 `frpx-server` 放到服务器，将 `frpx-client` 放到内网主机。以下示例假设程序已加入 PATH。发行包内以兼容上游的 `frps` 和 `frpc` 提供；使用发行包时请相应替换命令名。
+
+## 构建档位
+默认 `release` 保留原有行为；`performance`（全局 O3）和 `min-size`（全局 `-Os`）覆盖五个 Linux/OpenWrt 目标，仅 MIPS/MIPSLE 另有 `min-size-oz`（全局 `-Oz`）。`min-size` 与 `min-size-oz` 仅在 UPX 压缩成功、产物严格更小且 `upx -t` 校验通过时才使用压缩产物；压缩后的程序每次启动都需自解压，会增加启动 CPU 与延迟，不保证更快、更小或更省内存。详见[构建档位与体积优先产物](docs/build-profiles.md)。
 
 ## 转发一个 TCP 端口
 
@@ -34,8 +37,8 @@ token = "REPLACE_WITH_SHARED_TOKEN"
 检查配置并启动程序。
 
 ```text
-nfrp-server verify -c frps.toml
-nfrp-server -c frps.toml
+frpx-server verify -c frps.toml
+frpx-server -c frps.toml
 ```
 
 ### 2. 配置客户端
@@ -61,8 +64,8 @@ remotePort = 18080
 检查配置并启动程序。
 
 ```text
-nfrp-client verify -c frpc.toml
-nfrp-client -c frpc.toml
+frpx-client verify -c frpc.toml
+frpx-client -c frpc.toml
 ```
 
 ### 3. 验证转发
@@ -93,14 +96,14 @@ nfrp-client -c frpc.toml
 在管理员终端执行以下命令。服务账户需要读取程序和配置文件的权限。请限制普通用户对程序、配置和上级目录的写入权限。
 
 ```powershell
-nfrp-server service install --name nfrp-server -c C:\ProgramData\nfrp\frps.toml
-nfrp-server service start
-nfrp-server service status
+frpx-server service install --name frpx-server -c C:\ProgramData\frpx\frps.toml
+frpx-server service start
+frpx-server service status
 ```
 
 维护时可执行 `service pause` 和 `service continue`。卸载前先执行 `service stop`，再执行 `service uninstall`。
 
-客户端使用 `nfrp-client` 和 `frpc.toml`。
+客户端使用 `frpx-client` 和 `frpc.toml`。
 
 ## Docker
 
@@ -108,7 +111,7 @@ nfrp-server service status
 
 ```powershell
 docker build -t frpx .
-docker run -p 7000:7000 -p 18080:18080 --mount "type=bind,source=$PWD/frps.toml,target=/etc/nfrp/frps.toml,readonly" frpx
+docker run -p 7000:7000 -p 18080:18080 --mount "type=bind,source=$PWD/frps.toml,target=/etc/frpx/frps.toml,readonly" frpx
 ```
 
 本地程序可通过 frpc [查询真实来源并上报封禁](docs/ban-reports.md)。如需与 Nginx 共用 IP 封禁名单，请参阅[共享封禁表配置](server/README.md#与-nginx-honeypot-共享封禁名单)。

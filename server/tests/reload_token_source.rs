@@ -17,9 +17,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use nfrp_common::config::ServerConfig;
-use nfrp_server::dashboard::DashboardAuth;
-use nfrp_server::reload::apply_dynamic;
+use frpx_common::config::ServerConfig;
+use frpx_server::dashboard::DashboardAuth;
+use frpx_server::reload::apply_dynamic;
 
 const TOKEN_ONE: &str = "s3cret-token-one";
 const TOKEN_TWO: &str = "s3cret-token-two";
@@ -33,7 +33,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-reload-token-source-it-{tag}-{}-{nanos}",
+            "frpx-reload-token-source-it-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -138,7 +138,7 @@ fn token_source_unchanged_does_not_report_auth_restart() {
 /// （fields 为空、applied = ["log_level"]），之后同一份文件也不应再报变化。
 #[test]
 fn log_level_only_change_with_token_source_is_clean_hot_reload() {
-    let handle = nfrp_common::util::init_tracing_reloadable("info", "", 3, true)
+    let handle = frpx_common::util::init_tracing_reloadable("info", "", 3, true)
         .expect("应能初始化可热重载的日志订阅者");
     let dir = TempDir::new("clean-hot");
     let token_file = dir.write_token("token.txt", TOKEN_ONE);
@@ -198,8 +198,8 @@ fn real_token_source_changes_still_require_restart() {
         .as_mut()
         .expect("配置 A 含 tokenSource");
     src.kind = "exec".into();
-    src.exec = Some(nfrp_common::security::ExecSource {
-        command: "C:/nfrp-no-such-helper.exe".into(),
+    src.exec = Some(frpx_common::security::ExecSource {
+        command: "C:/frpx-no-such-helper.exe".into(),
         args: vec!["--token".into()],
         env: Vec::new(),
     });
@@ -236,7 +236,7 @@ fn real_token_changes_without_token_source_are_still_reported() {
     let auth = empty_auth();
 
     let old_auth = ServerConfig {
-        auth: nfrp_common::security::ServerAuthConfig {
+        auth: frpx_common::security::ServerAuthConfig {
             token: "old-auth-token".into(),
             ..Default::default()
         },

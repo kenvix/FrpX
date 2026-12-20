@@ -845,7 +845,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "nfrp-tls-{tag}-{}-{}",
+            "frpx-tls-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -874,7 +874,7 @@ mod tests {
         };
 
         let ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(vec!["nfrp-test-ca".to_string()]).unwrap();
+        let mut ca_params = CertificateParams::new(vec!["frpx-test-ca".to_string()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
@@ -894,7 +894,7 @@ mod tests {
 
         let client_key = KeyPair::generate().unwrap();
         let mut client_params =
-            CertificateParams::new(vec!["nfrp-test-client".to_string()]).unwrap();
+            CertificateParams::new(vec!["frpx-test-client".to_string()]).unwrap();
         client_params
             .extended_key_usages
             .push(ExtendedKeyUsagePurpose::ClientAuth);
@@ -1074,7 +1074,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 官方 0.72.1：`trustedCaFile` 单独出现就必须开启校验（不再依赖 NFRp
+    /// 官方 0.72.1：`trustedCaFile` 单独出现就必须开启校验（不再依赖 FrpX
     /// 独有的 `verifyServerCert`）；并且在未开 `useSystemCa` 时只信任文件里的 CA。
     #[test]
     fn official_trusted_ca_file_alone_is_the_trust_store() {

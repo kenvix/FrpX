@@ -3,13 +3,13 @@
 //! 仅 Windows 构建编译本模块（`main.rs` 用 `#[cfg(windows)] mod service_cli;`），
 //! 其它平台既没有 `service` 子命令，也不引入任何 SCM 代码。
 //!
-//! 命令面（`nfrp-server service <action>`）：
+//! 命令面（`frpx-server service <action>`）：
 //!
 //! * `install --name NAME -c|--config PATH [--display-name TEXT]
 //!   [--description TEXT] [--start-type auto|demand|disabled]`
 //!   —— `--name` 与 `-c/--config` **必填**（不回落默认服务名 / `server.toml`）；
 //! * `uninstall|start|stop|pause|continue|status [--name NAME]` —— 默认
-//!   `nfrp-server`；
+//!   `frpx-server`；
 //! * `run [--name NAME] [-c|--config PATH]`（由 SCM 按安装时记录的
 //!   ImagePath 调用，一般不需要手动执行）。
 //!
@@ -17,7 +17,7 @@
 //! （兼容别名 `automatic` / `manual` / `disable`）。
 //!
 //! 真正的 SCM 调用（安装 / 卸载 / 启停 / 暂停 / 继续 / 查询 / 服务态运行）
-//! 都在 `nfrp_common::windows_service`；本模块只负责参数解析、配置路径的
+//! 都在 `frpx_common::windows_service`；本模块只负责参数解析、配置路径的
 //! 绝对化与工作目录切换、以及用户可读的结果输出。
 //!
 //! # 安装（`service install`）
@@ -71,15 +71,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use nfrp_common::config::default_config_path;
-use nfrp_common::windows_service::{
+use frpx_common::config::default_config_path;
+use frpx_common::windows_service::{
     self, InstallSpec, ServiceKind, ServiceStartMode, ServiceStatus,
 };
 
 use crate::Cli;
 
 /// 默认的 Windows 服务名（`install` 例外：必须显式给出 `--name`）。
-pub(crate) const DEFAULT_SERVICE_NAME: &str = "nfrp-server";
+pub(crate) const DEFAULT_SERVICE_NAME: &str = "frpx-server";
 
 /// `service` 子命令的参数集合。
 #[derive(Args, Debug, Clone)]
@@ -185,7 +185,7 @@ pub(crate) struct ServiceInstallArgs {
 /// 只需要服务名的动作（uninstall / start / stop / pause / continue / status）。
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ServiceNameArgs {
-    /// Windows 服务名（默认 nfrp-server）
+    /// Windows 服务名（默认 frpx-server）
     #[arg(long, value_name = "NAME", default_value = DEFAULT_SERVICE_NAME)]
     pub(crate) name: String,
 }
@@ -193,7 +193,7 @@ pub(crate) struct ServiceNameArgs {
 /// `service run` 的参数（由 SCM 按安装时记录的 ImagePath 调用）。
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ServiceRunArgs {
-    /// Windows 服务名（默认 nfrp-server）
+    /// Windows 服务名（默认 frpx-server）
     #[arg(long, value_name = "NAME", default_value = DEFAULT_SERVICE_NAME)]
     pub(crate) name: String,
 
@@ -245,7 +245,7 @@ pub(crate) fn absolute_service_config(path: &Path) -> Result<PathBuf> {
     Ok(abs)
 }
 
-/// 分派 `nfrp-server service <action>`。
+/// 分派 `frpx-server service <action>`。
 ///
 /// 管理动作（install/uninstall/start/stop/pause/continue/status）不加载
 /// 服务端配置、不初始化日志，直接调用 SCM；`run` 由 SCM 拉起，走
@@ -308,7 +308,7 @@ fn cmd_install(args: ServiceInstallArgs) -> Result<()> {
     println!("已安装 Windows 服务「{}」", args.name);
     println!("配置文件：{}", spec.config_path().display());
     println!(
-        "可使用 `nfrp-server service start --name {}` 启动（需要管理员权限）",
+        "可使用 `frpx-server service start --name {}` 启动（需要管理员权限）",
         args.name
     );
     Ok(())
@@ -391,7 +391,7 @@ mod tests {
     use crate::Command;
 
     fn service_args(argv: &[&str]) -> ServiceArgs {
-        let mut full = vec!["nfrp-server", "service"];
+        let mut full = vec!["frpx-server", "service"];
         full.extend_from_slice(argv);
         let cli = Cli::try_parse_from(full).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         match cli.command {
@@ -410,7 +410,7 @@ mod tests {
 
         // 顶层 -c 不能替代 install 自己的必填 -c。
         let err = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "-c",
             "root.toml",
             "service",
@@ -432,7 +432,7 @@ mod tests {
             "--name",
             "my-svc",
             "--display-name",
-            "My NFRP",
+            "My FrpX",
             "--description",
             "my tunnel service",
             "--start-type",
@@ -444,14 +444,14 @@ mod tests {
             panic!("应解析为 service install");
         };
         assert_eq!(a.name, "my-svc");
-        assert_eq!(a.display_name.as_deref(), Some("My NFRP"));
+        assert_eq!(a.display_name.as_deref(), Some("My FrpX"));
         assert_eq!(a.description.as_deref(), Some("my tunnel service"));
         assert_eq!(a.start_type, ServiceStartType::Demand);
         assert_eq!(a.config, PathBuf::from("conf/my.toml"));
     }
 
     fn service_argv_parses(argv: &[&str]) -> bool {
-        let mut full = vec!["nfrp-server", "service"];
+        let mut full = vec!["frpx-server", "service"];
         full.extend_from_slice(argv);
         Cli::try_parse_from(full).is_ok()
     }
@@ -509,12 +509,12 @@ mod tests {
     #[test]
     fn 各管理动作默认服务名与_name_覆盖() {
         for (action, want_name) in [
-            ("uninstall", "nfrp-server"),
-            ("start", "nfrp-server"),
-            ("stop", "nfrp-server"),
-            ("pause", "nfrp-server"),
-            ("continue", "nfrp-server"),
-            ("status", "nfrp-server"),
+            ("uninstall", "frpx-server"),
+            ("start", "frpx-server"),
+            ("stop", "frpx-server"),
+            ("pause", "frpx-server"),
+            ("continue", "frpx-server"),
+            ("status", "frpx-server"),
         ] {
             let parsed = service_args(&[action]);
             let name = match parsed.command {
@@ -558,7 +558,7 @@ mod tests {
         else {
             panic!("应解析为 service run");
         };
-        assert_eq!(a.name, "nfrp-server");
+        assert_eq!(a.name, "frpx-server");
         assert!(a.config.is_none());
         let cfg = a.effective_config(None);
         assert_eq!(
@@ -569,7 +569,7 @@ mod tests {
 
         // 顶层 -c 是 run 的兜底；子命令 -c 优先于顶层 -c。
         let cli = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "-c",
             "root.toml",
             "service",
@@ -589,7 +589,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let cli = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "-c",
             "root.toml",
             "service",
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn absolute_service_config_要求文件存在并返回绝对路径() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-server-service-config-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-server-service-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("server.toml");
         std::fs::write(&file, "bindPort = 7000\n").unwrap();

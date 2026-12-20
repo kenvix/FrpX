@@ -12,7 +12,7 @@ cargo test --workspace --locked
 
 ## 二、Linux 测试分布
 
-FrpX v1.3.0 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
+FrpX v1.4.0 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
@@ -71,7 +71,7 @@ FrpX v1.3.0 使用默认功能集。其他操作系统还会运行各自的平�
 4. 端到端冒烟，含四个真二进制 e2e：
    `e2e_vhost_crypto.py`（加密压缩矩阵）、`e2e_ssh_gateway.py`（SSH 网关数据面）、
    `e2e_oidc.py`（自建 IdP + RS256 验签）、
-   `e2e_interop_reverse.py`（官方 frps 0.72.1 + nfrp frpc，tcp / http）
+   `e2e_interop_reverse.py`（官方 frps 0.72.1 + FrpX 客户端 frpc，tcp / http）
 5. 文档生成物漂移拦截：`sync_nlink_doc.py --check`
 6. 文档数字一致性：`check-docs-consistency.py --test-output`（读 test job 报告，
    不重跑测试；版本号 + 真实测试总数 + 按平台的 ignored 数）
@@ -102,7 +102,7 @@ cosign 签名失败即红灯，不会"警告后继续"。
 
 **关键澄清**：`cargo vet` 的 370 条 exemption 的意思是「**暂时接受、未经人工审计**」，
 **不等于"依赖经过人工审计"**。本仓库任何地方都不该被读成后者。
-`Cargo.lock` 共 371 个包（367 外部 + 3 个 NFRP crate + 1 个 vendored `rustls`）；
+`Cargo.lock` 共 371 个包（367 外部 + 3 个 FrpX crate + 1 个 vendored `rustls`）；
 `supply-chain/config.toml` 有 371 条 exemption 条目，其中 `rustls` 是本地 path crate，
 不计入 cargo-vet 的 370 条 exemption。CI 的 `cargo vet --locked` 会在 store 与
 lockfile 不同步时直接红灯。
@@ -198,8 +198,8 @@ export CC_x86_64_linux_android=$BIN/x86_64-linux-android26-clang
 export AR_x86_64_linux_android=$BIN/llvm-ar
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$CC_x86_64_linux_android
 
-cargo build --release --target aarch64-linux-android -p nfrp-server -p nfrp-client
-cargo build --release --target x86_64-linux-android  -p nfrp-server -p nfrp-client
+cargo build --release --target aarch64-linux-android -p frpx-server -p frpx-client
+cargo build --release --target x86_64-linux-android  -p frpx-server -p frpx-client
 python scripts/pack_android.py
 ```
 
@@ -229,7 +229,7 @@ round-11 在单台 Windows 11 + WSL2 Ubuntu 22.04.5 主机（AMD Ryzen 9 7945HX�
 `TOKIO_WORKER_THREADS=4` + `GOMAXPROCS=4`）上，用 `scripts/bench_mem.py` 对
 HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
 
-| 场景 | nfrp-server VmRSS | 官方 frps 0.72.1 VmRSS | 比值 |
+| 场景 | frpx-server VmRSS | 官方 frps 0.72.1 VmRSS | 比值 |
 |---|---:|---:|---:|
 | 空载（无客户端） | 3,528 KiB（3.45 MiB） | 18,012 KiB（17.6 MiB） | 5.1× |
 | 客户端已登录，0 条隧道（32 逻辑 CPU） | 4,704 KiB | 19,168 KiB | 4.1× |
@@ -238,15 +238,15 @@ HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
 | 100 条隧道（4 CPU 固定） | 7,620 KiB（7.4 MiB） | 21,696 KiB（21.2 MiB） | 2.8× |
 | 1000 条隧道（4 CPU 固定，单次） | 8,032 KiB | 33,320 KiB（32.5 MiB） | 4.1× |
 
-* 官方对照臂是**官方 frps 0.72.1 + 本仓库 nfrp-client**（`bench_mem.py` 的方式），
+* 官方对照臂是**官方 frps 0.72.1 + 本仓库 frpx-client**（`bench_mem.py` 的方式），
   不是官方 frpc 配对；官方空载 18,012 KiB 是 5 次采样中位数。
 * `bench_mem.py` 探测完每个 `remote_port` 后立即关闭连接，所以这些是稳态会话表
   开销，**不含正在传输的连接**。3.5 MB 只在空载（连客户端都没有）时复现：
   3,528 KiB = 3.45 MiB。
-* 活跃转发另算：4 CPU 下 10→100 条持续持有 128 KiB 回显的 TCP 转发，nfrp
+* 活跃转发另算：4 CPU 下 10→100 条持续持有 128 KiB 回显的 TCP 转发，FrpX
   每连接增加 224–244 KiB（两轮 244.0 / 224.4），官方 219.3 / 206.0；100 条
-  活跃连接时 nfrp 服务端约 27–29 MiB，与 `2 × 128 KiB` relay buffer 的量级一致。
-* 旧文案「同负载下 3.5 MB vs 28.8–31.8 MB」把空载 nfrp 与更重负载的官方数字
+  活跃连接时 FrpX 服务端约 27–29 MiB，与 `2 × 128 KiB` relay buffer 的量级一致。
+* 旧文案「同负载下 3.5 MB vs 28.8–31.8 MB」把空载 FrpX 与更重负载的官方数字
   放在一起；同机官方 0.72.1 在 N=1000 时是 32.5 MiB。各负载点实测差距是
   **2.1–5.1 倍，不是数量级**。
 * round-12 在更新构建（`ac1a0ca`，WSL2）上复跑同一脚本：空载 3,504 KiB、
@@ -257,7 +257,7 @@ HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
 
 `scripts/bench_relay.py` 在回环上测一条 TCP 代理的端到端 goodput（Python 对端 /
 后端，计时只含传输阶段；`--direction up` 或 `down`）。round-11 的 4 CPU WSL2
-审计（默认 tcpMux、TCP 代理、256 MiB、3 次）为：nfrp 77.7 / 98.8 / 87.8 →
+审计（默认 tcpMux、TCP 代理、256 MiB、3 次）为：FrpX 77.7 / 98.8 / 87.8 →
 中位数 **87.8 MiB/s**；官方 frps+frpc 0.72.1 92.0 / 85.3 / 66.8 → **85.3 MiB/s**。
 round-12 没有重跑这一组（存储日志仍支持该结果）。这是同机基线，不是通用吞吐
 保证；旧源码注释里的 1.6 Gbps / 530 Mbps 等绝对数字属于没有保留原始记录的轶事
@@ -275,7 +275,7 @@ round-11 单批中位数是 tcpMux 开 59.2 / 54.8 / 69.8 / 69.2、关 46.0 / 54
 | 加密，tcpMux 关 | 54.64 | 53.47 | 63.72 | 68.51 |
 
 \* 官方列是两批共 n=6 的合并中位数（round-11 的 69.15 / 62.72 与 round-12 的
-56.10 / 72.94）；同轮 `--official-bin-dir` 的 nfrp 臂是包级 3，合并中位数
+56.10 / 72.94）；同轮 `--official-bin-dir` 的 FrpX 臂是包级 3，合并中位数
 57.23 / 55.89。官方臂波动很大：仅跨一批 69.2→56.1（tcpMux 开）、
 62.7→72.9（关）；明文更甚（官方明文 tcpMux 开：round-11 60.9–115.9，
 round-12 54.0–128.2）。**不要把单个官方点或单批中位数当精确基线。**
@@ -286,19 +286,19 @@ round-12 54.0–128.2）。**不要把单个官方点或单批中位数当精确
 （单批复跑：开 +8.9% / 关 +27.3%），方向稳定为正，但不是 round-11 单批的 18–38%。
 相对 `493e35d` 的全新重建基线（49.7 / 38.0 MiB/s），当前 z 合并中位数
 56.4 / 54.6 是 **+13.4% / +43.9%**；单个 59.2 / 46.0 批次噪声大，不能当固定值。
-同机官方加密仍快于 nfrp（合并 nfrp 包级 3 57.23 / 55.89 vs 官方 69.09 / 68.51，
+同机官方加密仍快于 FrpX（合并 FrpX 包级 3 57.23 / 55.89 vs 官方 69.09 / 68.51，
 约 +21–23%），但不再是 2 倍。
 
 round-11 明文批次里常被引用的 44.6 与 70.9 也要按原始数据读：
 `pkg3-plain-mux` 那批三个样本是 [44.63, 40.46, 73.83]（中位数 44.63，三取二
-低于 45），不是「偶尔一次」；70.9 是另一个 `official-plain-mux` 批里 **nfrp
-臂**的值（nfrp 70.89，官方 94.19），44.6 那批没有同轮官方值。round-12 复测
+低于 45），不是「偶尔一次」；70.9 是另一个 `official-plain-mux` 批里 **FrpX
+臂**的值（FrpX 70.89，官方 94.19），44.6 那批没有同轮官方值。round-12 复测
 `pkg3-plain-mux` 中位数 82.35（80.5–97.5），44.6 不具代表性。明文单批波动
 极大（`z` 明文 tcpMux 开 28.5–75.5；官方明文 tcpMux 开 54.0–128.2，跨度
 137%）：**单批中位数不能支持 <20% 的 profile 差异判断，要看合并/交错样本与
 min–max**；官方对照也需更多重复与交错。
 
-### release profile：为什么默认还是 z，但 nfrp-common 用 3
+### release profile：为什么默认还是 z，但 frpx-common 用 3
 
 同一 probe 源码、同一主机、仅改 `opt-level`（LTO 开），内存内微基准。round-11
 首测后，round-12 用同一批 probe 二进制顺序复测两轮（MiB/s，复测范围）：
@@ -332,17 +332,17 @@ AES-256-GCM 273.5 / 401.2 / 2004.8。
 release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `panic=abort` /
 `strip`）。round-11 在 rustc 1.92.0、HEAD `77a59a3` 上测过三档 profile：
 
-| 配置 | nfrp-server | nfrp-client |
+| 配置 | frpx-server | frpx-client |
 |---|---:|---:|
 | z+LTO（原默认） | 5,770,752 B | 4,595,200 B |
-| 包级 3（`nfrp-common` + 加密依赖） | 6,316,544 B（+9.5%） | 5,127,168 B（+11.6%） |
+| 包级 3（`frpx-common` + 加密依赖） | 6,316,544 B（+9.5%） | 5,127,168 B（+11.6%） |
 | 全局 3 | 9,232,384 B（+60.0%） | 6,797,312 B（+47.9%） |
 
 当前发布 profile（z+LTO + 包级 3）在提交前 HEAD `7e88a13` 的干净 `git archive`
 快照上重测（Windows x86_64、rustc 1.100.1、`cargo build --release --locked`；
 2026-12-18，同一快照分别加/不加本轮 aws-lc-rs 统一补丁）：
 
-| 配置 | nfrp-server | nfrp-client |
+| 配置 | frpx-server | frpx-client |
 |---|---:|---:|
 | 包级 3，统一前（rcgen/russh/OIDC 仍用 ring） | 7,268,864 B | 5,874,688 B |
 | 包级 3，统一后（rcgen/russh/OIDC 复用 aws-lc-rs） | 6,909,952 B | 5,587,968 B |
@@ -356,7 +356,7 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
 结论：round-11 的 profile 对比里，全局 3 的体积代价 +48–60%，v1 加密端到端相对 z
 约 **+9–17%**（10 样本合并；单批复测 +8.9% / +27.3%），相对包级 3 约 +12–19%；
 回环明文没有稳定收益。按「体积优先」的产品目标，保留 `opt-level="z"` 作为整体
-默认，只给 `nfrp-common` 与 `aes` / `aes-gcm` / `ghash` / `polyval` / `ctr` /
+默认，只给 `frpx-common` 与 `aes` / `aes-gcm` / `ghash` / `polyval` / `ctr` /
 `aead` / `universal-hash` / `snap` 设 `opt-level=3`（当时测得的体积 +9.5% /
 +11.6%；依据是 AES-GCM 微基准，不是 v1 E2E）。如果更看重加密吞吐，可以把默认改成
 `"3"` 并删掉包级表——按当时数据换来 v1 加密回环约 +9–17%（相对 z）与 raw GCM 约
@@ -376,11 +376,11 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
   缓冲 + `IORING_OP_READ_FIXED` / `WRITE_FIXED` + eventfd 通知（Tokio `AsyncFd`
   等待），只服务**两端都是裸 `TcpStream`** 的中继（允许隔着已消费前缀的
   `PrefixedStream` / `BoxStream`）。开关分两层：编译期
-  `--features nfrp-common/io-uring`（Linux 专属可选依赖，默认关），运行期
-  `NFRP_IO_URING=off|auto|require`（不设置即 Off；`1`/`on`/`true` 等价于
+  `--features frpx-common/io-uring`（Linux 专属可选依赖，默认关），运行期
+  `FRPX_IO_URING=off|auto|require`（不设置即 Off；`1`/`on`/`true` 等价于
   `auto`；`require` 在安装失败时报错）。TLS / yamux / 加密 / 压缩 / 限流等
   包装层仍走 epoll。`auto` 只在**安装阶段**失败时回退 epoll（此时还没读走
-  字节），运行期错误直接返回。另可设置 `NFRP_IO_URING_SPLICE=1`（默认关）启用
+  字节），运行期错误直接返回。另可设置 `FRPX_IO_URING_SPLICE=1`（默认关）启用
   `IORING_OP_SPLICE` 的 socket→pipe→socket 零拷贝路径；启动时 pipe 探针遇
   `EINVAL`/`ENOSYS`/`EOPNOTSUPP` 会在同一 ring 内回退固定缓冲 READ/WRITE。
   WSL2（内核 6.18）上做过真实 server+client e2e、strace 与 SHA-256 校验，
@@ -393,7 +393,7 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
   **Round 29 复测（HEAD `3e15eae`，WSL2 6.18，release，Idle）**：客户端默认
   `tls_enable=true` + `tcp_mux=true`，工作连接会套 TLS / yamux，**默认配置下
   io_uring 快路径不生效**；必须两端同时 `tls_enable=false` + `tcp_mux=false`，
-  并编译 feature、设置 `NFRP_IO_URING=auto|require`，才会进入裸 `TcpStream` 分支。
+  并编译 feature、设置 `FRPX_IO_URING=auto|require`，才会进入裸 `TcpStream` 分支。
   无 TLS / 无 mux 端到端中位数（3 次）：epoll 21.0 vs uring-fixed 17.9 vs
   uring-splice 21.3 MiB/s；`io_uring_relay_bench`（256 MiB × 5）：epoll 85.7 vs
   fixed 87.3 vs rw 60.5 vs splice 84.1 MiB/s。**吞吐没有可复现收益**，splice 的
@@ -407,36 +407,36 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
   没有批量收包。
 * **relay**：默认 `copy_bidirectional_with_sizes(..., 128 KiB, 128 KiB)`；每条
   活跃 relay 有 2 × 128 KiB 堆缓冲（Tokio `Box<[u8]>`），没有 pooling。只有
-  开了 io_uring feature + `NFRP_IO_URING` 且两端为裸 TCP 时才走上面的固定缓冲
+  开了 io_uring feature + `FRPX_IO_URING` 且两端为裸 TCP 时才走上面的固定缓冲
   后端。
 
 ### 复现
 
 ```bash
-# 内存（仅 Linux，读 /proc/<pid>/status）。官方对照臂是官方 frps + nfrp-client。
-python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
-python3 scripts/bench_mem.py --nfrp-bin-dir target/release \
+# 内存（仅 Linux，读 /proc/<pid>/status）。官方对照臂是官方 frps + frpx-client。
+python3 scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
+python3 scripts/bench_mem.py --frpx-bin-dir target/release \
   --official-frps /path/to/frp_0.72.1_linux_amd64/frps --tunnels 0,100 --repeat 3
 
 # 回环 TCP goodput（Windows / Linux）；--rss 仅 Linux，采样传输期间的 VmRSS。
 # 注意：只测 v1/CFB，没有 --protocol v2。
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+python3 scripts/bench_relay.py --frpx-bin-dir target/release
+python3 scripts/bench_relay.py --frpx-bin-dir target/release \
   --official-bin-dir /path/to/frp_0.72.1_linux_amd64
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+python3 scripts/bench_relay.py --frpx-bin-dir target/release \
   --encrypt --no-tcp-mux --mib 128 --repeat 3 --json bench.json
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+python3 scripts/bench_relay.py --frpx-bin-dir target/release \
   --streams 10 --mib 8 --rss
 
 # 可选 Linux io_uring 裸 TCP 后端（默认关；需要 Linux + 支持 io_uring 的内核）。
-cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
-NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml
-cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-uring -- \
+cargo build --release -p frpx-server -p frpx-client --features frpx-common/io-uring
+FRPX_IO_URING=auto ./target/release/frpx-server -c frps.toml
+cargo run --release -p frpx-common --example io_uring_relay_bench --features io-uring -- \
   --mib=256 --runs=5 --slots=2 --buf=131072
 ```
 
 两个 bench 脚本都要求 release 二进制，都不是 CI 门禁。`bench_mem.py` 的官方
-对照臂是官方 frps + nfrp-client；`bench_relay.py --official-bin-dir` 是官方
+对照臂是官方 frps + frpx-client；`bench_relay.py --official-bin-dir` 是官方
 frps + frpc 配对，别混用两组数字。`io_uring_relay_bench` 只是示例程序，也
 不是 CI 门禁。
 

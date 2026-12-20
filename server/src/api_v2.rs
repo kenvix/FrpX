@@ -26,7 +26,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use nfrp_common::config::{ProxyConfig, ServerConfig};
+use frpx_common::config::{ProxyConfig, ServerConfig};
 
 use crate::{
     admin,
@@ -247,7 +247,7 @@ impl Page {
 /// 实现放在 `common::http1` 里，客户端的管理面板用同一份 ——
 /// 解析规则各写一遍，迟早会在"`+` 算不算空格"这种细节上漂移。
 pub fn parse_query(raw: &str) -> Query {
-    nfrp_common::http1::parse_query(raw)
+    frpx_common::http1::parse_query(raw)
 }
 
 /// 只接受 GET 的路径。
@@ -288,7 +288,7 @@ pub async fn route(
     // 因此 `/api/%63lients` 与 `/api/clients` 等价。v2 的单条路由用
     // `UseEncodedPath`（见 `official_v2_item_route`），必须看**原始**路径的
     // 参数段：`%2F` 不能提前变成 `/`，否则会被当成路径分隔符。
-    let decoded_path = nfrp_common::http1::percent_decode_path(path);
+    let decoded_path = frpx_common::http1::percent_decode_path(path);
     let rest = decoded_path.strip_prefix(PREFIX)?;
     let raw_path = path;
     let q = parse_query(query);
@@ -324,13 +324,13 @@ async fn dispatch(
     let m = method.to_ascii_uppercase();
     let out = match (m.as_str(), rest) {
         // 官方 `/api/v2` 与 `/api/v2/` 未注册路由 ⇒ 404 纯文本（r30）；
-        // `/api/v2/version` 仍是 NFRP 扩展，返回版本信封。
+        // `/api/v2/version` 仍是 FrpX 扩展，返回版本信封。
         ("GET", "/version") => Ok(version_response()),
         ("GET", "/status") => Ok(status_response(registry)),
         // `/clients` / `/proxies` 与官方 v0.72.1 的 v2 列表同路径：默认回
         // 官方 `{code,msg,data:{total,page,pageSize,items}}`，让不改参数的
-        // 官方 SDK / dashboard 直接可用。NFRP 原生形状
-        // (`{api,data,pagination}`) 仍可通过 `?format=nfrp` / `?envelope=nfrp`
+        // 官方 SDK / dashboard 直接可用。FrpX 原生形状
+        // (`{api,data,pagination}`) 仍可通过 `?format=frpx` / `?envelope=frpx`
         // 或任一原生参数（`all`、`page_size`、`client`）显式取得。
         ("GET", "/clients") if wants_native_envelope(q) => clients_response(registry, q),
         ("GET", "/proxies") if wants_native_envelope(q) => proxies_response(registry, q),
@@ -341,9 +341,9 @@ async fn dispatch(
         ("GET", "/audit") => audit_response(registry, q),
         // 官方 frp v0.72.1 `/api/v2/*` 兼容路由。
         //
-        // 这几条与 NFRP 自定义路由**不冲突**，直接返回官方 `{code,msg,data}`
-        // 信封；与 NFRP 同路径的 `/clients`、`/proxies` 列表默认也走官方
-        // 形状，原生形状用 `?format=nfrp` / `?all=1` 等显式选择。
+        // 这几条与 FrpX 自定义路由**不冲突**，直接返回官方 `{code,msg,data}`
+        // 信封；与 FrpX 同路径的 `/clients`、`/proxies` 列表默认也走官方
+        // 形状，原生形状用 `?format=frpx` / `?all=1` 等显式选择。
         ("GET", "/users") => Ok(official_v2_users(registry, q)),
         ("GET", "/system/info") => Ok(official_v2_system_info(registry, cfg)),
         ("POST", "/system/prune") => Ok(official_v2_system_prune(registry, q)),
@@ -353,9 +353,9 @@ async fn dispatch(
         _ => {
             // 官方的**单条**路由（`/api/v2/clients/{key}`、
             // `/api/v2/proxies/{name}`、`/api/v2/proxies/{name}/traffic`）
-            // 与 NFRP 现有路径不冲突：NFRP 没有 GET 这个形状的同名路由，
+            // 与 FrpX 现有路径不冲突：FrpX 没有 GET 这个形状的同名路由，
             // 所以在这里直接接管。非 GET 不接管 —— `POST /api/v2/clients/kick`、
-            // `POST /api/v2/proxies/add|remove` 仍是 NFRP 的写接口。
+            // `POST /api/v2/proxies/add|remove` 仍是 FrpX 的写接口。
             // 这些路由在官方是 `UseEncodedPath` 子路由：匹配原始（编码后）
             // 路径，参数再用 `url.PathUnescape` 解码；静态前缀也不做解码。
             if let Some(raw_rest) = raw_path.strip_prefix(PREFIX) {
@@ -367,14 +367,14 @@ async fn dispatch(
             // 前者能让调用方立刻发现自己漏了 POST，后者会被误当成"接口写错了"
             if GET_PATHS.contains(&rest) || POST_PATHS.contains(&rest) {
                 // 官方 gorilla/mux 的 `Methods` 不匹配：405 + 空 body，无
-                // Content-Type（不是 NFRP 的 JSON 信封）。r30 对齐。
+                // Content-Type（不是 FrpX 的 JSON 信封）。r30 对齐。
                 Ok(Response {
                     status: 405,
                     body: String::new(),
                 })
             } else {
                 // 官方 gorilla/mux 对未注册的 `/api/v2/*` 回 404 纯文本
-                // `404 page not found\n`（不是 NFRP 的 JSON 信封）。r29 对齐。
+                // `404 page not found\n`（不是 FrpX 的 JSON 信封）。r29 对齐。
                 Ok(Response {
                     status: 404,
                     body: "404 page not found\n".to_string(),
@@ -419,7 +419,7 @@ fn version_response() -> Response {
         "server": env!("CARGO_PKG_VERSION"),
         // 本进程能说哪几代 frp 线协议。客户端据此决定要不要降级。
         "wire_protocols": ["v1", "v2"],
-        "frp_wire_version": nfrp_common::frp::FRP_WIRE_VERSION,
+        "frp_wire_version": frpx_common::frp::FRP_WIRE_VERSION,
     }))
 }
 
@@ -878,9 +878,9 @@ async fn kick_response(registry: &Arc<Registry>, body: &str) -> Result<Response,
 // 官方 frp v0.72.1 管理 API 兼容层
 // ---------------------------------------------------------------------------
 //
-// 背景见 run/ROUND24-FEATURE-MATRIX.md §8：NFRP 原有的 `/api/status`、
+// 背景见 run/ROUND24-FEATURE-MATRIX.md §8：FrpX 原有的 `/api/status`、
 // `/api/v2/*` 是自研形状，官方 frps 的仪表盘 / SDK / 工具认的是另一套路由与
-// JSON。这里在**不改动**现有 NFRP 路由（除显式 `?format=official` 的列表）
+// JSON。这里在**不改动**现有 FrpX 路由（除显式 `?format=official` 的列表）
 // 的前提下，按官方 v0.72.1 的 `server/api_router.go`、`server/http/controller*.go`
 // 和 `server/http/model/*.go` 复刻路由与响应形状。
 //
@@ -895,13 +895,13 @@ async fn kick_response(registry: &Arc<Registry>, body: &str) -> Result<Response,
 // 数据映射（「在现有数据上尽量对齐」）：
 //
 // * `totalTrafficIn/Out` ← 全局 `bytes_up`/`bytes_down`（官方是「今日」计数，
-//   NFRP 只有进程累计值 —— 语义近似，非逐日重置）；
+//   FrpX 只有进程累计值 —— 语义近似，非逐日重置）；
 // * `curConns` ← `conns_active`（聚合）、`curConns`（单代理）← 端口组在途数；
 // * `clientCounts` ← `clients_active`；`proxyTypeCount` ← 在线代理按类型计数；
 // * 客户端 `key` 按官方 `composeClientKey(user, clientID)` 计算
 //   （空 user 时就是 clientID；否则 `user.clientID`）；
-// * NFRP 记录里没有「离线代理统计」：`cleared` 恒为 0，`total` 是当前在线数；
-// * NFRP 不记单代理流量 / 首连时间 / 客户端版本与主机名：相应字段为 0 / 空；
+// * FrpX 记录里没有「离线代理统计」：`cleared` 恒为 0，`total` 是当前在线数；
+// * FrpX 不记单代理流量 / 首连时间 / 客户端版本与主机名：相应字段为 0 / 空；
 // * `conf` 由在线注册表（类型、加密/压缩、带宽）+ 端口表（remotePort）+
 //   vhost 路由表（域名 / locations / headers / group）拼出，缺的字段按官方
 //   `omitempty` 省略。
@@ -940,15 +940,15 @@ fn official_v2_err(status: u16, msg: &str) -> Response {
     )
 }
 
-/// NFRP 的 `/api/v2/clients`、`/api/v2/proxies` 与官方列表同路径，默认回
+/// FrpX 的 `/api/v2/clients`、`/api/v2/proxies` 与官方列表同路径，默认回
 /// 官方 `{code,msg,data:{total,page,pageSize,items}}`。
 ///
-/// NFRP 原生形状（`{api,data,pagination}`，全量枚举要求 `all=1`）仍可选：
-/// `?format=nfrp` / `?envelope=nfrp`，或使用原生参数 `all` / `page_size` /
+/// FrpX 原生形状（`{api,data,pagination}`，全量枚举要求 `all=1`）仍可选：
+/// `?format=frpx` / `?envelope=frpx`，或使用原生参数 `all` / `page_size` /
 /// `client`（官方 v0.72.1 没有这些拼写）时自动保持原形状。
 fn wants_native_envelope(q: &Query) -> bool {
     let is_native = |v: &str| {
-        v.eq_ignore_ascii_case("nfrp")
+        v.eq_ignore_ascii_case("frpx")
             || v.eq_ignore_ascii_case("native")
             || v.eq_ignore_ascii_case("v2")
     };
@@ -963,7 +963,7 @@ fn wants_native_envelope(q: &Query) -> bool {
 /// `/api/proxies/{name}`、`/api/traffic/{name}`、`/api/clients[/{key}]`、
 /// `DELETE /api/proxies`）。
 ///
-/// 返回 `None` 表示不是这些路由（或该路径/方法仍归 NFRP 自己管，例如
+/// 返回 `None` 表示不是这些路由（或该路径/方法仍归 FrpX 自己管，例如
 /// `POST /api/proxies/add|remove`、`POST /api/clients/kick`），调用方继续走
 /// 原来的 v1 分发。`/api/v2/*` 的官方路由在 [`dispatch`] 里处理。
 pub fn route_official(
@@ -974,8 +974,8 @@ pub fn route_official(
     query: &str,
 ) -> Option<Response> {
     // 官方路由全是 `Methods("GET")` / `Methods("DELETE")`：gorilla/mux 不把
-    // HEAD 当 GET —— 实测 `HEAD /api/serverinfo` 是 405 空 body。NFRP 之前
-    // 把 HEAD 改写成 GET 回了 200；这里按官方来（NFRP 自己的 `/api/status`
+    // HEAD 当 GET —— 实测 `HEAD /api/serverinfo` 是 405 空 body。FrpX 之前
+    // 把 HEAD 改写成 GET 回了 200；这里按官方来（FrpX 自己的 `/api/status`
     // 等只读路由仍保留 HEAD 200 的既有语义，不受影响）。
     let m = method.to_ascii_uppercase();
     let m = m.as_str();
@@ -983,7 +983,7 @@ pub fn route_official(
     // 官方 v1 路由在 gorilla/mux 的默认（非 `UseEncodedPath`）子路由上匹配
     // `r.URL.Path`：先做一次百分号解码再匹配，`/api/%63lients` 等价于
     // `/api/clients`。`+` 在路径里保留（不是空格），解码后的参数不再二次解码。
-    let decoded_path = nfrp_common::http1::percent_decode_path(path);
+    let decoded_path = frpx_common::http1::percent_decode_path(path);
     let path = decoded_path.as_str();
 
     if path == "/api/serverinfo" {
@@ -1008,7 +1008,7 @@ pub fn route_official(
         });
     }
     if let Some(raw) = path.strip_prefix("/api/clients/") {
-        // `POST /api/clients/kick` 仍是 NFRP 的写接口。
+        // `POST /api/clients/kick` 仍是 FrpX 的写接口。
         if m != "GET" {
             return None;
         }
@@ -1020,7 +1020,7 @@ pub fn route_official(
         return Some(official_v1_client_detail(registry, raw));
     }
     if let Some(raw) = path.strip_prefix("/api/proxies/") {
-        // `POST /api/proxies/add|remove` 仍是 NFRP 的写接口。
+        // `POST /api/proxies/add|remove` 仍是 FrpX 的写接口。
         if m != "GET" {
             return None;
         }
@@ -1224,7 +1224,7 @@ fn official_v2_system_info(registry: &Registry, cfg: &ServerConfig) -> Response 
     }
     let status = server_status_json(registry);
     official_v2_ok(serde_json::json!({
-        "version": nfrp_common::frp::FRP_WIRE_VERSION,
+        "version": frpx_common::frp::FRP_WIRE_VERSION,
         "config": config,
         "status": status,
     }))
@@ -1250,7 +1250,7 @@ fn official_v2_system_prune(registry: &Registry, q: &Query) -> Response {
 }
 
 /// 官方 v2 的**单条**路由；返回 `None` 表示 `rest` 不是这些路径（或不是 GET，
-/// 交回 NFRP 的写接口 / 404 逻辑）。
+/// 交回 FrpX 的写接口 / 404 逻辑）。
 fn official_v2_item_route(registry: &Registry, method: &str, rest: &str) -> Option<Response> {
     if method != "GET" {
         return None;
@@ -1259,14 +1259,14 @@ fn official_v2_item_route(registry: &Registry, method: &str, rest: &str) -> Opti
         if raw.is_empty() {
             return Some(official_v2_err(404, "client  not found"));
         }
-        let Some(key) = nfrp_common::http1::path_unescape(raw) else {
+        let Some(key) = frpx_common::http1::path_unescape(raw) else {
             return Some(official_v2_err(400, "invalid client key"));
         };
         return Some(official_v2_client_detail(registry, &key));
     }
     if let Some(raw) = rest.strip_prefix("/proxies/") {
         if let Some(raw_name) = raw.strip_suffix("/traffic") {
-            let Some(name) = nfrp_common::http1::path_unescape(raw_name) else {
+            let Some(name) = frpx_common::http1::path_unescape(raw_name) else {
                 return Some(official_v2_err(400, "invalid proxy name"));
             };
             return Some(official_v2_proxy_traffic(registry, &name));
@@ -1274,7 +1274,7 @@ fn official_v2_item_route(registry: &Registry, method: &str, rest: &str) -> Opti
         if raw.is_empty() {
             return Some(official_v2_err(404, "no proxy info found"));
         }
-        let Some(name) = nfrp_common::http1::path_unescape(raw) else {
+        let Some(name) = frpx_common::http1::path_unescape(raw) else {
             return Some(official_v2_err(400, "invalid proxy name"));
         };
         return Some(official_v2_proxy_detail(registry, &name));
@@ -1574,7 +1574,7 @@ fn find_client<'a>(
     clients
         .iter()
         .find(|c| c.key == key)
-        // NFRP 调用方习惯用 run_id / client_id；官方 key 不中时退一步也认。
+        // FrpX 调用方习惯用 run_id / client_id；官方 key 不中时退一步也认。
         .or_else(|| clients.iter().find(|c| c.run_id == key))
         .or_else(|| clients.iter().find(|c| c.last_run_id == key))
         .or_else(|| clients.iter().find(|c| c.client_id == key))
@@ -1704,7 +1704,7 @@ fn server_status_json(registry: &Registry) -> serde_json::Value {
 
 fn server_info_json(registry: &Registry, cfg: &ServerConfig) -> serde_json::Value {
     let mut v = server_config_json(cfg);
-    v["version"] = nfrp_common::frp::FRP_WIRE_VERSION.into();
+    v["version"] = frpx_common::frp::FRP_WIRE_VERSION.into();
     let status = server_status_json(registry);
     if let (Some(dst), Some(src)) = (v.as_object_mut(), status.as_object()) {
         for (k, val) in src {
@@ -1748,7 +1748,7 @@ fn insert_if_nonempty_vec(
 /// 为保持 parity 一并复刻（v2 spec 走指针，不受影响）。
 fn wire_proxy_base_v1_conf(
     conf: &mut serde_json::Map<String, serde_json::Value>,
-    raw: &nfrp_common::frp::msg::NewProxy,
+    raw: &frpx_common::frp::msg::NewProxy,
     sudp_value_quirk: bool,
 ) {
     if !raw.annotations.is_empty() {
@@ -1888,7 +1888,7 @@ fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
     wire_proxy_base_v1_conf(&mut conf, raw, v.proxy_type == "sudp");
     match v.proxy_type.as_str() {
         "tcp" | "udp" => {
-            // 官方在分配成功后把 `cfg.RemotePort` 改成实际端口；NFRP 的
+            // 官方在分配成功后把 `cfg.RemotePort` 改成实际端口；FrpX 的
             // 实际端口在端口表里（`v.remote_port`），拿不到时退回 wire 值。
             let port = v.remote_port.unwrap_or(raw.remote_port);
             conf.insert("remotePort".into(), port.into());
@@ -1991,7 +1991,7 @@ fn v2_proxy_json(v: &ProxyView) -> serde_json::Value {
 }
 
 fn v2_spec_base_from_wire(
-    raw: &nfrp_common::frp::msg::NewProxy,
+    raw: &frpx_common::frp::msg::NewProxy,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut block = serde_json::Map::new();
     if !raw.annotations.is_empty() {
@@ -2284,7 +2284,7 @@ struct ProxyView {
     /// `annotations`、`metadatas`、未补默认值的 `locations`、`groupKey`、
     /// `bandwidthLimit` 原文等）。`None` 只出现在单测直接 `add_proxy` 的
     /// 旧路径；此时按路由表 / 端口表尽量还原（与官方默认语义一致）。
-    wire: Option<Arc<nfrp_common::frp::msg::NewProxy>>,
+    wire: Option<Arc<frpx_common::frp::msg::NewProxy>>,
 }
 
 fn find_proxy<'a>(
@@ -2307,9 +2307,9 @@ fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
         .map(|stat| (stat.name.clone(), stat))
         .collect();
     // 公网端口（tcp / udp）→ remotePort；在途数只取该客户端自己的后端。
-    // 不能按 proxy name 单键：NFRP 允许两个客户端用同一个 wire 名挂在不同
-    // 端口（官方 frps 会拒绝重名，NFRP 不会），只按名字会把端口 / curConns
-    // 归到错误的客户端。`(run_id, proxy_name)` 才是 NFRP 的真实身份。
+    // 不能按 proxy name 单键：FrpX 允许两个客户端用同一个 wire 名挂在不同
+    // 端口（官方 frps 会拒绝重名，FrpX 不会），只按名字会把端口 / curConns
+    // 归到错误的客户端。`(run_id, proxy_name)` 才是 FrpX 的真实身份。
     let mut ports: HashMap<(String, String), (u16, &'static str)> = HashMap::new();
     let mut loads: HashMap<(String, String), usize> = HashMap::new();
     for backend in registry.port_backend_loads() {
@@ -2489,7 +2489,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -2585,7 +2585,7 @@ mod tests {
         assert_eq!(r.status, 404);
         // 官方 gorilla/mux 的未命中路由：纯文本 404，不是 JSON 信封。
         assert_eq!(r.body, "404 page not found\n");
-        // 官方 `/api/v2` 与 `/api/v2/` 也未注册（NFRP 以前把它们当 version 别名）。
+        // 官方 `/api/v2` 与 `/api/v2/` 也未注册（FrpX 以前把它们当 version 别名）。
         for p in ["/api/v2", "/api/v2/"] {
             let r = route(&reg(), &cfg(), "GET", p, "", "")
                 .await
@@ -2595,7 +2595,7 @@ mod tests {
         }
     }
 
-    /// 路径对、方法错 → 官方 405 空 body（不是 404，也不是 NFRP JSON 信封）。
+    /// 路径对、方法错 → 官方 405 空 body（不是 404，也不是 FrpX JSON 信封）。
     #[tokio::test]
     async fn 方法不对是_405() {
         let r = route(&reg(), &cfg(), "DELETE", "/api/v2/clients", "", "")
@@ -2628,7 +2628,7 @@ mod tests {
                 assert!(v["data"].is_null(), "{bad}: {v}");
             }
         }
-        // 原生 NFRP 形状（`page_size` 拼写）仍回 NFRP 错误信封。
+        // 原生 FrpX 形状（`page_size` 拼写）仍回 FrpX 错误信封。
         for bad in ["?page_size=0", "?page_size=abc"] {
             let r = route(&reg(), &cfg(), "GET", "/api/v2/clients", bad, "")
                 .await
@@ -2697,7 +2697,7 @@ mod tests {
     /// 两个面板共用同一份实现，这里只确认引用接对了。
     #[test]
     fn 非法百分号序列原样保留() {
-        use nfrp_common::http1::percent_decode;
+        use frpx_common::http1::percent_decode;
         assert_eq!(percent_decode("a%zzb"), "a%zzb");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%4"), "%4");
@@ -2798,7 +2798,7 @@ mod tests {
     #[tokio::test]
     async fn 读接口不得默认全量枚举() {
         // `/clients`、`/proxies` 现在默认走官方信封：不带参数必须 200，且是
-        // `{code,msg,data:{items}}`。原生 NFRP 门禁仍可通过 `?all=1` 选择。
+        // `{code,msg,data:{items}}`。原生 FrpX 门禁仍可通过 `?all=1` 选择。
         for path in ["/api/v2/clients", "/api/v2/proxies"] {
             let r = route(&reg(), &cfg(), "GET", path, "", "")
                 .await
@@ -2808,7 +2808,7 @@ mod tests {
             assert_eq!(v["code"], 200, "{path} 默认应是官方信封：{v}");
             assert!(v["data"]["items"].is_array(), "{path}: {v}");
 
-            for q in ["?all=1", "?user=alice", "?user=", "?format=nfrp&all=1"] {
+            for q in ["?all=1", "?user=alice", "?user=", "?format=frpx&all=1"] {
                 let r = route(&reg(), &cfg(), "GET", path, q, "")
                     .await
                     .expect("v2 路径");
@@ -3362,7 +3362,7 @@ mod tests {
     // 官方 frp v0.72.1 管理 API 兼容（Round 24，run/ROUND24-FEATURE-MATRIX.md §8）
     // ------------------------------------------------------------------
 
-    use nfrp_common::config::PortRange;
+    use frpx_common::config::PortRange;
 
     fn v1_resp(
         reg: &Arc<Registry>,
@@ -3445,7 +3445,7 @@ mod tests {
 
         let (status, v) = v1_resp(&reg, &c, "GET", "/api/serverinfo", "");
         assert_eq!(status, 200);
-        assert_eq!(v["version"], nfrp_common::frp::FRP_WIRE_VERSION);
+        assert_eq!(v["version"], frpx_common::frp::FRP_WIRE_VERSION);
         assert_eq!(v["bindPort"], 7100);
         assert_eq!(v["vhostHTTPPort"], 7101);
         assert_eq!(v["vhostHTTPSPort"], 7102);
@@ -3469,14 +3469,14 @@ mod tests {
         assert!(v.get("allowPortsStr").is_none());
         assert!(v.get("tlsForce").is_none());
         // 官方 `ServerConfig.Complete()` 把未配置的 maxPoolCount 补成 5；
-        // NFRP 数据面默认 0=不限，但管理 API 必须显示官方的有效默认值。
+        // FrpX 数据面默认 0=不限，但管理 API 必须显示官方的有效默认值。
         assert_eq!(v["maxPoolCount"], 5);
 
         let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/system/info", "").await;
         assert_eq!(status, 200);
         assert_eq!(v["code"], 200);
         assert_eq!(v["msg"], "success");
-        assert_eq!(v["data"]["version"], nfrp_common::frp::FRP_WIRE_VERSION);
+        assert_eq!(v["data"]["version"], frpx_common::frp::FRP_WIRE_VERSION);
         assert_eq!(v["data"]["config"]["bindPort"], 7100);
         assert_eq!(v["data"]["config"]["allowPortsStr"], "8000-8100,8200");
         assert_eq!(v["data"]["config"]["tlsForce"], true);
@@ -3625,7 +3625,7 @@ mod tests {
         let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/alice.client-alice", "");
         assert_eq!(status, 200);
         assert_eq!(v["key"], "alice.client-alice");
-        // run_id 兜底查找（NFRP 调用方习惯）。
+        // run_id 兜底查找（FrpX 调用方习惯）。
         let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/run-alice", "");
         assert_eq!(status, 200);
         assert_eq!(v["key"], "alice.client-alice");
@@ -3691,7 +3691,7 @@ mod tests {
             assert_eq!(v["Code"], 400);
             assert_eq!(v["Msg"], "status only support offline");
         }
-        // NFRP 的 POST 写接口不受影响（route_official 返回 None）。
+        // FrpX 的 POST 写接口不受影响（route_official 返回 None）。
         for (m, p) in [
             ("POST", "/api/proxies/add"),
             ("POST", "/api/proxies/remove"),
@@ -3699,7 +3699,7 @@ mod tests {
         ] {
             assert!(
                 route_official(&reg, &cfg(), m, p, "").is_none(),
-                "{m} {p} 必须留给 NFRP 原有写接口"
+                "{m} {p} 必须留给 FrpX 原有写接口"
             );
         }
         // 官方 v1 路径不归 api_v2::route 管。
@@ -3752,7 +3752,7 @@ mod tests {
         let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/users", "?page=9&pageSize=1").await;
         assert_eq!(v["data"]["items"], serde_json::json!([]));
 
-        // 官方错误文案 + 400 + data:null（不是 NFRP 的 error 信封）。
+        // 官方错误文案 + 400 + data:null（不是 FrpX 的 error 信封）。
         for (q, msg) in [
             ("?page=0", "page must be a positive integer"),
             ("?page=abc", "page must be a positive integer"),
@@ -3865,7 +3865,7 @@ mod tests {
         assert_eq!(v["code"], 200);
         assert_eq!(v["data"]["total"], 2);
 
-        // 原生 NFRP 形状：?all=1 / ?format=nfrp / ?envelope=nfrp 均可选。
+        // 原生 FrpX 形状：?all=1 / ?format=frpx / ?envelope=frpx 均可选。
         let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?all=1").await;
         assert_eq!(status, 200);
         assert_eq!(v["api"], "v2");
@@ -3876,15 +3876,15 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(v["api"], "v2");
         assert!(v["data"].is_array());
-        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=nfrp&all=1").await;
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=frpx&all=1").await;
         assert_eq!(status, 200);
         assert_eq!(v["api"], "v2");
         assert!(v["data"].is_array());
-        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?envelope=nfrp&all=1").await;
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?envelope=frpx&all=1").await;
         assert_eq!(status, 200);
         assert_eq!(v["api"], "v2");
         // 原生 `?all=1` 仍是全量枚举的确认；缺它时原生入口照旧 400。
-        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=nfrp").await;
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=frpx").await;
         assert_eq!(status, 400);
         assert_eq!(v["error"]["code"], code::BAD_REQUEST);
 
@@ -4316,7 +4316,7 @@ mod tests {
         user: &str,
         client_id: &str,
         run_id: &str,
-        raw: nfrp_common::frp::msg::NewProxy,
+        raw: frpx_common::frp::msg::NewProxy,
     ) {
         add_unported_proxy(
             reg,
@@ -4360,7 +4360,7 @@ mod tests {
     /// 表派生值，也不多发 HTTPUser/routeByHTTPUser/headers 等字段）。
     #[tokio::test]
     async fn 官方_v1_conf_按原始配置回显并遵循官方_omitempty() {
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::frp::msg::NewProxy;
         let reg = reg();
         let c = cfg();
         let annotations =
@@ -4738,7 +4738,7 @@ mod tests {
     /// subdomain/locations 等，且绝不含敏感字段（httpUser、secretKey 等）。
     #[tokio::test]
     async fn 官方_v2_proxy_spec_按原始配置回显且不泄露敏感字段() {
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::frp::msg::NewProxy;
         let reg = reg();
         let c = cfg();
         let annotations =
@@ -5174,7 +5174,7 @@ mod tests {
         // 两个 `/metrics` 都调用 `registry.metrics_snapshot()`；prune 之后
         // tcp 的 proxy_counts{type} 与 detailed 序列必须仍以 0 输出。
         let snap = reg.metrics_snapshot();
-        let out = crate::observability::encode_prometheus(&snap, "nfrp");
+        let out = crate::observability::encode_prometheus(&snap, "frpx");
         for sample in [
             "frp_server_proxy_counts{type=\"tcp\"} 0\n",
             "frp_server_proxy_counts_detailed{name=\"alice.web\",type=\"tcp\"} 0\n",

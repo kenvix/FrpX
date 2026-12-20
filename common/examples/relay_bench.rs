@@ -1,6 +1,6 @@
 //! Round 24 默认 epoll 中继微基准（不依赖 criterion）。
 //!
-//! 比较当前 [`nfrp_common::util::relay_between`] 与旧形状（每次双向中继
+//! 比较当前 [`frpx_common::util::relay_between`] 与旧形状（每次双向中继
 //! 新建 2 × `buf` 缓冲 + `tokio::io::split` 的 Arc/锁）在回环 TCP 上的表现：
 //!
 //! * `roundtrip`：每条流先上行 `--mib` MiB、再下行同样字节（半关闭往返），
@@ -18,13 +18,13 @@
 //! 用法：
 //!
 //! ```text
-//! cargo run --release -p nfrp-common --example relay_bench -- \
+//! cargo run --release -p frpx-common --example relay_bench -- \
 //!     --mode=roundtrip --mib=64 --runs=5
-//! cargo run --release -p nfrp-common --example relay_bench -- \
+//! cargo run --release -p frpx-common --example relay_bench -- \
 //!     --mode=short --count=500 --runs=5
-//! cargo run --release -p nfrp-common --example relay_bench -- \
+//! cargo run --release -p frpx-common --example relay_bench -- \
 //!     --mode=sweep --mib=64 --runs=3
-//! cargo run --release -p nfrp-common --example relay_bench -- \
+//! cargo run --release -p frpx-common --example relay_bench -- \
 //!     --mode=hot --count=500 --runs=7
 //! ```
 
@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nfrp_common::util::relay_between;
+use frpx_common::util::relay_between;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

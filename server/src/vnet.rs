@@ -29,8 +29,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
-use nfrp_common::config::ServerConfig;
-use nfrp_common::vnet::{
+use frpx_common::config::ServerConfig;
+use frpx_common::vnet::{
     self, encode_frame_into, FrameCursor, IpPool, Subnet, Switch, VnetRegister, VnetRegisterResp,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -83,7 +83,7 @@ impl SessionKey {
     pub fn new_for(display_name: &str) -> Self {
         Self(format!(
             "{display_name}-{}",
-            nfrp_common::util::new_run_id()
+            frpx_common::util::new_run_id()
         ))
     }
 
@@ -778,7 +778,7 @@ async fn serve_conn(
     //   subject"给本次注册背书。
     // OIDC subject binding 用服务端生成的一次性 key，不能拿客户端自报的
     // reg.client 当 key（会覆盖其他控制会话的 subject 绑定，且永不释放）。
-    let auth_binding = format!("vnet-{}", nfrp_common::util::new_run_id());
+    let auth_binding = format!("vnet-{}", frpx_common::util::new_run_id());
     // 两阶段绑定：验签通过还不写 subjects 表，等 `hub.join` 成功（会话真正
     // 建立）后才 commit。地址非法 / join 失败等后续失败直接 drop pending，
     // 不会留下无人清理的孤儿绑定（注册 key 每次都是新的，旧代码会一直漏）。
@@ -973,7 +973,7 @@ pub fn gateway_ip(cfg: &ServerConfig) -> Option<IpAddr> {
 }
 
 /// 客户端用的：`[virtualNet] serverPort` 与 `vnet_port` 哪个都没写就没法连。
-pub fn client_server_port(cfg: &nfrp_common::config::ClientConfig) -> Option<u16> {
+pub fn client_server_port(cfg: &frpx_common::config::ClientConfig) -> Option<u16> {
     let p = cfg.virtual_net.server_port;
     (p != 0).then_some(p)
 }
@@ -981,7 +981,7 @@ pub fn client_server_port(cfg: &nfrp_common::config::ClientConfig) -> Option<u16
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::vnet::{encode_frame, take_frame};
+    use frpx_common::vnet::{encode_frame, take_frame};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
 
@@ -992,7 +992,7 @@ mod tests {
     fn vnet_cfg(subnet: &str, gateway: &str, network: &str) -> ServerConfig {
         ServerConfig {
             vnet_port: Some(17020),
-            vnet: nfrp_common::vnet::VirtualNetConfig {
+            vnet: frpx_common::vnet::VirtualNetConfig {
                 subnet: subnet.into(),
                 gateway: gateway.into(),
                 network: network.into(),
@@ -1040,7 +1040,7 @@ mod tests {
     fn 网关默认取网段第一个可用地址() {
         let cfg = ServerConfig {
             vnet_port: Some(17020),
-            vnet: nfrp_common::vnet::VirtualNetConfig {
+            vnet: frpx_common::vnet::VirtualNetConfig {
                 subnet: "10.10.0.0/24".into(),
                 ..Default::default()
             },
@@ -2297,12 +2297,12 @@ mod tests {
         network: &str,
         address: &str,
     ) -> VnetRegisterResp {
-        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let ts = frpx_common::util::now_unix_secs() as i64;
         let reg = VnetRegister {
             client: name.to_string(),
             network: network.to_string(),
             address: address.to_string(),
-            token: nfrp_common::frp::msg::auth_key("", ts),
+            token: frpx_common::frp::msg::auth_key("", ts),
             timestamp: ts,
         };
         stream.write_all(&reg.to_line().unwrap()).await.unwrap();

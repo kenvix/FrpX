@@ -3,7 +3,7 @@
 //! 仅 Windows 构建编译本模块（`main.rs` 用 `#[cfg(windows)] mod service_cli;`），
 //! 其它平台既没有 `service` 子命令，也不引入任何 SCM 代码。
 //!
-//! 命令面（`nfrp-client service <action>`）：
+//! 命令面（`frpx-client service <action>`）：
 //!
 //! * `install --name NAME -c|--config PATH [--display-name TEXT]
 //!   [--description TEXT] [--start-type auto|demand|disabled]`
@@ -12,7 +12,7 @@
 //! * `uninstall|start|stop|pause|continue|status [--name NAME]`
 //! * `run [--name NAME] [-c|--config PATH]`（由 SCM 调用）
 //!
-//! 其余动作默认服务名 `nfrp-client`，默认启动类型 `auto`。`run` 的
+//! 其余动作默认服务名 `frpx-client`，默认启动类型 `auto`。`run` 的
 //! `-c/--config` 子命令值优先，其次顶层 `-c`，最后是当前目录的
 //! `client.toml`（与普通启动路径的默认值一致）。
 //!
@@ -46,7 +46,7 @@
 //! `--config` 解析成绝对路径，并把当前目录切到配置文件所在目录，再走与
 //! 普通启动完全相同的 [`crate::run_normal`] —— 因此配置里的相对日志文件、
 //! store、证书等路径都相对于配置文件目录（与用启动器在配置目录下运行
-//! `nfrp-client -c client.toml` 的语义一致），而不是相对于 System32。
+//! `frpx-client -c client.toml` 的语义一致），而不是相对于 System32。
 //!
 //! 配置路径的绝对化 / 存在性检查与切换目录发生在传给核心 `run_service` 的
 //! 闭包里（SCM 调度器与 handler 注册、START_PENDING/RUNNING 上报之后）：
@@ -63,15 +63,15 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use nfrp_common::config::default_config_path;
-use nfrp_common::windows_service::{
+use frpx_common::config::default_config_path;
+use frpx_common::windows_service::{
     self, InstallSpec, ServiceKind, ServiceStartMode, ServiceStatus,
 };
 
 use crate::cli::{Cli, Command};
 
 /// 默认的 Windows 服务名。
-pub(crate) const DEFAULT_SERVICE_NAME: &str = "nfrp-client";
+pub(crate) const DEFAULT_SERVICE_NAME: &str = "frpx-client";
 
 /// 仅当本进程由 SCM 以 `service run` 拉起后置位。
 ///
@@ -98,7 +98,7 @@ pub(crate) fn is_service_mode() -> bool {
 
 /// 服务是否处于暂停态。普通启动 / 非服务模式恒为 false。
 pub(crate) fn is_service_paused() -> bool {
-    is_service_mode() && nfrp_common::windows_service::is_paused()
+    is_service_mode() && frpx_common::windows_service::is_paused()
 }
 
 /// 暂停检测轮询间隔。
@@ -126,7 +126,7 @@ pub(crate) async fn wait_until_paused() {
 /// 也兼容 `wait_while_paused` 在未暂停时立即返回的实现）。
 pub(crate) async fn wait_until_resumed() {
     while is_service_paused() {
-        nfrp_common::windows_service::wait_while_paused().await;
+        frpx_common::windows_service::wait_while_paused().await;
     }
 }
 
@@ -188,7 +188,7 @@ pub(crate) enum ServiceStartType {
 /// 服务会以错误身份/配置悄悄运行，所以要求显式给出。
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ServiceInstallArgs {
-    /// Windows 服务名（必填；如 nfrp-client）
+    /// Windows 服务名（必填；如 frpx-client）
     #[arg(long, value_name = "NAME", required = true)]
     pub(crate) name: String,
 
@@ -223,7 +223,7 @@ pub(crate) struct ServiceInstallArgs {
 /// 只需要服务名的动作（uninstall / start / stop / pause / continue / status）。
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ServiceNameArgs {
-    /// Windows 服务名（默认 nfrp-client）
+    /// Windows 服务名（默认 frpx-client）
     #[arg(long, value_name = "NAME", default_value = DEFAULT_SERVICE_NAME)]
     pub(crate) name: String,
 }
@@ -231,7 +231,7 @@ pub(crate) struct ServiceNameArgs {
 /// `service run` 的参数（由 SCM 按安装时记录的 ImagePath 调用）。
 #[derive(Args, Debug, Clone)]
 pub(crate) struct ServiceRunArgs {
-    /// Windows 服务名（默认 nfrp-client）
+    /// Windows 服务名（默认 frpx-client）
     #[arg(long, value_name = "NAME", default_value = DEFAULT_SERVICE_NAME)]
     pub(crate) name: String,
 
@@ -293,7 +293,7 @@ impl From<ServiceStartType> for ServiceStartMode {
     }
 }
 
-/// 分派 `nfrp-client service <action>`。
+/// 分派 `frpx-client service <action>`。
 ///
 /// 管理动作（install / uninstall / start / stop / pause / continue / status）
 /// 不读取客户端配置、不初始化日志、不建立任何网络连接；`service run` 由
@@ -365,7 +365,7 @@ fn cmd_install(args: &ServiceInstallArgs) -> Result<()> {
     println!("已安装 Windows 服务「{}」", args.name);
     println!("配置文件：{}", spec.config_path().display());
     println!(
-        "可使用 `nfrp-client service start --name {}` 启动（需要管理员权限）",
+        "可使用 `frpx-client service start --name {}` 启动（需要管理员权限）",
         args.name
     );
     Ok(())
@@ -447,7 +447,7 @@ mod tests {
     use crate::cli::{Cli, Command};
 
     fn service_args(argv: &[&str]) -> ServiceArgs {
-        let mut full = vec!["nfrp-client", "service"];
+        let mut full = vec!["frpx-client", "service"];
         full.extend_from_slice(argv);
         let cli = Cli::try_parse_from(full).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
         match cli.command {
@@ -465,7 +465,7 @@ mod tests {
             vec!["install", "--name", "my-svc"],
             vec!["install", "-c", "client.toml"],
         ] {
-            let mut full = vec!["nfrp-client", "service"];
+            let mut full = vec!["frpx-client", "service"];
             full.extend_from_slice(&argv);
             let err = Cli::try_parse_from(full)
                 .expect_err(&format!("{argv:?} 缺 --name 或 -c 应报用法错误"));
@@ -477,7 +477,7 @@ mod tests {
 
         // 顶层 -c 不能替代 install 自己的 -c。
         let err = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "-c",
             "root.toml",
             "service",
@@ -515,7 +515,7 @@ mod tests {
                 "--name",
                 "my-svc",
                 "--display-name",
-                "My NFRP",
+                "My FrpX",
                 "--description",
                 "my tunnel service",
                 "--start-type",
@@ -527,13 +527,13 @@ mod tests {
                 panic!("应解析为 service install");
             };
             assert_eq!(a.name, "my-svc");
-            assert_eq!(a.display_name.as_deref(), Some("My NFRP"));
+            assert_eq!(a.display_name.as_deref(), Some("My FrpX"));
             assert_eq!(a.description.as_deref(), Some("my tunnel service"));
             assert_eq!(a.start_type, want);
             assert_eq!(a.config, PathBuf::from("conf/my.toml"));
         }
         let bad = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "service",
             "install",
             "--name",
@@ -549,12 +549,12 @@ mod tests {
     #[test]
     fn 各动作默认服务名与_name_覆盖() {
         for (action, want_name) in [
-            ("uninstall", "nfrp-client"),
-            ("start", "nfrp-client"),
-            ("stop", "nfrp-client"),
-            ("pause", "nfrp-client"),
-            ("continue", "nfrp-client"),
-            ("status", "nfrp-client"),
+            ("uninstall", "frpx-client"),
+            ("start", "frpx-client"),
+            ("stop", "frpx-client"),
+            ("pause", "frpx-client"),
+            ("continue", "frpx-client"),
+            ("status", "frpx-client"),
         ] {
             let parsed = service_args(&[action]);
             let name = match parsed.command {
@@ -598,7 +598,7 @@ mod tests {
         else {
             panic!("应解析为 service run");
         };
-        assert_eq!(a.name, "nfrp-client");
+        assert_eq!(a.name, "frpx-client");
         assert!(a.config.is_none());
     }
 
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn config_优先级_子命令优先于顶层() {
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "-c",
             "root.toml",
             "service",
@@ -633,7 +633,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "service",
             "run",
             "-c",
@@ -656,7 +656,7 @@ mod tests {
 
         // 顶层 -c 是 service run 的兜底（写在 service 之前）。
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "-c",
             "root.toml",
             "service",
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn absolute_service_config_要求文件存在并返回绝对路径() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-client-service-config-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-client-service-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("client.toml");
         std::fs::write(&file, "serverAddr = \"127.0.0.1\"\n").unwrap();
@@ -708,7 +708,7 @@ mod tests {
 #[cfg(test)]
 mod pause_tests {
     use super::*;
-    use nfrp_common::windows_service as ws;
+    use frpx_common::windows_service as ws;
     use tokio::sync::watch;
 
     /// 核心的暂停等待必须：
@@ -780,7 +780,7 @@ mod pause_tests {
         //    `util::shutdown_signal()` 也监听它 → 暂停等待返回 true。
         ws::__test_reset_globals();
         ws::__test_set_paused(true);
-        let shutdown = nfrp_common::util::shutdown_signal();
+        let shutdown = frpx_common::util::shutdown_signal();
         tokio::pin!(shutdown);
         let mut stop_rx = None;
         {

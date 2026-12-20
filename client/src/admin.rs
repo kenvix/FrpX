@@ -9,7 +9,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use nfrp_common::config::{default_config_path, ClientConfig};
+use frpx_common::config::{default_config_path, ClientConfig};
 use serde::Deserialize;
 
 use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
@@ -27,7 +27,7 @@ use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
 /// `auth.tokenSource` 的形状（type / 必填子段 / 空 path / 空 command）与
 /// `exec` 的 `--allow-unsafe TokenSourceExec` 安全门原先只在启动时检查，
 /// `verify` 会给出假绿灯。现在 `verify` 调用与启动共用的
-/// [`nfrp_common::security::validate_token_source`]（形状 + 安全门），
+/// [`frpx_common::security::validate_token_source`]（形状 + 安全门），
 /// **只校验、不读取文件也不执行命令** —— 与官方 `frpc verify` 一致。
 ///
 /// # 原先为什么错了
@@ -76,7 +76,7 @@ pub(crate) fn cmd_verify(
     // 走与真正启动相同的 `ClientConfig::load`：模板渲染（`.Envs` 等）、
     // `includes` 合并、重名检查都在这里；不再自己读原文调 `parse_client`，
     // 否则 `verify` 与启动会走两条逐渐漂移的路径。
-    match nfrp_common::config::load_client_config(&path, strict) {
+    match frpx_common::config::load_client_config(&path, strict) {
         Ok(cfg) => {
             // 与启动同口径的启动期校验。
             //
@@ -85,7 +85,7 @@ pub(crate) fn cmd_verify(
             // 这是本节修复的要点：不是"多跑一个检查"，而是
             // **"通过"这两个字必须只在校验全过之后才出现**。
             // 与 `main::run` 相同的启动期预检：句柄安全 + VirtualNet。
-            // 报告里点名的假绿灯就是 `virtualNet.address` 缺 NFRP 私有
+            // 报告里点名的假绿灯就是 `virtualNet.address` 缺 FrpX 私有
             // `serverPort`（启动 bails、verify 却通过）与只配 `virtual_net`
             // 插件却没有 VirtualNet 运行时。现在两边共用同一个函数，且都在
             // 打印「配置校验通过」之前执行。
@@ -98,7 +98,7 @@ pub(crate) fn cmd_verify(
                 // 与启动时一致：OIDC 必填项等认证配置错误也要在 verify 就报。
                 cfg.auth.validate()?;
                 check_web_server_is_safe(&cfg)?;
-                nfrp_common::config::validate_virtual_net_preflight(&cfg)
+                frpx_common::config::validate_virtual_net_preflight(&cfg)
                     .map_err(anyhow::Error::from)?;
                 #[cfg(not(feature = "vnet"))]
                 if cfg.virtual_net.is_enabled() {
@@ -194,15 +194,15 @@ pub(crate) fn cmd_verify(
 /// `"admin:"` —— 任何能访问该端口的人送一个 `admin:` 就能进来，
 /// 等于**鉴权退化成"知道用户名就能进"**。
 ///
-/// 与服务端共用同一个真源 `nfrp_common::config::has_dashboard_creds()`，
+/// 与服务端共用同一个真源 `frpx_common::config::has_dashboard_creds()`，
 ///   保证两端口径永不漂移。
 pub(crate) fn check_web_server_is_safe(cfg: &ClientConfig) -> Result<()> {
     // 先校验 TLS 文件成对，避免端口已经绑定后才在启动路径深处失败。
     cfg.web_server.tls.files()?;
     let has_creds =
-        nfrp_common::config::has_dashboard_creds(&cfg.web_server.user, &cfg.web_server.password);
+        frpx_common::config::has_dashboard_creds(&cfg.web_server.user, &cfg.web_server.password);
     if !has_creds
-        && !nfrp_common::util::is_loopback_addr(cfg.web_server.effective_addr())
+        && !frpx_common::util::is_loopback_addr(cfg.web_server.effective_addr())
         && !cfg.web_server.allow_insecure_remote
     {
         bail!(
@@ -236,7 +236,7 @@ pub(crate) fn preflight_client_config(
     if cfg.web_server.is_enabled() {
         check_web_server_is_safe(cfg)?;
     }
-    nfrp_common::config::validate_virtual_net_preflight(cfg).map_err(anyhow::Error::from)?;
+    frpx_common::config::validate_virtual_net_preflight(cfg).map_err(anyhow::Error::from)?;
     #[cfg(not(feature = "vnet"))]
     if cfg.virtual_net.is_enabled() {
         bail!("本产物未编译 VirtualNet 支持（vnet feature），请换用带 vnet 的构建");
@@ -284,7 +284,7 @@ fn load_admin_cfg_path(
     if !path.exists() {
         bail!("配置文件不存在：{}", path.display());
     }
-    let cfg = nfrp_common::config::load_client_config(&path, strict)
+    let cfg = frpx_common::config::load_client_config(&path, strict)
         .with_context(|| format!("读取配置 {} 失败", path.display()))?;
     let base = admin_base(&cfg)?;
     Ok((cfg, base))
@@ -309,7 +309,7 @@ fn admin_headers(cfg: &ClientConfig, csrf: bool) -> Vec<(String, String)> {
         ));
     }
     if csrf {
-        h.push(("X-Nfrp-Client".to_string(), "1".to_string()));
+        h.push(("X-Frpx-Client".to_string(), "1".to_string()));
     }
     h
 }
@@ -329,11 +329,11 @@ async fn api_get(
     url: &str,
     headers: &[(String, String)],
     timeout: Duration,
-) -> Result<nfrp_common::httpc::Response> {
+) -> Result<frpx_common::httpc::Response> {
     let opts = api_http_options(cfg, timeout);
     match tokio::time::timeout(
         timeout,
-        nfrp_common::httpc::get(url, &header_refs(headers), &opts),
+        frpx_common::httpc::get(url, &header_refs(headers), &opts),
     )
     .await
     {
@@ -348,11 +348,11 @@ async fn api_post(
     url: &str,
     headers: &[(String, String)],
     timeout: Duration,
-) -> Result<nfrp_common::httpc::Response> {
+) -> Result<frpx_common::httpc::Response> {
     let opts = api_http_options(cfg, timeout);
     match tokio::time::timeout(
         timeout,
-        nfrp_common::httpc::request("POST", url, &header_refs(headers), None, &opts),
+        frpx_common::httpc::request("POST", url, &header_refs(headers), None, &opts),
     )
     .await
     {
@@ -362,14 +362,14 @@ async fn api_post(
     }
 }
 
-fn api_http_options(cfg: &ClientConfig, timeout: Duration) -> nfrp_common::httpc::Options {
+fn api_http_options(cfg: &ClientConfig, timeout: Duration) -> frpx_common::httpc::Options {
     // 向上取整到秒，至少 1 秒：httpc 的内层 deadline 不能比外层的精确
     // deadline 更早到；真正生效的是上面的 `tokio::time::timeout(timeout, ..)`。
     let mut secs = timeout.as_secs();
     if timeout.subsec_nanos() > 0 {
         secs = secs.saturating_add(1);
     }
-    nfrp_common::httpc::Options {
+    frpx_common::httpc::Options {
         // 与官方 `SetAuth` 一样只用于本机管理界面：HTTPS 证书由配置显式提供，
         // 沿用原来的自签证书放行口径。
         insecure_skip_verify: cfg.web_server.tls.is_enabled(),
@@ -624,7 +624,7 @@ fn render_status_table(rows: &[OfficialProxyStatus]) -> String {
 ///
 /// 解析失败时返回的错误文本与官方 SDK 一致（`unmarshal http response error:
 /// <body>`），调用方把它打到 stdout 并退出 1 —— 官方 `frpc status` 面对非官方
-/// 形状（例如旧版 NFRP 的 `{"data":...}`）就是这个行为。
+/// 形状（例如旧版 FrpX 的 `{"data":...}`）就是这个行为。
 fn render_official_status(body: &str) -> Result<String> {
     let parsed: BTreeMap<String, Vec<OfficialProxyStatus>> = serde_json::from_str(body)
         .with_context(|| format!("unmarshal http response error: {}", body.trim()))?;
@@ -650,7 +650,7 @@ fn render_official_status(body: &str) -> Result<String> {
 /// `GET /api/reload`（`strictConfig` 由 `--strict-config` 决定，默认 true）；
 /// 成功打印 `reload success`，失败打印服务端错误并非 0 退出。
 ///
-/// `root_config` 是写在子命令**之前**的 `-c`（`nfrp-client -c cfg reload`）：
+/// `root_config` 是写在子命令**之前**的 `-c`（`frpx-client -c cfg reload`）：
 /// 官方 `-c` 是 persistent flag，两种位置都认；本 crate 的顶层 `-c` 与子命令
 /// `-c` 是两个独立字段，这里显式兜底。
 pub(crate) async fn cmd_reload(
@@ -717,7 +717,7 @@ mod tests {
     /// 回落到 cwd 的 `client.toml`。
     #[test]
     fn verify_使用根级_config_回落() {
-        let dir = std::env::temp_dir().join(format!("nfrp-root-config-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-root-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("frpc.toml");
@@ -831,7 +831,7 @@ site  running  127.0.0.1:8080          example.com         \n\n";
             render_official_status(r#"{"bogus":[{"name":"x","status":"running"}]}"#).unwrap(),
             "Proxy Status...\n\n"
         );
-        // 旧版 NFRP 的 `{"data":...}` 形状：官方 SDK 解析失败 → 打印
+        // 旧版 FrpX 的 `{"data":...}` 形状：官方 SDK 解析失败 → 打印
         // `unmarshal http response error: <body>` 并以 1 退出。
         let err = render_official_status(r#"{"data":{"proxies":[]}}"#).unwrap_err();
         assert!(

@@ -44,14 +44,14 @@ token = "shared secret"
 
 # In OIDC mode:
 # issuer = "https://idp.example.com"
-# audience = "nfrp"
+# audience = "frpx"
 # additionalScopes = ["groups"]</code></pre>
 
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>OIDC trust and wire-name compatibility</strong>
-<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an FrpX OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_nfrp</code>), proxy wire names fall back to the configured <code>user</code>; against FrpX frps the subject namespace remains.</p>
+<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an FrpX OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_frpx</code>), proxy wire names fall back to the configured <code>user</code>; against FrpX frps the subject namespace remains.</p>
 </div>
 </div>
 
@@ -129,7 +129,7 @@ maxProxies = 50</code></pre>
 <h2>Audit log</h2>
 <pre><code>[audit]
 enable = true
-path = "/var/log/nfrp/audit.jsonl"
+path = "/var/log/frpx/audit.jsonl"
 maxEntries = 1000
 maxFileMB = 64</code></pre>
 <p>Off by default. When enabled it records logins, proxy registration, admin actions (add, remove, kick), config reloads and VNet events. See <a href="#/audit-log">Audit log</a>.</p>
@@ -143,11 +143,11 @@ vhostHTTPSPort = 443    # https proxy entry
 [transport]
 # TLS wrapper
 tls.force = true
-tls.certFile = "/etc/nfrp/server.crt"
-tls.keyFile  = "/etc/nfrp/server.key"</code></pre>
+tls.certFile = "/etc/frpx/server.crt"
+tls.keyFile  = "/etc/frpx/server.key"</code></pre>
 
 <h2>Resource limits</h2>
-<p><strong>Numeric and CLI parity (Round 28):</strong> Go <code>int64</code> fields accept negative values at parse/verify and keep upstream runtime semantics (including QUIC fields); integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted while <code>7000.5</code> is rejected. <code>serverPort</code> is an <code>int64</code>: <code>-1</code> / <code>65536</code> pass verify and fail at dial time; <code>0</code> becomes 7000. <code>remotePort</code> remains an early-validated <code>u16</code>. <code>nfrp-server verify</code> without <code>-c</code> prints “the configuration file is not specified” and exits 0; usage errors exit 1 while <code>--help</code> / <code>-v</code> exit 0.</p>
+<p><strong>Numeric and CLI parity (Round 28):</strong> Go <code>int64</code> fields accept negative values at parse/verify and keep upstream runtime semantics (including QUIC fields); integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted while <code>7000.5</code> is rejected. <code>serverPort</code> is an <code>int64</code>: <code>-1</code> / <code>65536</code> pass verify and fail at dial time; <code>0</code> becomes 7000. <code>remotePort</code> remains an early-validated <code>u16</code>. <code>frpx-server verify</code> without <code>-c</code> prints “the configuration file is not specified” and exits 0; usage errors exit 1 while <code>--help</code> / <code>-v</code> exit 0.</p>
 <p><strong>Round 29 config parity:</strong> legacy INI <code>includes</code> parse as INI even without <code>[common]</code> (glob, last one wins); TOML includes remain strict TOML. Omitted <code>localIP</code> defaults to <code>127.0.0.1</code> and omitted/empty <code>localPort</code> stays 0. <code>proxyProtocolVersion</code> accepts exactly <code>""</code> / <code>"v1"</code> / <code>"v2"</code> and belongs in <code>[proxies.transport]</code> (legacy proxy-top-level form still accepted). <code>allowPorts</code> follows Go zero-value semantics: <code>single &gt; 0</code> wins, reversed ranges / missing end / empty objects allow nothing. <code>-c ""</code> means no config file: <code>verify</code> prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path.</p>
 <div class="table-wrap">
 <table>
@@ -213,7 +213,7 @@ vnet_port = 7003
 [vnet]
 subnet = "100.64.0.0/24"   # address pool; required when vnet_port is enabled
 network = "default"        # virtual-network name; same name = same network</code></pre>
-<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and FrpX's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be FrpX. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the FrpX client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
+<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>frpx-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and FrpX's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be FrpX. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the FrpX client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
 `;
 
 /* ======================== Client configuration ======================== */
@@ -257,7 +257,7 @@ protocol = "tcp"           # tcp | kcp | quic | websocket | wss | http-upgrade |
 [transport.tls]
 enable = true
 # verifyServerCert = true  # defaults to false, same as the official frpc
-# trustedCaFile = "/etc/nfrp/ca.crt"
+# trustedCaFile = "/etc/frpx/ca.crt"
 # useSystemCa = true       # v0.72: verify against OS roots (trustedCaFile is appended)
 
 [transport.httpUpgrade]    # FrpX-only HTTP Upgrade transport
@@ -313,7 +313,7 @@ addr = "127.0.0.1"
 port = 7400
 user = "admin"
 password = "strong password"</code></pre>
-<p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Browser-originated writes require a loopback <code>Origin</code> and <code>X-Nfrp-Client: 1</code>; non-browser Basic-auth CLI/SDK requests may omit the header. The local listener allows 128 concurrent connections with a 10 s whole-request read timeout. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>, GET-only with HEAD 405); <code>pprofEnable</code> exposes the same anonymous Go-compatible pprof endpoints as the server <code>webServer</code>.</p>
+<p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Browser-originated writes require a loopback <code>Origin</code> and <code>X-Frpx-Client: 1</code>; non-browser Basic-auth CLI/SDK requests may omit the header. The local listener allows 128 concurrent connections with a 10 s whole-request read timeout. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>, GET-only with HEAD 405); <code>pprofEnable</code> exposes the same anonymous Go-compatible pprof endpoints as the server <code>webServer</code>.</p>
 
 <h3>Diagnostics in the UI</h3>
 <p>A "last error" banner at the top records the raw reason for the most recent failed login or dropped control connection. Every proxy entry carries its registration result (<code>registered</code> / <code>register_error</code>), so a server refusal shows its cause directly - port already taken, duplicate name, or ACL denial. When the list is empty, the UI states which step you are at: not logged in, logged in with no proxies defined, or proxies defined but rejected.</p>
@@ -344,7 +344,7 @@ password = "strong password"</code></pre>
 
 <h2>Persisting dynamic tunnels</h2>
 <pre><code>[store]
-path = "/var/lib/nfrp/proxies.json"</code></pre>
+path = "/var/lib/frpx/proxies.json"</code></pre>
 <p>Tunnels added from the local UI are stored on disk and restored on restart. The file is official frpc JSON (<code>proxies</code> + <code>visitors</code> with camelCase <code>localIP</code> / <code>localPort</code>), with <code>.bak</code> backups before migration or rewrite; official frpc can read it and FrpX can read official stores. <strong>The path comes from the config file and cannot be set remotely by the server</strong>. The admin API supports <code>/api/store/proxies*</code> and <code>/api/store/visitors*</code>; on restore, dangerous fields (plugin arguments, local resource paths) are validated and offending entries are dropped.</p>
 
 <h2>Command line</h2>
@@ -352,12 +352,12 @@ path = "/var/lib/nfrp/proxies.json"</code></pre>
 <table>
 <thead><tr><th>Command</th><th>Effect</th></tr></thead>
 <tbody>
-<tr><td><code>nfrp-client -c frpc.toml</code></td><td>Start</td></tr>
-<tr><td><code>nfrp-client verify -c frpc.toml</code></td><td>Validate the config without starting</td></tr>
-<tr><td><code>nfrp-client reload</code></td><td>Reload config in a running instance</td></tr>
-<tr><td><code>nfrp-client status</code></td><td>Query runtime status</td></tr>
-<tr><td><code>nfrp-client stop</code></td><td>Stop the running instance</td></tr>
-<tr><td><code>nfrp-client nathole</code></td><td>Print nathole help and exit 0</td></tr>
+<tr><td><code>frpx-client -c frpc.toml</code></td><td>Start</td></tr>
+<tr><td><code>frpx-client verify -c frpc.toml</code></td><td>Validate the config without starting</td></tr>
+<tr><td><code>frpx-client reload</code></td><td>Reload config in a running instance</td></tr>
+<tr><td><code>frpx-client status</code></td><td>Query runtime status</td></tr>
+<tr><td><code>frpx-client stop</code></td><td>Stop the running instance</td></tr>
+<tr><td><code>frpx-client nathole</code></td><td>Print nathole help and exit 0</td></tr>
 </tbody>
 </table>
 </div>
@@ -422,7 +422,7 @@ locations = ["/api", "/static"]
 http_user = "visitor"
 http_pwd  = "secret"
 host_header_rewrite = "127.0.0.1:8080"
-request_headers.set = { X-From = "nfrp" }
+request_headers.set = { X-From = "frpx" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>Routes on the <code>Host</code> header. Under one domain, <code>locations</code> splits traffic by prefix.</p>
 
@@ -543,8 +543,8 @@ type = "tcp"
 remote_port = 8080
 plugin = "https2http"
 plugin_local_addr = "127.0.0.1:8080"
-plugin_crt_path = "/etc/nfrp/site.crt"
-plugin_key_path = "/etc/nfrp/site.key"
+plugin_crt_path = "/etc/frpx/site.crt"
+plugin_key_path = "/etc/frpx/site.key"
 plugin_host_header_rewrite = "127.0.0.1:8080"</code></pre>
 
 <h2>Security constraint</h2>
@@ -1067,7 +1067,7 @@ PAGES_EN['audit'] = `
 <h2>Enabling it</h2>
 <pre><code>[audit]
 enable = true
-path = "/var/log/nfrp/audit.jsonl"
+path = "/var/log/frpx/audit.jsonl"
 maxEntries = 1000      # entries kept in memory for dashboard queries
 maxFileMB = 64         # rotation threshold, 0 disables</code></pre>
 <p>Off by default. When it is off, none of this code produces any output.</p>
@@ -1185,8 +1185,8 @@ The fix caps the session table at 1024 entries. What kept this from being high s
 <p>This caught a class of problem more insidious than an ineffective fix: <strong>a test that measures the wrong thing</strong>. For example a test dropping the handle of the very object it needed to observe, or a revert that failed to compile due to a brace mismatch and was misread as a pass.</p>
 
 <h2>Full records</h2>
-<p>The per-round reports are consolidated in <a href="https://github.com/kenvix/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
-<p><a href="https://github.com/kenvix/Rust-Frp" target="_blank" rel="noopener">View on GitHub</a></p>
+<p>The per-round reports are consolidated in <a href="https://github.com/kenvix/FrpX/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
+<p><a href="https://github.com/kenvix/FrpX" target="_blank" rel="noopener">View on GitHub</a></p>
 `;
 
 /* ======================== HTTP API ======================== */
@@ -1225,7 +1225,7 @@ PAGES_EN['api'] = `
 <thead><tr><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td><code>/api/v2/status</code></td><td>State summary</td></tr>
-<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing (official envelope by default; native shape via <code>?format=nfrp&amp;all=1</code>)</td></tr>
+<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing (official envelope by default; native shape via <code>?format=frpx&amp;all=1</code>)</td></tr>
 <tr><td><code>/api/v2/audit</code></td><td>Audit event queries</td></tr>
 </tbody>
 </table>
@@ -1235,7 +1235,7 @@ PAGES_EN['api'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
 <strong>Official-compatible list envelopes, with the native v2 shape still available</strong>
-<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other FrpX v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native FrpX list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other FrpX v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native FrpX list shape instead, add <code>?format=frpx</code> (or <code>?envelope=frpx</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
 </div>
 </div>
 
@@ -1262,7 +1262,7 @@ PAGES_EN['api'] = `
 <thead><tr><th>Method</th><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td><code>/</code></td><td>Web page</td></tr>
-<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; FrpX rich state with <code>last_error</code> / registration state via <code>?format=nfrp</code></td></tr>
+<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; FrpX rich state with <code>last_error</code> / registration state via <code>?format=frpx</code></td></tr>
 <tr><td>GET</td><td><code>/api/proxies</code></td><td>Current tunnels; each entry carries <code>registered</code> / <code>register_error</code> (server-side registration result)</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>Add, body is the proxy JSON</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>Remove, body is the proxy name</td></tr>
@@ -1274,7 +1274,7 @@ PAGES_EN['api'] = `
 
 <h2>Two CSRF checks on write endpoints</h2>
 <pre><code>curl -u admin:password -X POST http://127.0.0.1:7400/api/proxies/add \\
-  -H 'X-Nfrp-Client: 1' \\
+  -H 'X-Frpx-Client: 1' \\
   -H 'Content-Type: application/json' \\
   -d '{"name":"web","type":"tcp","local_addr":"127.0.0.1:8080","remote_port":6000}'</code></pre>
 <div class="table-wrap">
@@ -1282,11 +1282,11 @@ PAGES_EN['api'] = `
 <thead><tr><th>Check</th><th>Rule</th><th>Why</th></tr></thead>
 <tbody>
 <tr><td><code>Origin</code></td><td>If present it must be a loopback origin; <strong>all headers of that name are inspected</strong></td><td>Blocks a malicious page blind-firing the local API, and DNS rebinding</td></tr>
-<tr><td><code>X-Nfrp-Client</code></td><td>Required for browser-shaped writes (must be <code>1</code>); non-browser Basic-auth CLI/SDK writes may omit it</td><td>A custom header forces a CORS preflight, which this UI never answers, so cross-site browser writes cannot be sent</td></tr>
+<tr><td><code>X-Frpx-Client</code></td><td>Required for browser-shaped writes (must be <code>1</code>); non-browser Basic-auth CLI/SDK writes may omit it</td><td>A custom header forces a CORS preflight, which this UI never answers, so cross-site browser writes cannot be sent</td></tr>
 </tbody>
 </table>
 </div>
-<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Nfrp-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>nfrp-client nathole</code> prints help and exits 0, while usage errors exit 1. Percent-encoded DELETE paths still pass the CSRF check; HEAD on API routes returns 405 and an unknown <code>/api/v2/*</code> path returns plain-text 404.</p>
+<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Frpx-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>frpx-client nathole</code> prints help and exits 0, while usage errors exit 1. Percent-encoded DELETE paths still pass the CSRF check; HEAD on API routes returns 405 and an unknown <code>/api/v2/*</code> path returns plain-text 404.</p>
 `;
 
 /* ======================== Library ======================== */
@@ -1299,16 +1299,17 @@ PAGES_EN['library'] = `
 <table>
 <thead><tr><th>crate</th><th>Purpose</th></tr></thead>
 <tbody>
-<tr><td><code>nfrp-common</code></td><td><strong>Protocol, config, crypto, ACL, logging</strong>, usable as a library</td></tr>
-<tr><td><code>nfrp-server</code></td><td>Server executable</td></tr>
-<tr><td><code>nfrp-client</code></td><td>Client executable</td></tr>
+<tr><td><code>frpx-common</code></td><td><strong>Protocol, config, crypto, ACL, logging</strong>, usable as a library</td></tr>
+<tr><td><code>frpx-server</code></td><td>Server executable</td></tr>
+<tr><td><code>frpx-client</code></td><td>Client executable</td></tr>
 </tbody>
 </table>
 </div>
 
 <h2>Installation</h2>
+<p>The <code>frpx-*</code> crates are not yet published on crates.io. The dependency below becomes available after publication; until then, download binaries from <a href="https://github.com/kenvix/FrpX/releases" target="_blank" rel="noopener">Releases</a>.</p>
 <pre><code>[dependencies]
-nfrp-common = "0.7"</code></pre>
+frpx-common = "1.4"</code></pre>
 
 <h2>Module guide</h2>
 <div class="table-wrap">
@@ -1330,7 +1331,7 @@ nfrp-common = "0.7"</code></pre>
 </div>
 
 <h2>Example: parse an frps config</h2>
-<pre><code>use nfrp_common::config::ServerConfig;
+<pre><code>use frpx_common::config::ServerConfig;
 
 let cfg: ServerConfig = toml::from_str(r#"
     bind_port = 7000
@@ -1350,13 +1351,13 @@ assert_eq!(cfg.effective_auth().token, "secret");</code></pre>
 </div>
 
 <h2>Example: v1 key derivation, byte-identical to the official one</h2>
-<pre><code>use nfrp_common::frp::v1::derive_key;
+<pre><code>use frpx_common::frp::v1::derive_key;
 
 let key = derive_key(b"my-token");
 assert_eq!(key.len(), 16);   // AES-128</code></pre>
 
 <h2>Example: ACL evaluation</h2>
-<pre><code>use nfrp_common::security::AclConfig;
+<pre><code>use frpx_common::security::AclConfig;
 
 // A compiled ACL evaluates in a single pass
 let acl = AclConfig {
@@ -1370,8 +1371,8 @@ let acl = AclConfig {
 
 <h2>Links</h2>
 <ul>
-<li><a href="https://crates.io/crates/nfrp-common" target="_blank" rel="noopener">crates.io</a></li>
-<li><a href="https://docs.rs/nfrp-common" target="_blank" rel="noopener">docs.rs</a> for the full API reference</li>
+<li><a href="https://crates.io/crates/frpx-common" target="_blank" rel="noopener">crates.io</a> (available after publication)</li>
+<li><a href="https://docs.rs/frpx-common" target="_blank" rel="noopener">docs.rs</a> for the full API reference (available after publication)</li>
 </ul>
 `;
 
@@ -1464,19 +1465,19 @@ PAGES_EN['nlink'] = `
 <li>when disabled, the cost is zero and the code is not compiled in.</li>
 </ul>
 <h2>Version detection</h2>
-<p>WebSocket / HTTP Upgrade <code>GET</code> request lines are sniffed first on the main port; other connections are then classified as one of four protocol-version handshakes using only the first byte:</p>
+<p>WebSocket / HTTP Upgrade <code>GET</code> request lines are sniffed first on the main port. Other connections first compare the full 8-byte NLink preamble <code>FRPXLNK1</code>; when it matches, those 8 bytes are consumed and the following bytes identify the official protocol:</p>
 <div class="table-wrap">
 <table>
 <thead><tr>
-<th>First byte</th>
+<th>Test</th>
 <th>Verdict</th>
-<th>Basis</th>
+<th>Notes</th>
 </tr></thead>
 <tbody>
 <tr>
-<td><code>0x4E</code> (<code>N</code>)</td>
-<td><strong>NLink</strong></td>
-<td>magic <code>NFRPLNK1</code></td>
+<td>full 8-byte <code>FRPXLNK1</code></td>
+<td><strong>NLink preamble</strong></td>
+<td>consumed before identifying the official handshake below</td>
 </tr>
 <tr>
 <td><code>0x46</code> (<code>F</code>)</td>
@@ -1496,13 +1497,13 @@ PAGES_EN['nlink'] = `
 </tbody>
 </table>
 </div>
-<p>The three constants never overlap: v1 JSON starts with <code>{</code>, v2 starts with <code>F</code>, NLink starts with <code>N</code>. Detection involves no heuristic.</p>
+<p>The 8-byte NLink preamble does not collide with any standard frp handshake prefix. After it, official v1/v2 are still distinguished by the first byte / magic above (v1 JSON starts with <code>{</code>, TLS starts with <code>0x16</code>). Detection involves no heuristic.</p>
 <p>The probe always reads <strong>8 bytes</strong> (<code>max(NLink magic, v2 magic)</code>). An earlier implementation filled only 7 bytes (the v2 magic length) and then sliced to 8, so a client that sent 7 bytes and stopped could trigger an out-of-bounds panic. That bug is fixed and covered by the regression test <code>首帧不足时_detect_version_报错而不是_panic</code>.</p>
 <h2>Handshake and capability negotiation</h2>
 <p>The capability declaration rides in front of the first standard message, and the result rides back on the <code>LoginResp</code> that would be sent anyway. No additional round trip is introduced:</p>
 <pre class="code-block"><code class="language-text">frpc                                             frps
  │                                                │
- ├─ [8]  NFRPLNK1      magic                      │
+ ├─ [8]  FRPXLNK1      magic                      │
  ├─ [1]  ver = 1       extension version          │
  ├─ [8]  caps          capability bitmap (u64 BE) │
  ├─ [16] session_id    process-level connection id│
@@ -1540,8 +1541,8 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <tbody>
 <tr>
 <td>Native QUIC transport and connection migration</td>
-<td>separate ALPN <code>nfrp-nlink</code></td>
-<td>bucketed apart from standard frp <code>nfrp-frp</code>; both can share one UDP port</td>
+<td>separate ALPN <code>frpx-nlink</code></td>
+<td>bucketed apart from standard frp <code>frp</code>; both can share one UDP port</td>
 </tr>
 <tr>
 <td>Multiplexing</td>
@@ -1599,7 +1600,7 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <p>A client may change its configuration while disconnected. After a successful resume it must report the proxies that still exist, and the server reclaims everything not mentioned. The frame is <code>ResumeCommit</code>, which supports two list encodings:</p>
 <ul>
 <li><strong>legacy</strong>: names in <code>TAG_DETAIL</code> separated by <code>\\n</code>. Names must be non-empty, contain no <code>\\n</code> / <code>\\r</code>, fit inside one chunk budget, and have no leading or trailing whitespace (0.7.10 old servers <code>trim</code> every name).</li>
-<li><strong>v2</strong>: the length-prefixed list in <code>TAG_COMMIT_NAMES_V2</code> (magic <code>NFRPCMT2</code>, count, then <code>u32</code> length + bytes per name). It carries names containing newlines / carriage returns, leading or trailing whitespace, empty names, or oversized names losslessly; names may span chunks and are reassembled by the server.</li>
+<li><strong>v2</strong>: the length-prefixed list in <code>TAG_COMMIT_NAMES_V2</code> (magic <code>FRPXCMT2</code>, count, then <code>u32</code> length + bytes per name). It carries names containing newlines / carriage returns, leading or trailing whitespace, empty names, or oversized names losslessly; names may span chunks and are reassembled by the server.</li>
 </ul>
 <p>The sender uses v2 only when the server echoed the <code>resume-commit-v2</code> capability bit (<code>CAP_RESUME_COMMIT_V2</code>; declared automatically whenever <code>resume</code> is enabled, no separate setting needed) in <code>LoginResp._nlink.caps</code>; ordinary lists always stay on legacy regardless of negotiation. A 0.7.10 / 0.7.11 server does not know the new tag and reads only <code>TAG_DETAIL</code>; when that is missing it sees an empty list and closes every proxy in the session. Therefore, when the list contains any name legacy cannot represent safely and v2 was not negotiated, the client <strong>skips reconciliation entirely</strong>: it sends no frame, so the old server conservatively keeps all old proxies until its grace period / <code>resume_ttl</code> reclaims them instead of tearing down live proxies. Ordinary lists still reconcile immediately over legacy on old servers.</p>
 <p>For compatibility with 0.7.11 clients (which do not advertise the bit yet but already send v2 for special names), the current server <strong>accepts both encodings</strong> and does not reject v2 merely because it was not negotiated.</p>
@@ -1830,7 +1831,7 @@ PAGES_EN['performance'] = `
 <p>Round 11 measured HEAD <code>493e35d</code> release builds with <code>scripts/bench_mem.py</code> on one Windows 11 + WSL2 Ubuntu 22.04 host (AMD Ryzen 9 7945HX, 32 logical CPUs; median VmRSS):</p>
 <div class="table-wrap">
 <table>
-<thead><tr><th>Scenario</th><th>nfrp-server</th><th>official frps 0.72.1</th><th>Ratio</th></tr></thead>
+<thead><tr><th>Scenario</th><th>frpx-server</th><th>official frps 0.72.1</th><th>Ratio</th></tr></thead>
 <tbody>
 <tr><td>Bare (no client)</td><td>3,528 KiB (3.45 MiB)</td><td>18,012 KiB (17.6 MiB)</td><td>5.1×</td></tr>
 <tr><td>Client logged in, 0 tunnels (32 logical CPUs)</td><td>4,704 KiB</td><td>19,168 KiB</td><td>4.1×</td></tr>
@@ -1840,10 +1841,10 @@ PAGES_EN['performance'] = `
 </tbody>
 </table>
 </div>
-<p>The official arm is official <code>frps 0.72.1</code> + <code>nfrp-client</code>. That script closes each probe connection before reading RSS, so these numbers exclude active transfers. In a separate 10→100 active-relay test, nfrp added 224–244 KiB RSS per relay (official 206–219 KiB). The old 28.8–31.8 MB figure is close to official 0.72.1 at 1000 tunnels (32.5 MiB); on this host the gap is 2.1–5.1×, not an order of magnitude. Round 12 re-ran the same script on a newer build (WSL2): bare 3,504 KiB, 100 tunnels 11,176 KiB (32 logical CPUs) / 7,132 KiB (4 CPUs), 0 tunnels 4,752 / 4,300 KiB — same magnitudes (ratios 2.3–5.2×; N=1000 and active-relay rows were not re-run).</p>
+<p>The official arm is official <code>frps 0.72.1</code> + <code>frpx-client</code>. That script closes each probe connection before reading RSS, so these numbers exclude active transfers. In a separate 10→100 active-relay test, FrpX added 224–244 KiB RSS per relay (official 206–219 KiB). The old 28.8–31.8 MB figure is close to official 0.72.1 at 1000 tunnels (32.5 MiB); on this host the gap is 2.1–5.1×, not an order of magnitude. Round 12 re-ran the same script on a newer build (WSL2): bare 3,504 KiB, 100 tunnels 11,176 KiB (32 logical CPUs) / 7,132 KiB (4 CPUs), 0 tunnels 4,752 / 4,300 KiB — same magnitudes (ratios 2.3–5.2×; N=1000 and active-relay rows were not re-run).</p>
 
 <h2>Throughput: loopback baseline</h2>
-<p><code>scripts/bench_relay.py</code> measures end-to-end goodput of one TCP proxy (Python peer/backend, loopback, timer covers the transfer only). The round-11 4-CPU WSL2 audit (default tcpMux, 256 MiB): nfrp median 87.8 MiB/s, official 0.72.1 85.3 MiB/s (3 runs each); round 12 did not re-run this cell. That is a same-host baseline only.</p>
+<p><code>scripts/bench_relay.py</code> measures end-to-end goodput of one TCP proxy (Python peer/backend, loopback, timer covers the transfer only). The round-11 4-CPU WSL2 audit (default tcpMux, 256 MiB): FrpX median 87.8 MiB/s, official 0.72.1 85.3 MiB/s (3 runs each); round 12 did not re-run this cell. That is a same-host baseline only.</p>
 <p>On this Windows 11 host (32 logical CPUs, 128 MiB, one stream, MiB/s), the round-11 single batch was 59.2 / 54.8 / 69.8 / 69.2 (tcpMux on) and 46.0 / 54.2 / 63.5 / 62.7 (off). Round 12 re-ran the same prebuilt binaries and added four interleaved rounds (profile order rotated); pooling round 11 + rerun + interleaved gives 10 samples per profile (6 for official). Pooled medians:</p>
 <div class="table-wrap">
 <table>
@@ -1854,39 +1855,39 @@ PAGES_EN['performance'] = `
 </tbody>
 </table>
 </div>
-<p>* Official column: pooled n=6 medians (round 11: 69.15 / 62.72; round 12: 56.10 / 72.94). In the same-round <code>--official-bin-dir</code> runs the nfrp arm was package 3 (pooled 57.23 / 55.89). The official arm is noisy — from one batch to the next tcpMux-on moved 69.2→56.1 and tcpMux-off 62.7→72.9; plain mode was wider still (official plain tcpMux-on: 60.9–115.9 in round 11, 54.0–128.2 in round 12). Do not quote a single official value as a precise baseline.</p>
-<p>On pooled 10-sample medians, <strong>package 3 vs z is −2.6% (tcpMux on) / −2.2% (off)</strong> — within noise on v1 encrypted E2E (round-12 rerun: 52.7 vs 55.6 off and 58.5 vs 56.6 on; four interleaved rounds: +3.2% on / −3.6% off). <strong>Global 3 vs z is +8.8% / +16.6%</strong> (rerun: +8.9% on / +27.3% off) — consistently positive, but not the 18–38% quoted from the round-11 single batch. Against a fresh <code>493e35d</code> rebuild (49.7 / 38.0 MiB/s), pooled current z (56.4 / 54.6) is +13.4% / +43.9%; the literal 59.2 / 46.0 is one noisy batch. Pooled official is still faster on encrypted loopback (69.09 / 68.51 vs nfrp package 3 at 57.23 / 55.89, ~21–23%), but no longer ~2×.</p>
-<p>The round-11 plain-mode numbers also need their raw data: the <code>pkg3-plain-mux</code> batch was [44.63, 40.46, 73.83] (median 44.63; two of the three samples are below 45), not a one-off outlier. The 70.9 value was the <em>nfrp</em> arm of a separate <code>official-plain-mux</code> batch (nfrp 70.89, official 94.19); the 44.6 batch had no same-round official run. Round 12 measured <code>pkg3-plain-mux</code> at a median of 82.35 (80.5–97.5), so 44.6 is not representative. Plain single-batch spreads were huge (<code>z</code> plain tcpMux-on 28.5–75.5; official plain tcpMux-on 54.0–128.2, a 137% spread): treat sub-20% differences from one batch as noise and prefer pooled/interleaved runs with min–max.</p>
+<p>* Official column: pooled n=6 medians (round 11: 69.15 / 62.72; round 12: 56.10 / 72.94). In the same-round <code>--official-bin-dir</code> runs the FrpX arm was package 3 (pooled 57.23 / 55.89). The official arm is noisy — from one batch to the next tcpMux-on moved 69.2→56.1 and tcpMux-off 62.7→72.9; plain mode was wider still (official plain tcpMux-on: 60.9–115.9 in round 11, 54.0–128.2 in round 12). Do not quote a single official value as a precise baseline.</p>
+<p>On pooled 10-sample medians, <strong>package 3 vs z is −2.6% (tcpMux on) / −2.2% (off)</strong> — within noise on v1 encrypted E2E (round-12 rerun: 52.7 vs 55.6 off and 58.5 vs 56.6 on; four interleaved rounds: +3.2% on / −3.6% off). <strong>Global 3 vs z is +8.8% / +16.6%</strong> (rerun: +8.9% on / +27.3% off) — consistently positive, but not the 18–38% quoted from the round-11 single batch. Against a fresh <code>493e35d</code> rebuild (49.7 / 38.0 MiB/s), pooled current z (56.4 / 54.6) is +13.4% / +43.9%; the literal 59.2 / 46.0 is one noisy batch. Pooled official is still faster on encrypted loopback (69.09 / 68.51 vs FrpX package 3 at 57.23 / 55.89, ~21–23%), but no longer ~2×.</p>
+<p>The round-11 plain-mode numbers also need their raw data: the <code>pkg3-plain-mux</code> batch was [44.63, 40.46, 73.83] (median 44.63; two of the three samples are below 45), not a one-off outlier. The 70.9 value was the <em>FrpX</em> arm of a separate <code>official-plain-mux</code> batch (FrpX 70.89, official 94.19); the 44.6 batch had no same-round official run. Round 12 measured <code>pkg3-plain-mux</code> at a median of 82.35 (80.5–97.5), so 44.6 is not representative. Plain single-batch spreads were huge (<code>z</code> plain tcpMux-on 28.5–75.5; official plain tcpMux-on 54.0–128.2, a 137% spread): treat sub-20% differences from one batch as noise and prefer pooled/interleaved runs with min–max.</p>
 
 <h2>Release profile: z by default, opt 3 for hot crates</h2>
-<p>Global <code>opt-level=3</code> grows nfrp-server / nfrp-client by 60.0% / 47.9% (5,770,752→9,232,384 B, 4,595,200→6,797,312 B). Round 12 re-ran the in-memory probes (two sequential runs, same binaries) after round 11: the robust package-3 win is AES-GCM, not v1 E2E. <code>AeadWriter::seal</code> rose 236→596–621 MiB/s (~2.5–2.6×) and raw AES-256-GCM 273→393–409 MiB/s (+47%); v1 CFB on package 3 was 529–532 MiB/s vs z 480–507 (about +6%), so round 11's “CFB lower than z” was one-run noise. <code>ProxyStream</code> +10% for package 3 did not reproduce: rerun write was +3–7% and read was slightly below z (474.6–485.9 vs 491.8–493.2). Global 3 reached raw AES-256-GCM 2020–2024 MiB/s, <code>AeadWriter::seal</code> 768–838 and v1 CFB 671–676 MiB/s (~1.3–1.4× z).</p>
-<p>The E2E script only runs v1 (CFB): <code>scripts/bench_relay.py</code> has no <code>--protocol v2</code> and the AES-GCM path was never measured end-to-end. On v1 E2E, package 3 is within noise of z (−2.6% / −2.2% pooled, see above) and global 3 is +8.8% / +16.6%. <code>Cargo.toml</code> keeps <code>opt-level="z"</code> as the default and overrides only <code>nfrp-common</code> + the crypto dependencies (+9.5% / +11.6% size) on the strength of the AEAD microbench; if encrypted throughput matters more, switch the default to 3: v1 encrypted loopback rises ~+9–17% over z (pooled; one rerun batch +8.9% / +27.3%) and raw GCM ~7.3–7.5×, at +48–60% size.</p>
+<p>Global <code>opt-level=3</code> grows frpx-server / frpx-client by 60.0% / 47.9% (5,770,752→9,232,384 B, 4,595,200→6,797,312 B). Round 12 re-ran the in-memory probes (two sequential runs, same binaries) after round 11: the robust package-3 win is AES-GCM, not v1 E2E. <code>AeadWriter::seal</code> rose 236→596–621 MiB/s (~2.5–2.6×) and raw AES-256-GCM 273→393–409 MiB/s (+47%); v1 CFB on package 3 was 529–532 MiB/s vs z 480–507 (about +6%), so round 11's “CFB lower than z” was one-run noise. <code>ProxyStream</code> +10% for package 3 did not reproduce: rerun write was +3–7% and read was slightly below z (474.6–485.9 vs 491.8–493.2). Global 3 reached raw AES-256-GCM 2020–2024 MiB/s, <code>AeadWriter::seal</code> 768–838 and v1 CFB 671–676 MiB/s (~1.3–1.4× z).</p>
+<p>The E2E script only runs v1 (CFB): <code>scripts/bench_relay.py</code> has no <code>--protocol v2</code> and the AES-GCM path was never measured end-to-end. On v1 E2E, package 3 is within noise of z (−2.6% / −2.2% pooled, see above) and global 3 is +8.8% / +16.6%. <code>Cargo.toml</code> keeps <code>opt-level="z"</code> as the default and overrides only <code>frpx-common</code> + the crypto dependencies (+9.5% / +11.6% size) on the strength of the AEAD microbench; if encrypted throughput matters more, switch the default to 3: v1 encrypted loopback rises ~+9–17% over z (pooled; one rerun batch +8.9% / +27.3%) and raw GCM ~7.3–7.5×, at +48–60% size.</p>
 
 <h2>I/O model</h2>
 <ul>
 <li><strong>Linux sockets (default)</strong>: Tokio → mio epoll; no tokio_unstable and no Tokio io-uring feature.</li>
 <li><strong>Windows sockets</strong>: Tokio → mio IOCP-backed readiness, not a project-owned IOCP and no overlapped <code>WSARecv</code>/<code>WSASend</code>.</li>
-<li><strong>Optional Linux io_uring raw-TCP backend (default off)</strong>: <code>common/src/io_uring_relay.rs</code> (round 12, <code>71f4061</code>) uses <code>io-uring 0.7.17</code> with registered fixed buffers, <code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> and eventfd. It only engages when both ends are bare <code>TcpStream</code>s (consumed <code>PrefixedStream</code>/<code>BoxStream</code> wrappers allowed). Enable with <code>--features nfrp-common/io-uring</code> and <code>NFRP_IO_URING=auto</code> (or <code>require</code>); unset/<code>off</code> keeps epoll. TLS/yamux/encryption/compression/throttling still use epoll. <code>auto</code> falls back to epoll only on ring setup failure; <code>NFRP_IO_URING_SPLICE=1</code> enables the optional splice path (fixed-buffer READ/WRITE otherwise). Verified end-to-end on WSL2 6.18 and fallback on WSL1 4.4. Round 29 (3e15eae) retest: default <code>tls_enable=true</code> + <code>tcp_mux=true</code> means work streams are wrapped and io_uring is unreachable in the default config; set both false on both ends to reach it. WSL2 medians: epoll 21.0 vs uring-fixed 17.9 vs uring-splice 21.3 MiB/s (no gain); release still builds without the feature, CI now compiles/tests the optional path.</li>
+<li><strong>Optional Linux io_uring raw-TCP backend (default off)</strong>: <code>common/src/io_uring_relay.rs</code> (round 12, <code>71f4061</code>) uses <code>io-uring 0.7.17</code> with registered fixed buffers, <code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> and eventfd. It only engages when both ends are bare <code>TcpStream</code>s (consumed <code>PrefixedStream</code>/<code>BoxStream</code> wrappers allowed). Enable with <code>--features frpx-common/io-uring</code> and <code>FRPX_IO_URING=auto</code> (or <code>require</code>); unset/<code>off</code> keeps epoll. TLS/yamux/encryption/compression/throttling still use epoll. <code>auto</code> falls back to epoll only on ring setup failure; <code>FRPX_IO_URING_SPLICE=1</code> enables the optional splice path (fixed-buffer READ/WRITE otherwise). Verified end-to-end on WSL2 6.18 and fallback on WSL1 4.4. Round 29 (3e15eae) retest: default <code>tls_enable=true</code> + <code>tcp_mux=true</code> means work streams are wrapped and io_uring is unreachable in the default config; set both false on both ends to reach it. WSL2 medians: epoll 21.0 vs uring-fixed 17.9 vs uring-splice 21.3 MiB/s (no gain); release still builds without the feature, CI now compiles/tests the optional path.</li>
 <li><strong>Linux TUN</strong>: <code>AsyncFd</code> with one read/write per packet (no io_uring, no batching); <strong>Windows Wintun</strong>: a blocking <code>WaitForMultipleObjectsEx</code> thread plus a bounded <code>mpsc</code> channel, not IOCP.</li>
 <li><strong>Relay</strong>: default <code>copy_bidirectional_with_sizes</code> with 2 × 128 KiB heap buffers per active relay; the io_uring fixed-buffer backend is used only in the opt-in raw-TCP case above.</li>
 </ul>
 <p>Full numbers, variance and reproduction commands are in <code>QUALITY.md</code> (section “Performance benchmarks and I/O model”).</p>
 
 <h2>Reproduce</h2>
-<pre><code>python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tls --no-tcp-mux --mib 128 --repeat 3
+<pre><code>python3 scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
+python3 scripts/bench_relay.py --frpx-bin-dir target/release
+python3 scripts/bench_relay.py --frpx-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
+python3 scripts/bench_relay.py --frpx-bin-dir target/release --encrypt --no-tls --no-tcp-mux --mib 128 --repeat 3
 # optional Linux io_uring raw-TCP backend (off by default)
-cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
-NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml
-cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072</code></pre>
+cargo build --release -p frpx-server -p frpx-client --features frpx-common/io-uring
+FRPX_IO_URING=auto ./target/release/frpx-server -c frps.toml
+cargo run --release -p frpx-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072</code></pre>
 `;
 
 /* ======================== Windows service (SCM) ======================== */
 PAGES_EN['windows-service'] = `
 <h1>Windows service (SCM)</h1>
-<p class="lead"><code>nfrp-server</code> and <code>nfrp-client</code> can register themselves with the Windows Service Control Manager (SCM). An FrpX extension (official frp v0.72.1 has no built-in service installer), built in and Windows-only: Linux and macOS builds contain no SCM code and do not recognize <code>service</code>.</p>
+<p class="lead"><code>frpx-server</code> and <code>frpx-client</code> can register themselves with the Windows Service Control Manager (SCM). An FrpX extension (official frp v0.72.1 has no built-in service installer), built in and Windows-only: Linux and macOS builds contain no SCM code and do not recognize <code>service</code>.</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -1898,22 +1899,22 @@ PAGES_EN['windows-service'] = `
 
 <h2>Install, inspect and control</h2>
 <pre><code># Elevated PowerShell ("Run as administrator").
-nfrp-server service install --name nfrp-server -c C:\\ProgramData\\nfrp\\frps.toml
-nfrp-client service install --name nfrp-client -c C:\\ProgramData\\nfrp\\frpc.toml
+frpx-server service install --name frpx-server -c C:\\ProgramData\\frpx\\frps.toml
+frpx-client service install --name frpx-client -c C:\\ProgramData\\frpx\\frpc.toml
 
-nfrp-server service status
-Get-Service nfrp-server
-sc.exe query nfrp-server          # STATE : 4 RUNNING / 7 PAUSED
-sc.exe qc nfrp-server             # binary path, start type, service account
+frpx-server service status
+Get-Service frpx-server
+sc.exe query frpx-server          # STATE : 4 RUNNING / 7 PAUSED
+sc.exe qc frpx-server             # binary path, start type, service account
 
-nfrp-server service start
-nfrp-server service pause
-nfrp-server service continue
-nfrp-server service stop
+frpx-server service start
+frpx-server service pause
+frpx-server service continue
+frpx-server service stop
 
-nfrp-server service uninstall</code></pre>
+frpx-server service uninstall</code></pre>
 
-<p><code>service install</code> requires both <code>--name</code> and <code>-c/--config</code>; there is no default name or config fallback for <code>install</code>. Every other action takes <code>--name</code>, defaulting to <code>nfrp-server</code> / <code>nfrp-client</code>. <code>status</code> is read-only; the other SCM actions need an elevated shell by default.</p>
+<p><code>service install</code> requires both <code>--name</code> and <code>-c/--config</code>; there is no default name or config fallback for <code>install</code>. Every other action takes <code>--name</code>, defaulting to <code>frpx-server</code> / <code>frpx-client</code>. <code>status</code> is read-only; the other SCM actions need an elevated shell by default.</p>
 
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
@@ -1933,7 +1934,7 @@ nfrp-server service uninstall</code></pre>
 <tr><td><code>service start</code> / <code>service stop</code></td><td>Start / stop through the SCM. On stop, the server drains in-flight work for up to 5 s (best effort) while the client aborts its control session; the SCM wrapper waits up to 10 s for a normal stop, but only 4 s for an OS shutdown (<code>SERVICE_CONTROL_SHUTDOWN</code>, since <code>WaitToKillServiceTimeout</code> is commonly 5 s), before aborting the app future. Admin required.</td></tr>
 <tr><td><code>service pause</code> / <code>service continue</code></td><td>Pause / resume through the SCM. See below — not a full traffic freeze. Admin required.</td></tr>
 <tr><td><code>service status</code></td><td>Print SCM state, PID and, when nonzero, the exit code. Read-only.</td></tr>
-<tr><td><code>service run [--name NAME] [-c PATH]</code></td><td>Internal service body launched by the SCM. For manual debugging it defaults to <code>nfrp-server</code>/<code>nfrp-client</code> and <code>server.toml</code>/<code>client.toml</code>.</td></tr>
+<tr><td><code>service run [--name NAME] [-c PATH]</code></td><td>Internal service body launched by the SCM. For manual debugging it defaults to <code>frpx-server</code>/<code>frpx-client</code> and <code>server.toml</code>/<code>client.toml</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -1941,16 +1942,16 @@ nfrp-server service uninstall</code></pre>
 <p><code>install</code> also accepts <code>--display-name TEXT</code>, <code>--description TEXT</code> and <code>--start-type auto|demand|disabled</code> (default <code>auto</code>; aliases <code>automatic</code>, <code>manual</code>, <code>disable</code>). Default display names are <code>FrpX Server</code> / <code>FrpX Client</code>. <code>auto</code> starts at boot; <code>demand</code> needs an explicit <code>start</code>; <code>disabled</code> prevents starting until the type is changed. To disable an installed service later, use <code>Set-Service &lt;name&gt; -StartupType Disabled</code> or <code>sc.exe config &lt;name&gt; start= disabled</code> (note the space after <code>start=</code>). A service name is 1–256 characters and cannot contain <code>/</code>, <code>\\</code>, <code>&quot;</code>, control characters, or leading/trailing whitespace.</p>
 
 <h2>What the SCM runs</h2>
-<pre><code>"C:\\path\\to\\nfrp-server.exe" service run --name "nfrp-server" --config "C:\\ProgramData\\nfrp\\frps.toml"</code></pre>
+<pre><code>"C:\\path\\to\\frpx-server.exe" service run --name "frpx-server" --config "C:\\ProgramData\\frpx\\frps.toml"</code></pre>
 <p>The installer records the quoted executable path and quoted absolute config path; the config path is canonicalized (on Windows usually prefixed with <code>\\\\?\\</code>), so <code>sc.exe qc</code> shows it that way. <code>service run</code> changes the working directory to the config file's directory and runs the same loop as the console binary, so relative certificate, log, store and include paths resolve there — not in <code>C:\\Windows\\System32</code>.</p>
 <p><code>service start</code> succeeds once the SCM reports <code>RUNNING</code> and a short (300 ms) settle re-check does not see the service exit. The service reports <code>RUNNING</code> before it has parsed the config and bound its listeners, so a config or bind error can still show up just afterwards as <code>STOPPED</code> with a nonzero exit code — check <code>service status</code> if the service does not stay up.</p>
-<p>The service accepts SCM controls <code>STOP</code>, <code>SHUTDOWN</code>, <code>PAUSE</code>/<code>CONTINUE</code> and <code>INTERROGATE</code> (<code>sc.exe interrogate nfrp-server</code>); <code>PARAMCHANGE</code> is acknowledged without reloading the config.</p>
+<p>The service accepts SCM controls <code>STOP</code>, <code>SHUTDOWN</code>, <code>PAUSE</code>/<code>CONTINUE</code> and <code>INTERROGATE</code> (<code>sc.exe interrogate frpx-server</code>); <code>PARAMCHANGE</code> is acknowledged without reloading the config.</p>
 
 <h2>Pause and continue: what actually stops</h2>
 <p>Pause is defined per service and is <strong>not</strong> a global freeze. The server and the client behave differently:</p>
 <div class="table-wrap">
 <table>
-<thead><tr><th></th><th><code>nfrp-server service pause</code></th><th><code>nfrp-client service pause</code></th></tr></thead>
+<thead><tr><th></th><th><code>frpx-server service pause</code></th><th><code>frpx-client service pause</code></th></tr></thead>
 <tbody>
 <tr><td><strong>Existing tunnels</strong></td><td>Keep forwarding; established control/work connections, QUIC/KCP sessions and relay tasks are not interrupted.</td><td>The control session is aborted, but detached work-connection relays and already-open visitor connections keep running until they close. The paused session's P2P tunnel-manager cache is cleared; in-flight P2P tasks are not aborted.</td></tr>
 <tr><td><strong>New main-protocol connections</strong></td><td>Wait: the TCP main-port accept loop and the QUIC and KCP listeners are gated, so new logins and (with <code>tcpMux = false</code>) new TCP work connections are dispatched only after <code>continue</code>. A connection that just completed its TCP handshake or reached the listener is held and dispatched after resume.</td><td>New visitor connections wait for the next control session. No new control session or work connections are opened until <code>continue</code>.</td></tr>
@@ -1960,13 +1961,13 @@ nfrp-server service uninstall</code></pre>
 </tbody>
 </table>
 </div>
-<p>So a paused server is still serving standalone vhosts and other listeners outside the main protocol entries — use <code>service stop</code> when you need it fully quiet. With the default <code>tcpMux = true</code>, new work streams are multiplexed over the existing control connection and are therefore not delayed by the main-port gate. On the client, pause is not a traffic stop for relays that are already open: they can keep running until their connections close, while new visitor connections wait for the next session. <code>service pause</code> returns after the SCM reports <code>PAUSED</code>; <code>sc.exe query</code> shows <code>STATE : 7 PAUSED</code>, and <code>service status</code> prints the lowercase state token (for example <code>服务「nfrp-server」状态：paused</code>).</p>
+<p>So a paused server is still serving standalone vhosts and other listeners outside the main protocol entries — use <code>service stop</code> when you need it fully quiet. With the default <code>tcpMux = true</code>, new work streams are multiplexed over the existing control connection and are therefore not delayed by the main-port gate. On the client, pause is not a traffic stop for relays that are already open: they can keep running until their connections close, while new visitor connections wait for the next session. <code>service pause</code> returns after the SCM reports <code>PAUSED</code>; <code>sc.exe query</code> shows <code>STATE : 7 PAUSED</code>, and <code>service status</code> prints the lowercase state token (for example <code>服务「frpx-server」状态：paused</code>).</p>
 <p><strong>Client startup retries.</strong> A client service that starts before the network is ready does not exit on connect failures: network, proxy or KCP-not-ready failures on the first login retry with 1, 2, 4, 8, 10, 10, … seconds of backoff (capped at 10 s). An explicit server login rejection still exits when <code>loginFailExit = true</code> (the default); with <code>loginFailExit = false</code> it keeps retrying. A no-op reload no longer resets the remaining backoff.</p>
 
 <h2>Service account and permissions</h2>
 <p>The service runs as <code>NT AUTHORITY\\NETWORK SERVICE</code> (SCM account <code>NT AUTHORITY\\NetworkService</code>, SID <code>S-1-5-20</code>). It has its own profile (<code>C:\\Windows\\ServiceProfiles\\NetworkService</code>), not yours, and does not share your user certificate store.</p>
 
-<p><strong>Keep the executable and its directory administrator-controlled.</strong> <code>install</code> grants NETWORK SERVICE read/execute on the executable but does not check who can write it. A local non-admin user who can replace it gets code execution as NETWORK SERVICE. Put the binary in an administrator-controlled directory (for example <code>C:\\Program Files\\FrpX</code>, or a <code>C:\\ProgramData\\nfrp</code> directory with restricted write access), and keep the config, certificates/keys, <code>tokenSource</code> inputs, includes and plugin data non-writable by other local users — <code>tokenSource</code> commands and plugins run as NETWORK SERVICE.</p>
+<p><strong>Keep the executable and its directory administrator-controlled.</strong> <code>install</code> grants NETWORK SERVICE read/execute on the executable but does not check who can write it. A local non-admin user who can replace it gets code execution as NETWORK SERVICE. Put the binary in an administrator-controlled directory (for example <code>C:\\Program Files\\FrpX</code>, or a <code>C:\\ProgramData\\frpx</code> directory with restricted write access), and keep the config, certificates/keys, <code>tokenSource</code> inputs, includes and plugin data non-writable by other local users — <code>tokenSource</code> commands and plugins run as NETWORK SERVICE.</p>
 
 <p>After the administrator check (a non-elevated install fails before touching any ACL), <code>install</code> only reads the DACLs (inherited ACEs included) of the config file, the executable and every ancestor directory of both, including the executable's symlink target. If it finds a deny ACE that overlaps the access NETWORK SERVICE needs — the account itself, or Everyone, Authenticated Users, Users or SERVICE — or an unreadable ACL or an unsupported ACE type, it cancels with the path, SID and access mask, plus instructions for fixing the ACL by hand: remove or adjust the listed DENY ACE — an inherited DENY must be changed at its source ancestor, while an explicit ACE can be removed with <code>icacls &lt;path&gt; /remove:d "&lt;SID&gt;"</code>. Nothing is modified in that case. Otherwise it adds only safe allow ACEs for NETWORK SERVICE: read (<code>R</code>) on the config file and read/execute (<code>RX</code>) on the executable, only when NETWORK SERVICE itself does not already have a covering allow ACE, then re-reads the DACL to verify. It does <strong>not</strong> change ancestor directory ACLs or inheritance, does not remove deny ACEs, and grants no write access.</p>
 
@@ -1975,26 +1976,26 @@ nfrp-server service uninstall</code></pre>
 <p>Other files referenced by the config are not touched. TLS certificates, keys and CA files, <code>tokenSource</code> inputs, includes, custom error pages and plugin data must already be readable by NETWORK SERVICE or get read access from you. Likewise, logging and persistence paths need explicit write access. Grant <code>(M)</code> only where the service writes:</p>
 
 <ul>
-<li><code>[log] to</code> (a file path such as <code>C:/ProgramData/nfrp/logs/frps.log</code>) and its directory. Without it, output goes to stdout — a service has no console, so those lines are lost. The service does not automatically write to the Windows event log.</li>
+<li><code>[log] to</code> (a file path such as <code>C:/ProgramData/frpx/logs/frps.log</code>) and its directory. Without it, output goes to stdout — a service has no console, so those lines are lost. The service does not automatically write to the Windows event log.</li>
 <li><code>[audit] path</code> on the server, if enabled.</li>
 <li><code>[store] path</code> on the client (and its directory), if dynamic proxies/visitors are persisted.</li>
 <li>Any other configured output path (for example a plugin's state directory).</li>
 </ul>
 
 <pre><code># Config and certs: read + execute only, inherited by later files.
-icacls "C:\\ProgramData\\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\\ProgramData\\frpx" /grant "*S-1-5-20:(OI)(CI)(RX)"
 
 # The config file itself is read-granted by the installer; other read-only
 # inputs (TLS cert/key/CA, tokenSource, includes, custom pages) are your job:
-icacls "C:\\ProgramData\\nfrp\\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\\ProgramData\\frpx\\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
 
 # Logs (and audit): writable directory only where needed.
-New-Item -ItemType Directory -Force C:\\ProgramData\\nfrp\\logs | Out-Null
-icacls "C:\\ProgramData\\nfrp\\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\\ProgramData\\frpx\\logs | Out-Null
+icacls "C:\\ProgramData\\frpx\\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
 
 # Only if the client uses [store].
-New-Item -ItemType Directory -Force C:\\ProgramData\\nfrp\\store | Out-Null
-icacls "C:\\ProgramData\\nfrp\\store" /grant "*S-1-5-20:(OI)(CI)(M)"</code></pre>
+New-Item -ItemType Directory -Force C:\\ProgramData\\frpx\\store | Out-Null
+icacls "C:\\ProgramData\\frpx\\store" /grant "*S-1-5-20:(OI)(CI)(M)"</code></pre>
 
 <p><code>*S-1-5-20</code> is the well-known SID of the Network Service account, so these <code>icacls</code> examples work on localized Windows too. <code>(OI)(CI)</code> makes the ACE inherit to files and subdirectories; <code>(RX)</code> is read/execute and <code>(M)</code> modify. Prefer an explicit directory under <code>C:\\ProgramData</code> over the default <code>ProgramData</code> ACL (which does not make files writable by NETWORK SERVICE) or a path in <code>C:\\Users\\&lt;you&gt;</code>. A config placed under a user profile works via bypass-traverse, but a deny ACE that blocks the needed access on the profile or any ancestor makes install cancel. Replacing a config file by deleting and recreating it can drop its explicit ACE; run <code>service uninstall</code> and then <code>service install</code> (install rejects an existing service before touching ACLs), or grant read / keep the directory's inheritable read ACE. A group or inherited deny ACE that overlaps the needed access makes install cancel; it is not removed automatically. EFS encryption is not checked — inspect with <code>icacls &lt;path&gt;</code> if the service reports access denied.</p>
 
@@ -2012,7 +2013,7 @@ icacls "C:\\ProgramData\\nfrp\\store" /grant "*S-1-5-20:(OI)(CI)(M)"</code></pre
 <li><code>uninstall</code> removes only the registration — not config, logs, certificates or the executable — and leaves the allow ACEs added at install time on the config and executable in place. It requests stop from a running service and polls for up to 30 s for STOPPED, deletes the registration, and waits up to 5 s for it to disappear; if another handle is still open, it returns success after that wait and the service can remain marked for deletion until the handles close.</li>
 <li>If another handle is open (Services console, <code>sc.exe</code> window), Windows can keep a deleted service <strong>marked for deletion</strong>. A same-name reinstall then fails with <code>ERROR_SERVICE_MARKED_FOR_DELETE</code> (1072). Close those windows and retry; reboot if it persists.</li>
 <li>SCM identifies a service only by name: <code>uninstall --name X</code> stops and deletes whatever is registered under <code>X</code>; it does not verify which binary installed it. Use a unique name, and check <code>sc.exe qc X</code> first if unsure.</li>
-<li>Editing the config file is not an SCM event: use the binary's own hot reload where enabled (for example <code>nfrp-client reload</code> or the dashboard), or <code>service stop</code> followed by <code>service start</code>. SCM's <code>PARAMCHANGE</code> control is acknowledged only; changing the registered config path requires uninstall + install.</li>
+<li>Editing the config file is not an SCM event: use the binary's own hot reload where enabled (for example <code>frpx-client reload</code> or the dashboard), or <code>service stop</code> followed by <code>service start</code>. SCM's <code>PARAMCHANGE</code> control is acknowledged only; changing the registered config path requires uninstall + install.</li>
 </ul>
 
 <h2>Not a Linux-style service manager</h2>

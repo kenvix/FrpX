@@ -111,7 +111,7 @@ def version_claims() -> list[Claim]:
     if idx.is_file():
         claims += collect(idx, r'id="verBadge">([^<]+)<', "version", "docs 顶栏 verBadge")
         claims += collect(idx, r'hero-badge">v([0-9][0-9.]*)', "version", "docs hero 徽章")
-        claims += collect(idx, r"-V\s+#\s*nfrp-(?:server|client)\s+([0-9][0-9.]*)", "version", "docs -V 示例")
+        claims += collect(idx, r"-V\s+#\s*frpx-(?:server|client)\s+([0-9][0-9.]*)", "version", "docs -V 示例")
     i18n = ROOT / "docs" / "assets" / "i18n.js"
     if i18n.is_file():
         claims += collect(i18n, r"'hero-badge':\s*'v([0-9][0-9.]*)", "version", "docs i18n hero 徽章")

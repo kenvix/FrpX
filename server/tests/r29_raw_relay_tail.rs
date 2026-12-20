@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
@@ -33,7 +33,7 @@ use nfrp_common::{
     security::Credential,
     util,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},

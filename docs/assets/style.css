@@ -2,7 +2,7 @@
    FrpX Docs · Stylesheet
    ---------------------------------------------------------------------------
    Design notes:
-   - Dark first, single accent colour (pink, taken from the project icon)
+   - Dark first, single accent colour (mint, taken from the project icon)
    - System font stack, zero network dependencies, so first paint is not
      blocked by a font request on GitHub Pages
    - Animations touch only transform and opacity (GPU composited, no reflow)
@@ -11,7 +11,7 @@
    =========================================================================== */
 
 /* ---------- Design tokens ---------- */
-/* Palette derived from the project icon: the pink accent */
+/* Palette derived from the project icon: deep navy tile with a mint network mark */
 :root {
   --bg: #0d0b10;
   --bg-elev: #16131c;
@@ -23,10 +23,10 @@
   --fg-muted: #a89fb4;
   --fg-dim: #746a80;
 
-  --accent: #fb7299;
-  --accent-dim: #e55c85;
-  --accent-soft: rgba(251, 114, 153, 0.13);
-  --accent-glow: rgba(251, 114, 153, 0.28);
+  --accent: #5eead4;
+  --accent-dim: #2dd4bf;
+  --accent-soft: rgba(94, 234, 212, 0.13);
+  --accent-glow: rgba(94, 234, 212, 0.28);
 
   --warn: #ffb020;
   --danger: #ff6699;
@@ -60,10 +60,10 @@
   --fg-muted: #6b5a63;
   --fg-dim: #9c8b94;
 
-  --accent: #e0457b;
-  --accent-dim: #c93568;
-  --accent-soft: rgba(224, 69, 123, 0.09);
-  --accent-glow: rgba(224, 69, 123, 0.22);
+  --accent: #0f766e;
+  --accent-dim: #115e59;
+  --accent-soft: rgba(15, 118, 110, 0.09);
+  --accent-glow: rgba(15, 118, 110, 0.22);
 
   --warn: #b45309;
   --danger: #d61f5c;
@@ -217,7 +217,7 @@ body::before {
   pointer-events: none;
   background:
     radial-gradient(900px 420px at 15% -8%, var(--accent-soft), transparent 70%),
-    radial-gradient(700px 380px at 95% 4%, rgba(251, 114, 153, 0.06), transparent 70%);
+    radial-gradient(700px 380px at 95% 4%, rgba(94, 234, 212, 0.06), transparent 70%);
 }
 
 a {
@@ -839,7 +839,7 @@ td code {
 }
 
 .hero h1 .grad {
-  background: linear-gradient(120deg, var(--accent), #ffa4c1 60%, var(--accent));
+  background: linear-gradient(120deg, var(--accent), #a5f3fc 60%, var(--accent));
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;

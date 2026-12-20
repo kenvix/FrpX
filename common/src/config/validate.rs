@@ -39,7 +39,7 @@ pub(crate) const SUPPORTED_HTTP_PLUGIN_OPS: &[&str] = &[
 
 /// 官方 `validateLogConfig`：日志级别只认五个小写值。
 ///
-/// 以前 NFRp 把非法级别交给 `EnvFilter` 解析失败后**静默回落 info**，于是
+/// 以前 FrpX 把非法级别交给 `EnvFilter` 解析失败后**静默回落 info**，于是
 /// `frpc verify` / `frps --check` 回绿灯、运行时却换了日志级别 —— 与官方
 /// `invalid log level, optional values are [...]` 的拒绝行为不一致。
 pub(crate) fn validate_log_level(level: &str) -> Result<()> {
@@ -51,7 +51,7 @@ pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     Ok(())
 }
 
-/// 官方 `validateTransportConfig` 的枚举，加上 NFRP 的 `http-upgrade` /
+/// 官方 `validateTransportConfig` 的枚举，加上 FrpX 的 `http-upgrade` /
 /// `http-upgrade-tls`（含 `httpupgrade` / `httpupgradetls` 别名）。
 pub(crate) fn validate_transport_protocol(protocol: &str) -> Result<()> {
     if !SUPPORTED_TRANSPORT_PROTOCOLS.contains(&protocol)
@@ -90,11 +90,11 @@ fn local_addr_port_text(addr: &str) -> Option<&str> {
     addr.rsplit_once(':').map(|(_, port)| port)
 }
 
-/// 判断 `bandwidthLimit` 是否至少是 NFRp 能理解的非零速率。
+/// 判断 `bandwidthLimit` 是否至少是 FrpX 能理解的非零速率。
 ///
-/// 官方只认 `MB` / `KB` 大写后缀；NFRp 的 `parse_bandwidth` 额外支持 `0`、
+/// 官方只认 `MB` / `KB` 大写后缀；FrpX 的 `parse_bandwidth` 额外支持 `0`、
 /// 纯数字、`GB` / `KiB` / 大小写等既有扩展（见 `throttle::parse_bandwidth`）。
-/// 这里只拦“完全解析不了”的值（如 `abc` / `1XB`），不收紧 NFRp 的兼容写法。
+/// 这里只拦“完全解析不了”的值（如 `abc` / `1XB`），不收紧 FrpX 的兼容写法。
 fn bandwidth_limit_is_valid(raw: &str) -> bool {
     let t = raw.trim();
     if t.is_empty() || t == "0" {
@@ -544,7 +544,7 @@ fn reject_decoded_proxy(p: &ProxyConfig) -> Result<()> {
 pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
     // 官方 `validateProxyBaseConfigForClient` 的检查顺序：name → annotations →
     // proxyProtocolVersion → bandwidthLimitMode → localPort → healthCheck →
-    // plugin。NFRp 之前漏了其中大部分，导致这些配置 `verify` 假绿灯。
+    // plugin。FrpX 之前漏了其中大部分，导致这些配置 `verify` 假绿灯。
     if p.name.is_empty() {
         return Err(crate::error::Error::Protocol(
             "proxy : name should not be empty".to_string(),
@@ -1024,7 +1024,7 @@ pub(super) fn local_addr_host(addr: &str) -> &str {
         //
         // 若连接用的也是切片后的 `::1`，第二条**必应成功** —— 差异即是铁证。
         // 客户端日志同时给出直接证据：
-        // `解析内网地址 [::1].nonexistent-nfrp-e2-probe.local:50458 失败`。
+        // `解析内网地址 [::1].nonexistent-frpx-e2-probe.local:50458 失败`。
         //
         // # 修法
         //
@@ -1241,7 +1241,7 @@ fn reject_bad_domain_config(p: &ProxyConfig) -> Result<()> {
     // 官方 `validateDomainConfigForClient` 是 `len(c.CustomDomains) == 0`：
     // 列表里只要有一项就算「写了 customDomains」，哪怕它是空串（YAML
     // `customDomains: [null]` 经 Go JSON 解码后就是 `[""]`，官方 frpc verify
-    // 通过）。NFRP 以前按「存在非空项」判断，误拒了 `[null]` / `[""]`。
+    // 通过）。FrpX 以前按「存在非空项」判断，误拒了 `[null]` / `[""]`。
     let has_custom_domain = !p.custom_domains.is_empty();
     if !has_custom_domain && p.subdomain.trim().is_empty() {
         return Err(crate::error::Error::Protocol(format!(
@@ -1324,7 +1324,7 @@ fn reject_bad_tcpmux(p: &ProxyConfig) -> Result<()> {
     Ok(())
 }
 
-/// 启动期与 `nfrp-client verify` 共用的 VirtualNet 预检。
+/// 启动期与 `frpx-client verify` 共用的 VirtualNet 预检。
 ///
 /// # 为什么需要它
 ///
@@ -1344,7 +1344,7 @@ fn reject_bad_tcpmux(p: &ProxyConfig) -> Result<()> {
 /// 覆盖。`virtualNet.validate()` 仍在启动前执行（地址 / 网段 / MTU）。
 pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
     const VIRTUAL_NET_PLUGIN: &str = "virtualnet";
-    // 模式本身也要校验：`mode = "official"` 是 NFRP 扩展，拼错不能静默退回 native。
+    // 模式本身也要校验：`mode = "official"` 是 FrpX 扩展，拼错不能静默退回 native。
     // 随后 `validate()` 还会检查地址 / 网段 / MTU；未启用 VirtualNet 时它只做
     // 模式校验，保持原行为（一段未启用的坏 `[virtualNet]` 不拦启动）。
     cfg.virtual_net
@@ -1352,7 +1352,7 @@ pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
         .map_err(|e| crate::error::Error::Protocol(format!("virtualNet 配置有误：{e:#}")))?;
     // 官方 legacy（INI）转换只把 `plugin = virtual_net` 原样放进 `Plugin.Type`，
     // 官方 `verify` 并不要求同时配置 virtualNet 运行时（实测 v0.72.1 rc0）。
-    // NFRP 的 native 运行时预检只在现代 TOML/JSON/YAML 路径强制；legacy 配置
+    // FrpX 的 native 运行时预检只在现代 TOML/JSON/YAML 路径强制；legacy 配置
     // 放行（与官方 verify 同口径），运行期没有 native runtime 时走 `work_conn`
     // 的明确报错路径，而不是静默成功。
     if cfg.legacy_format {

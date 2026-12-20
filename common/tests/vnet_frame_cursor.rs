@@ -15,7 +15,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nfrp_common::vnet::{encode_frame, take_frame, FrameCursor};
+use frpx_common::vnet::{encode_frame, take_frame, FrameCursor};
 
 struct CountingAlloc;
 

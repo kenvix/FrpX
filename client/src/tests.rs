@@ -6,8 +6,8 @@
 //! 不变量：`NewProxy` 的字段顺序 = serde 序列化顺序，改动字段顺序会同时打破
 //! "与官方 frpc 抓包逐字节一致"这条断言。
 
-use nfrp_common::config::ProxyConfig;
-use nfrp_common::frp::msg::NewProxy;
+use frpx_common::config::ProxyConfig;
+use frpx_common::frp::msg::NewProxy;
 
 /// 测试里统一用的 `user`（真实场景就是 Lolia 那份配置里的 `user = '2569'`）。
 pub(crate) const USER: &str = "alice";
@@ -29,7 +29,7 @@ pub(crate) const USER: &str = "alice";
 pub(crate) fn install_test_nlink() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut cfg = nfrp_common::config::ClientConfig::default();
+        let mut cfg = frpx_common::config::ClientConfig::default();
         cfg.nlink.enable = true;
         cfg.nlink.resume = true;
         let _ = crate::nlink::install(&cfg);
@@ -41,7 +41,7 @@ pub(crate) fn install_test_nlink() {
             && nlink
                 .features
                 .active()
-                .contains(nfrp_common::nlink::CAP_RESUME),
+                .contains(frpx_common::nlink::CAP_RESUME),
         "NLink 测试单例必须已按 enable=true + resume=true 安装；\
          不要在调用 install_test_nlink() 之前直接运行 run_session / nlink::install"
     );
@@ -90,7 +90,7 @@ pub(crate) fn full_tcp_config() -> ProxyConfig {
         health_check_max_failed: 5,
         health_check_interval_s: 11,
         health_check_url: "/healthz".into(),
-        health_check_http_headers: vec![nfrp_common::config::HttpHeader {
+        health_check_http_headers: vec![frpx_common::config::HttpHeader {
             name: "Authorization".into(),
             value: "Bearer x".into(),
         }],
@@ -117,7 +117,7 @@ fn proxy_protocol_版本解析_两种写法都认() {
     // 官方写法：[proxies.transport] proxyProtocolVersion = "v2"
     let official = ProxyConfig {
         proxy_protocol_version: String::new(),
-        transport: nfrp_common::config::ProxyTransportConfig {
+        transport: frpx_common::config::ProxyTransportConfig {
             proxy_protocol_version: "v2".into(),
         },
         ..full_tcp_config()
@@ -135,7 +135,7 @@ fn proxy_protocol_版本解析_两种写法都认() {
     // 两处都写：transport 优先
     let both = ProxyConfig {
         proxy_protocol_version: "v1".into(),
-        transport: nfrp_common::config::ProxyTransportConfig {
+        transport: frpx_common::config::ProxyTransportConfig {
             proxy_protocol_version: "v2".into(),
         },
         ..full_tcp_config()
@@ -258,7 +258,7 @@ fn tcpmux_carries_multiplexer_and_domain_routing() {
 /// **金标准测试**：报文必须和官方 frpc v0.71.0 抓到的那一帧**逐字节一致**。
 ///
 /// 下面这串 JSON 是从
-/// `cargo run -p nfrp-server --example dump_frpc -- 17777`
+/// `cargo run -p frpx-server --example dump_frpc -- 17777`
 /// 抓到的原文（Lolia 下发的那份配置，一字未改）：
 ///
 /// ```text
@@ -272,7 +272,7 @@ fn tcpmux_carries_multiplexer_and_domain_routing() {
 /// 谁把字段顺序挪了、漏了、多发了，这条都会红。
 #[test]
 fn 与官方_frpc_抓包逐字节一致() {
-    let cfg = nfrp_common::config::parse_client_toml(LOLIA_FRPC).unwrap();
+    let cfg = frpx_common::config::parse_client_toml(LOLIA_FRPC).unwrap();
     let m = NewProxy::from_config(&cfg.proxies[0], &cfg.user);
 
     assert_eq!(
@@ -372,7 +372,7 @@ fn virtual_net_proxy_plugin_is_recognized() {
 /// 它不应尝试监听 `bindPort`，应立即返回（TUN ↔ vnet_port 由 `vnet::run` 负责）。
 #[tokio::test]
 async fn virtual_net_visitor_is_dispatched_without_binding_a_port() {
-    use nfrp_common::config::VisitorConfig;
+    use frpx_common::config::VisitorConfig;
     use std::sync::Arc;
 
     let cfg = VisitorConfig {
@@ -402,7 +402,7 @@ async fn virtual_net_visitor_is_dispatched_without_binding_a_port() {
 /// 平台一旦校验就报错，而且很难看出是"多发了一个键"。
 #[test]
 fn 代理级_metas_才上进注册报文() {
-    let cfg = nfrp_common::config::parse_client_toml(LOLIA_FRPC).unwrap();
+    let cfg = frpx_common::config::parse_client_toml(LOLIA_FRPC).unwrap();
     // 登录 metas 里有 token
     assert_eq!(
         cfg.metas.get("token").map(String::as_str),

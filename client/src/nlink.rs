@@ -8,7 +8,7 @@
 //! 回退的目标是「用户无感」。具体约定：
 //!
 //! * 第一次连接尝试带 preamble；
-//! * 如果**握手阶段**就失败（典型场景：对端是官方 frps，它把 `NFRPLNK1`
+//! * 如果**握手阶段**就失败（典型场景：对端是官方 frps，它把 `FRPXLNK1`
 //!   当成 v1 消息头，直接报错断开），立刻用**标准模式**重试一次；
 //! * 回退是**限时**的（`FALLBACK_RETRY_AFTER`）：期间不再尝试 preamble，
 //!   避免对端确实不支持时每轮重连都多花一次握手；过期后重新尝试，避免
@@ -19,10 +19,10 @@ use portable_atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use nfrp_common::config::ClientConfig;
-use nfrp_common::nlink::frame::{Preamble, TAG_BATCH_WORK_CONN, TAG_RESUME_TOKEN, TAG_TRACE_ID};
-use nfrp_common::nlink::session::{ConnectionId, TraceId};
-use nfrp_common::nlink::{
+use frpx_common::config::ClientConfig;
+use frpx_common::nlink::frame::{Preamble, TAG_BATCH_WORK_CONN, TAG_RESUME_TOKEN, TAG_TRACE_ID};
+use frpx_common::nlink::session::{ConnectionId, TraceId};
+use frpx_common::nlink::{
     Caps, FeatureSet, CAP_BATCH_WORK, CAP_QUIC, CAP_QUIC_MIGRATION, CAP_RESUME,
     CAP_RESUME_COMMIT_V2, CAP_RESUME_TOKEN, FLAG_QUIC, FLAG_RESUME,
 };
@@ -311,10 +311,10 @@ async fn run_knocker(
                 return;
             }
             let target = format_host_port(&server_addr, port);
-            match nfrp_common::dns::resolve_all_with(&dns_server, &target).await {
+            match frpx_common::dns::resolve_all_with(&dns_server, &target).await {
                 Ok(addrs) => {
                     for addr in addrs {
-                        match nfrp_common::nlink::knock::send_knock_once(
+                        match frpx_common::nlink::knock::send_knock_once(
                             addr,
                             &secret,
                             KNOCK_CONNECT_TIMEOUT,
@@ -371,9 +371,9 @@ pub fn current() -> Arc<ClientNLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::config::ProxyConfig;
-    use nfrp_common::nlink::knock::{verify_knock, KnockRule, KNOCK_LEN};
-    use nfrp_common::nlink::CAP_TRACE;
+    use frpx_common::config::ProxyConfig;
+    use frpx_common::nlink::knock::{verify_knock, KnockRule, KNOCK_LEN};
+    use frpx_common::nlink::CAP_TRACE;
 
     fn enabled_cfg() -> ClientConfig {
         let mut cfg = ClientConfig::default();

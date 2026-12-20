@@ -3,12 +3,12 @@ resolver = "2"
 members = ["common", "server", "client"]
 
 [workspace.package]
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 rust-version = "1.89"
-authors = ["nfrp contributors"]
+authors = ["FrpX contributors"]
 license = "Apache-2.0"
-repository = "https://github.com/kenvix/Rust-Frp"
+repository = "https://github.com/kenvix/FrpX"
 
 [workspace.dependencies]
 # 内部 crate
@@ -16,8 +16,8 @@ repository = "https://github.com/kenvix/Rust-Frp"
 #   本 workspace 是 edition 2021，Cargo 会忽略成员对 workspace 继承依赖的
 #   default-features 覆盖。server/client 在各自的 default feature 列表里
 #   逐项转发 nlink/vnet/kcp/pprof，默认构建的行为保持不变；这样
-#   `--no-default-features` 才会真正关掉 nfrp-common 的可选能力。
-nfrp-common = { path = "common", version = "1.3.0", default-features = false }
+#   `--no-default-features` 才会真正关掉 frpx-common 的可选能力。
+frpx-common = { path = "common", version = "1.4.0", default-features = false }
 
 # 外部依赖（统一在此处锁定版本，保证各 crate 一致）
 # frp v2 控制通道加密，对应官方 go 实现的 HKDF-SHA256 + AES-256-GCM
@@ -91,7 +91,7 @@ libc = "0.2"
 # （对应 Go `net.InterfaceAddrs()`；官方 `ListLocalIPsForNatHole(10)`）。
 if-addrs = "0.15"
 
-# Linux io_uring 原始 TCP 中继（nfrp-common 的可选 feature `io-uring`，默认关闭）。
+# Linux io_uring 原始 TCP 中继（frpx-common 的可选 feature `io-uring`，默认关闭）。
 # 0.7.17 是 tokio-rs/io-uring 的低层 ring 绑定：只引入 bitflags/cfg-if/libc，
 # 不带 bindgen；本仓库用它的 IORING_OP_READ_FIXED/WRITE_FIXED + 注册缓冲 +
 # eventfd 回调，不启用任何重量级 default feature。
@@ -149,10 +149,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi",
 # 没有在新工具链上重测。
 # 以下 round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0）与 round 12 复测
 # （同一批二进制；3 批复测 + 4 轮交错，每格 10 样本合并中位数）仍用于 profile 对比：
-#   * 全局 opt-level = 3：nfrp-server 5,770,752 -> 9,232,384 B（+60.0%）、
-#     nfrp-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环 v1 加密中继
+#   * 全局 opt-level = 3：frpx-server 5,770,752 -> 9,232,384 B（+60.0%）、
+#     frpx-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环 v1 加密中继
 #     tcpMux 开/关相对 z 约 +8.8% / +16.6%（不是单批的 +18–38%）。
-#   * 包级 opt-level = 3（nfrp-common + 加密依赖）：+9.5% / +11.6%；v1 加密中继
+#   * 包级 opt-level = 3（frpx-common + 加密依赖）：+9.5% / +11.6%；v1 加密中继
 #     tcpMux 开/关相对 z 为 −2.6% / −2.2%（10 样本合并，属噪声内）。
 #     它的强证据是 v2/AES-GCM 内存微基准：AeadWriter::seal 236 -> 596–621 MiB/s
 #     （约 2.5×），raw AES-256-GCM 273 -> 393–409 MiB/s（+47%）；v1 CFB 复测
@@ -168,12 +168,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# 热点在 nfrp-common：v1 CFB、v2 AES-GCM 封装、ProxyStream 与 relay 代码。
+# 热点在 frpx-common：v1 CFB、v2 AES-GCM 封装、ProxyStream 与 relay 代码。
 # server / client 及其余依赖继续按 z 编译，以控制产物体积。
-[profile.release.package.nfrp-common]
+[profile.release.package.frpx-common]
 opt-level = 3
 
-# 只提 nfrp-common 不够：AES-GCM/AES-NI 与 Snappy 的底层实现仍按 z 编译时，
+# 只提 frpx-common 不够：AES-GCM/AES-NI 与 Snappy 的底层实现仍按 z 编译时，
 # raw AES-256-GCM 只有约 1.5x（全局 3 时约 7.3x）。这里显式提级这些依赖。
 [profile.release.package.aes]
 opt-level = 3
@@ -200,7 +200,114 @@ opt-level = 3
 opt-level = 3
 
 # ---------------------------------------------------------------------------
-# Vendored patch: rustls 0.23.46 (see third_party/rustls/NFRP-PATCH.md)
+# 可选发布配置：性能优先 / 体积优先 / MIPS 极限体积
+# ---------------------------------------------------------------------------
+# 默认 `release` 保持不变：全局体积优先（"z"），热点中继 / 加密依赖用 3。
+# 下列 profile 供不同部署取舍；`--profile <name>` 的产物位于
+# target/<triple>/<name>/。
+#
+# * performance：性能优先。所有 crate 统一 O3（九条显式覆盖防止将来继承偏移），
+#   保留 release 的 fat LTO、codegen-units=1、panic=abort 与 strip。
+# * min-size：体积优先（ARMv7 / ARMv8 / OpenWrt）。所有 crate（含依赖）
+#   统一 -Os，不沿用默认 release 中热点依赖的 O3 覆盖。发布流水线仅在
+#   UPX 实测能进一步减小二进制且校验通过时，才发布压缩后的版本。
+# * min-size-oz：MIPS 专属极限体积。所有 crate 统一 -Oz；同样在 UPX
+#   确有收益且校验通过时才采用压缩产物。
+[profile.performance]
+inherits = "release"
+opt-level = 3
+
+[profile.performance.package.frpx-common]
+opt-level = 3
+
+[profile.performance.package.aes]
+opt-level = 3
+
+[profile.performance.package.aes-gcm]
+opt-level = 3
+
+[profile.performance.package.ghash]
+opt-level = 3
+
+[profile.performance.package.polyval]
+opt-level = 3
+
+[profile.performance.package.ctr]
+opt-level = 3
+
+[profile.performance.package.aead]
+opt-level = 3
+
+[profile.performance.package.universal-hash]
+opt-level = 3
+
+[profile.performance.package.snap]
+opt-level = 3
+
+[profile.min-size]
+inherits = "release"
+opt-level = "s"
+
+[profile.min-size.package.frpx-common]
+opt-level = "s"
+
+[profile.min-size.package.aes]
+opt-level = "s"
+
+[profile.min-size.package.aes-gcm]
+opt-level = "s"
+
+[profile.min-size.package.ghash]
+opt-level = "s"
+
+[profile.min-size.package.polyval]
+opt-level = "s"
+
+[profile.min-size.package.ctr]
+opt-level = "s"
+
+[profile.min-size.package.aead]
+opt-level = "s"
+
+[profile.min-size.package.universal-hash]
+opt-level = "s"
+
+[profile.min-size.package.snap]
+opt-level = "s"
+
+[profile.min-size-oz]
+inherits = "release"
+opt-level = "z"
+
+[profile.min-size-oz.package.frpx-common]
+opt-level = "z"
+
+[profile.min-size-oz.package.aes]
+opt-level = "z"
+
+[profile.min-size-oz.package.aes-gcm]
+opt-level = "z"
+
+[profile.min-size-oz.package.ghash]
+opt-level = "z"
+
+[profile.min-size-oz.package.polyval]
+opt-level = "z"
+
+[profile.min-size-oz.package.ctr]
+opt-level = "z"
+
+[profile.min-size-oz.package.aead]
+opt-level = "z"
+
+[profile.min-size-oz.package.universal-hash]
+opt-level = "z"
+
+[profile.min-size-oz.package.snap]
+opt-level = "z"
+
+# ---------------------------------------------------------------------------
+# Vendored patch: rustls 0.23.46 (see third_party/rustls/FRPX-PATCH.md)
 # ---------------------------------------------------------------------------
 # Official frpc (v0.72.1) sends the xtcp QUIC SNI as `raddr.String()` =
 # "IP:port" (e.g. "172.20.53.2:58660"). RFC 6066 forbids that form, so

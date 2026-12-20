@@ -43,7 +43,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{msg::Login, msg::NewProxy, BoxStream, FrpConn, WireVersion},
     plugin, util,
@@ -145,7 +145,7 @@ pub fn validate_config(cfg: &ServerConfig) -> Result<()> {
     Ok(())
 }
 
-fn effective_auto_key_path(g: &nfrp_common::config::SshTunnelGatewayConfig) -> PathBuf {
+fn effective_auto_key_path(g: &frpx_common::config::SshTunnelGatewayConfig) -> PathBuf {
     if !g.auto_gen_private_key_path.trim().is_empty() {
         PathBuf::from(&g.auto_gen_private_key_path)
     } else {
@@ -595,7 +595,7 @@ async fn run_tunnel(
     // run_id 等字段，后续所有环节都以改写后的 Login 为准。
     let client_address = peer.map(|p| p.to_string()).unwrap_or_default();
     let mut login = Login {
-        version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
+        version: frpx_common::frp::FRP_WIRE_VERSION.to_string(),
         hostname: util::hostname(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -753,7 +753,7 @@ async fn run_tunnel(
     // 是带 `{user}.` 前缀的线上名，官方面板里显示的是本地名，所以这里用
     // 未加前缀的 `name`。
     let banner = format!(
-        "\nfrp (via SSH) (Ctrl+C to quit)\n\nUser: {user}\nProxyName: {name}\nType: {}\nRemoteAddress: {remote_addr}\n",
+        "\nFrpX (via SSH) (Ctrl+C to quit)\n\nUser: {user}\nProxyName: {name}\nType: {}\nRemoteAddress: {remote_addr}\n",
         m.proxy_type
     );
     let _ = channel.data(banner.as_bytes()).await;
@@ -831,7 +831,7 @@ async fn run_tunnel(
     if !plugins.is_empty() {
         let info = plugin::user_info(&login, &run_id);
         let content = plugin::content_with_user(
-            &nfrp_common::frp::msg::CloseProxy {
+            &frpx_common::frp::msg::CloseProxy {
                 proxy_name: m.proxy_name.clone(),
             },
             info,
@@ -864,7 +864,7 @@ fn validate_tunnel_run_id(run_id: &str) -> Result<()> {
     // `char::is_control` 只覆盖 Cc，会放过 U+2028 / NBSP / ZWSP 等。
     if run_id
         .chars()
-        .any(|c| !nfrp_common::util::is_go_printable(c))
+        .any(|c| !frpx_common::util::is_go_printable(c))
     {
         bail!("run id contains non-printable character");
     }
@@ -889,7 +889,7 @@ fn validate_tunnel_run_id(run_id: &str) -> Result<()> {
 ///
 /// 读到 `StartWorkConn` 后两边都退化成裸字节，再做双向 relay。
 fn ssh_work_stream(channel: Channel<Msg>) -> BoxStream {
-    use nfrp_common::frp::msg::FrpMessage;
+    use frpx_common::frp::msg::FrpMessage;
 
     let (server, client) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
@@ -915,7 +915,7 @@ fn ssh_work_stream(channel: Channel<Msg>) -> BoxStream {
                 return;
             }
         }
-        if let Err(e) = nfrp_common::util::relay_between(&mut ssh_stream, &mut frpc_stream).await {
+        if let Err(e) = frpx_common::util::relay_between(&mut ssh_stream, &mut frpc_stream).await {
             debug!("SSH 工作连接 relay 结束：{e}");
         }
     });
@@ -1343,7 +1343,7 @@ fn tokenize(raw: &str) -> Result<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 fn load_or_generate_host_key(
-    g: &nfrp_common::config::SshTunnelGatewayConfig,
+    g: &frpx_common::config::SshTunnelGatewayConfig,
 ) -> Result<PrivateKey> {
     if !g.private_key_file.trim().is_empty() {
         return russh::keys::load_secret_key(&g.private_key_file, None).with_context(|| {
@@ -1379,7 +1379,7 @@ fn load_or_generate_host_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::{config::HttpPluginConfig, plugin::PluginManager, security::RoleConfig};
+    use frpx_common::{config::HttpPluginConfig, plugin::PluginManager, security::RoleConfig};
     use russh::client;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1406,7 +1406,7 @@ mod tests {
         drop(listener);
 
         let key_path = std::env::temp_dir().join(format!(
-            "nfrp-ssh-hostkey-{}-{}.key",
+            "frpx-ssh-hostkey-{}-{}.key",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -2404,7 +2404,7 @@ mod tests {
             key.public_key().to_openssh().unwrap()
         );
         let path = std::env::temp_dir().join(format!(
-            "nfrp-authorized-{}-{}.txt",
+            "frpx-authorized-{}-{}.txt",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -2418,7 +2418,7 @@ mod tests {
     #[test]
     fn 空_authorized_keys_文件表示关闭公钥认证() {
         let path = std::env::temp_dir().join(format!(
-            "nfrp-authorized-empty-{}-{}.txt",
+            "frpx-authorized-empty-{}-{}.txt",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -2435,7 +2435,7 @@ mod tests {
         let key_a = Arc::new(PrivateKey::random(&mut rand010::rng(), Algorithm::Ed25519).unwrap());
         let key_b = Arc::new(PrivateKey::random(&mut rand010::rng(), Algorithm::Ed25519).unwrap());
         let path = std::env::temp_dir().join(format!(
-            "nfrp-authorized-rotate-{}-{}.txt",
+            "frpx-authorized-rotate-{}-{}.txt",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -2494,7 +2494,7 @@ mod tests {
     }
 
     /// 官方最小用法 `ssh ... tcp --remote_port N --token T` 不带 `--user`。
-    /// 官方接受空 User；NFRp 曾以“缺少 --user”直接拒绝整个隧道。
+    /// 官方接受空 User；FrpX 曾以“缺少 --user”直接拒绝整个隧道。
     #[tokio::test]
     async fn ssh_token_mode_accepts_empty_user() {
         let (cfg, key_path, _) = ssh_test_gateway_cfg();
@@ -2529,7 +2529,7 @@ mod tests {
     async fn ssh_key_auth_ignores_supplied_wrong_token() {
         let key = Arc::new(PrivateKey::random(&mut rand010::rng(), Algorithm::Ed25519).unwrap());
         let path = std::env::temp_dir().join(format!(
-            "nfrp-authorized-key-token-{}-{}.txt",
+            "frpx-authorized-key-token-{}-{}.txt",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -2571,7 +2571,7 @@ mod tests {
     }
 
     /// 官方在代理 Running 后把 `createSuccessInfo` 写到 session channel；
-    /// 用户应看到 `frp (via SSH) (Ctrl+C to quit)` 横幅与代理信息。
+    /// 用户应看到 `FrpX (via SSH) (Ctrl+C to quit)` 横幅与代理信息。
     #[tokio::test]
     async fn ssh_success_banner_matches_official_shape() {
         let (cfg, key_path, _) = ssh_test_gateway_cfg();
@@ -2604,7 +2604,7 @@ mod tests {
         let _ = std::fs::remove_file(&key_path);
         assert!(registered, "banner 用例的代理应注册成功");
         for needle in [
-            "frp (via SSH) (Ctrl+C to quit)",
+            "FrpX (via SSH) (Ctrl+C to quit)",
             "User: alice",
             "ProxyName: banner-test",
             "Type: tcp",

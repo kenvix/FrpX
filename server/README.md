@@ -1,6 +1,6 @@
 # FrpX 服务端
 
-`nfrp-server` 接收客户端的控制连接，并按代理配置将请求转发给对应的客户端。发行包中的程序名为 `frps`。
+`frpx-server` 接收客户端的控制连接，并按代理配置将请求转发给对应的客户端。它是源码构建的程序名；发行包内以兼容上游的 `frps` 提供。以下命令使用 `frpx-server`，使用发行包时请替换为 `frps`。
 
 ## 配置与运行
 
@@ -20,8 +20,8 @@ token = "REPLACE_WITH_SHARED_TOKEN"
 检查配置并启动程序。
 
 ```text
-nfrp-server verify -c frps.toml
-nfrp-server -c frps.toml
+frpx-server verify -c frps.toml
+frpx-server -c frps.toml
 ```
 
 ## 管理面板
@@ -44,7 +44,7 @@ password = "REPLACE_WITH_ADMIN_PASSWORD"
 
 ### 管理 API
 
-向 `/api/session/login` 发送 POST 请求，请求体为包含 password 字段的 JSON 对象。登录和退出请求都需要 `X-Nfrp-Csrf: 1`。登录成功后保留响应中的会话 Cookie，并在后续请求中发送。退出时向 `/api/session/logout` 发送 POST 请求。浏览器发起的写请求也需要上述请求头。
+向 `/api/session/login` 发送 POST 请求，请求体为包含 password 字段的 JSON 对象。登录和退出请求都需要 `X-Frpx-Csrf: 1`。登录成功后保留响应中的会话 Cookie，并在后续请求中发送。退出时向 `/api/session/logout` 发送 POST 请求。浏览器发起的写请求也需要上述请求头。
 
 服务端管理接口不再接受 HTTP Basic 认证。采集受保护的 `/metrics` 时也需要有效会话。健康检查可继续使用 `/api/healthz`。
 
@@ -91,9 +91,9 @@ volumes:
 在管理员终端执行以下命令。服务账户需要读取程序和配置文件的权限。请限制普通用户对程序、配置和上级目录的写入权限。
 
 ```powershell
-nfrp-server service install --name nfrp-server -c C:\ProgramData\nfrp\frps.toml
-nfrp-server service start
-nfrp-server service status
+frpx-server service install --name frpx-server -c C:\ProgramData\frpx\frps.toml
+frpx-server service start
+frpx-server service status
 ```
 
 维护时可执行 `service pause` 和 `service continue`。卸载前先执行 `service stop`，再执行 `service uninstall`。

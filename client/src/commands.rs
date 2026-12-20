@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
-use nfrp_common::{
+use frpx_common::{
     config::{ClientConfig, ProxyConfig},
     frp::{
         conn::FrpConn,
@@ -148,8 +148,8 @@ fn remove_candidates(proxies: &registry::ProxyTable, user: &str, requested: &str
 /// v1 的消息体上限由协商决定（默认 10,240，协商 `udp_large` 后 66,060）。
 fn outbound_message_body_limit(conn: &FrpConn) -> usize {
     match conn.version() {
-        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
-        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+        frpx_common::frp::WireVersion::V2 => frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        frpx_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
     }
 }
 
@@ -490,7 +490,7 @@ fn restore_store_entry(store: &store::Store, name: &str, prev: &PanelAddPrevious
                 StoreOrigin::Unmarked => {
                     // 旧文件没有来源标记：按恢复时的同一口径挑校验规则，
                     // 不能让本机插件 / 非回环地址的旧条目恢复后被当成 Remote。
-                    if nfrp_common::config::validate_remote_proxy(&stored.proxy, true).is_ok() {
+                    if frpx_common::config::validate_remote_proxy(&stored.proxy, true).is_ok() {
                         store.put(&stored.proxy)
                     } else {
                         store.put_local(&stored.proxy)
@@ -549,7 +549,7 @@ fn add_proxy_cmd(
     // 就等于让它决定客户端去读本机哪个文件、连内网哪个地址。
     //
     // `is_remote = true` ⇒ 上述本机资源字段一律拒绝；类型/插件/tcpmux 照常校验。
-    nfrp_common::config::validate_remote_proxy(&p, true)
+    frpx_common::config::validate_remote_proxy(&p, true)
         .map_err(|e| anyhow::anyhow!("服务端下发的代理配置未通过校验：{e}"))?;
     let name = p.name.clone();
     // **远程下发不许覆盖配置文件里的代理**。
@@ -626,9 +626,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use nfrp_common::config::ClientConfig;
-    use nfrp_common::frp;
-    use nfrp_common::frp::msg::NewProxy;
+    use frpx_common::config::ClientConfig;
+    use frpx_common::frp;
+    use frpx_common::frp::msg::NewProxy;
 
     // -----------------------------------------------------------------------
     // 面板下发的管理命令（ServerCmd）
@@ -963,7 +963,7 @@ mod tests {
             ..Default::default()
         };
         // 本机配置路径：仍然要走插件类型自检
-        let err = nfrp_common::config::validate_remote_proxy(&p, false)
+        let err = frpx_common::config::validate_remote_proxy(&p, false)
             .expect_err("本机配置里的未知插件类型也必须被拒");
         assert!(
             err.to_string().contains("totally_made_up"),
@@ -972,7 +972,7 @@ mod tests {
 
         // 远程路径：连合法插件名都不许（F1 的更严不变量）
         p.plugin = "socks5".into();
-        let err2 = nfrp_common::config::validate_remote_proxy(&p, true)
+        let err2 = frpx_common::config::validate_remote_proxy(&p, true)
             .expect_err("远程下发不得携带任何插件");
         assert!(err2.to_string().contains("plugin"), "{err2}");
     }
@@ -1329,7 +1329,7 @@ mod tests {
     /// 原样恢复（含原 store 来源），而不是把旧代理一起删掉。
     #[tokio::test]
     async fn round18_failed_replacement_rollback_restores_old_dynamic_proxy_and_store() {
-        let dir = std::env::temp_dir().join(format!("nfrp-cmd-r18-restore-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-cmd-r18-restore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let mut cfg = cfg_for("alice");
@@ -2008,7 +2008,7 @@ mod tests {
     /// 旧实现在这里执行 `store.remove`，导致"内存里恢复了、store 里仍为空"。
     #[tokio::test]
     async fn round19_rollback_restore_persists_inflight_unstored_previous_to_local() {
-        let dir = std::env::temp_dir().join(format!("nfrp-cmd-r19-store-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-cmd-r19-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let mut cfg = cfg_for("alice");
@@ -2066,7 +2066,7 @@ mod tests {
     #[allow(clippy::field_reassign_with_default)]
     async fn round20_rollback_restore_ignores_stale_filtered_store_row_and_persists_web_local() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-cmd-r20-stale-store-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-cmd-r20-stale-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let mut cfg = cfg_for("alice");
@@ -2149,7 +2149,7 @@ mod tests {
     #[tokio::test]
     async fn round20_rollback_restore_keeps_origin_for_matching_stored_row() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-cmd-r20-keep-origin-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-cmd-r20-keep-origin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let mut cfg = cfg_for("alice");
@@ -2393,7 +2393,7 @@ mod tests {
     /// 的条目残留，重连后代理又会复活。旧服务端下发的完整线上名同样要能反查。
     #[tokio::test]
     async fn round24_remove_renamed_dynamic_proxy_by_wire_name() {
-        let dir = std::env::temp_dir().join(format!("nfrp-cmd-r24-alias-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-cmd-r24-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let mut cfg = cfg_for("alice");

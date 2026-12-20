@@ -11,11 +11,11 @@
 覆盖：
     tcp      ssh -R + `tcp --remote_port`   → 回环 echo
     tcpmux   ssh -R + `tcpmux --custom_domain` → CONNECT 后访问 http 后端
-    stcp     ssh -R + `stcp --sk`           → nfrp-client 作 visitor 访问
+    stcp     ssh -R + `stcp --sk`           → frpx-client 作 visitor 访问
 
 用法：
     python scripts/e2e_ssh_gateway.py --bin-dir ../dist/autostart-0.7.7
-    python3 scripts/e2e_ssh_gateway.py --bin-dir /opt/nfrp
+    python3 scripts/e2e_ssh_gateway.py --bin-dir /opt/frpx
 退出码 0 = 全部通过。
 """
 
@@ -218,7 +218,7 @@ def check_stcp(visitor_port: int) -> tuple[bool, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin-dir", help="frps/frpc（或 nfrp-server/nfrp-client）目录")
+    ap.add_argument("--bin-dir", help="frps/frpc（或 frpx-server/frpx-client）目录")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
 
@@ -236,8 +236,8 @@ def main() -> int:
         if (d / f"frps{ext}").is_file() and (d / f"frpc{ext}").is_file():
             bindir = (d, "frps", "frpc")
             break
-        if (d / f"nfrp-server{ext}").is_file() and (d / f"nfrp-client{ext}").is_file():
-            bindir = (d, "nfrp-server", "nfrp-client")
+        if (d / f"frpx-server{ext}").is_file() and (d / f"frpx-client{ext}").is_file():
+            bindir = (d, "frpx-server", "frpx-client")
             break
     if bindir is None:
         print("找不到 frps/frpc；用 --bin-dir 指定")
@@ -254,7 +254,7 @@ def main() -> int:
             print("找不到 Windows OpenSSH 客户端")
             return 2
 
-    work = Path(tempfile.mkdtemp(prefix="nfrp-sshgw-"))
+    work = Path(tempfile.mkdtemp(prefix="frpx-sshgw-"))
     bind, gw = free_port(), free_port()
     mux_port = free_port()
     echo_port = start_tcp_echo()
@@ -307,7 +307,7 @@ def main() -> int:
             r2, http_port, lambda: check_tcpmux(mux_port, "sshmux.test"),
         )
 
-        # stcp：SSH 侧是 provider，再用 nfrp-client 起 visitor 访问
+        # stcp：SSH 侧是 provider，再用 frpx-client 起 visitor 访问
         r3 = free_port()
         visitor_port = free_port()
         (work / "visitor.toml").write_text(

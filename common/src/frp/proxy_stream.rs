@@ -869,7 +869,7 @@ mod tests {
 
     #[tokio::test]
     async fn 加密往返一致() {
-        let p = b"hello nfrp encrypted data plane 1234567890";
+        let p = b"hello frpx encrypted data plane 1234567890";
         assert_eq!(roundtrip("tok", false, p).await, p);
     }
 
@@ -1263,7 +1263,7 @@ mod tests {
     /// 组合：压缩缓冲 + 加密状态一起跑，尾部必须一个字节都不少。
     #[tokio::test]
     async fn 加密加压缩往返一致() {
-        let p = b"NFRP both encryption and compression.".repeat(10);
+        let p = b"FrpX both encryption and compression.".repeat(10);
         assert_eq!(roundtrip("tok", true, &p).await, p);
     }
 

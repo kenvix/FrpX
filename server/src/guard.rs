@@ -21,8 +21,8 @@
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
-use nfrp_common::config::ServerConfig;
-use nfrp_common::security::{
+use frpx_common::config::ServerConfig;
+use frpx_common::security::{
     AclConfig, AuthProvider, CompiledAcl, CompiledRbac, OidcUnavailableState, Role,
     ServerAuthConfig,
 };
@@ -317,7 +317,7 @@ impl SecurityContext {
         run_id: &str,
     ) -> anyhow::Result<(
         String,
-        Option<nfrp_common::auth::oidc::PendingSubjectBinding>,
+        Option<frpx_common::auth::oidc::PendingSubjectBinding>,
     )> {
         let auth = self.auth();
         auth.verify_login_pending(cred, ts, run_id, self.max_clock_skew_secs)
@@ -341,10 +341,10 @@ impl SecurityContext {
     ///   1. 工作连接那处**已经改成调用 `verify_login`**，本函数目前只作为
     ///      纵深防御与测试入口保留；
     ///   2. 新增的 `visitor` / `p2p` 两处走
-    ///      [`nfrp_common::security::verify_shared_secret_proof`]，
+    ///      [`frpx_common::security::verify_shared_secret_proof`]，
     ///      那里的新鲜性校验是**嵌在函数体里**的，不是可选项。
     pub fn check_freshness(&self, ts: i64, what: &str) -> anyhow::Result<()> {
-        nfrp_common::security::check_freshness(ts, self.max_clock_skew_secs, what)
+        frpx_common::security::check_freshness(ts, self.max_clock_skew_secs, what)
     }
 
     /// ② 心跳 / 工作连接的后续复核。判据与登录一致，走同一份当前校验器。
@@ -374,14 +374,14 @@ impl SecurityContext {
     pub fn forget_session_if(
         &self,
         run_id: &str,
-        generation: nfrp_common::auth::oidc::SubjectGeneration,
+        generation: frpx_common::auth::oidc::SubjectGeneration,
     ) {
         let auth = self.auth();
         auth.forget_session_if(run_id, generation);
     }
 
     /// 当前认证方式（决定心跳/工作连接要不要复核）。
-    pub fn auth_method(&self) -> nfrp_common::security::AuthMethod {
+    pub fn auth_method(&self) -> frpx_common::security::AuthMethod {
         self.auth().method()
     }
 
@@ -417,7 +417,7 @@ pub type AclSource = AclConfig;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::security::{AuditConfig, RoleConfig};
+    use frpx_common::security::{AuditConfig, RoleConfig};
 
     fn cfg_with<F: FnOnce(&mut ServerConfig)>(f: F) -> ServerConfig {
         let mut c = ServerConfig::default();
@@ -437,8 +437,8 @@ mod tests {
         // 会“登录成功但控制通道密钥不一致”）。
         //
         // 时间戳要用**当前时间** —— `verify_login` 自带新鲜性校验。
-        let ts = nfrp_common::util::now_unix_secs() as i64;
-        let empty_key = nfrp_common::frp::msg::auth_key("", ts);
+        let ts = frpx_common::util::now_unix_secs() as i64;
+        let empty_key = frpx_common::frp::msg::auth_key("", ts);
         assert!(ctx.verify_login(&empty_key, ts, "run-x").is_ok());
         assert!(ctx.verify_login("随便", ts, "run-x").is_err());
         // 任何人都拿到全权
@@ -506,15 +506,15 @@ mod tests {
         // 用**当前时间**（原先写死 1700000000 = 2023-11-14）。
         //   `verify_login` 现在自带新鲜性校验，写死的时间戳会被窗口拦下，
         //   于是这条测试会"因为过期而失败"而不是"因为凭证对而通过"。
-        let ts = nfrp_common::util::now_unix_secs() as i64;
-        let good = nfrp_common::frp::msg::auth_key("s3cret", ts);
+        let ts = frpx_common::util::now_unix_secs() as i64;
+        let good = frpx_common::frp::msg::auth_key("s3cret", ts);
         assert!(ctx.verify_login(&good, ts, "run-1").is_ok());
         assert!(ctx.verify_login("wrong", ts, "run-1").is_err());
 
         // **同一个正确凭证、换成过期的时间戳必须被拒**。
         //   这是漏洞的核心：原先"凭证对"就放行，不看有多旧。
         let stale_ts = ts - 365 * 24 * 3600; // 一年前
-        let stale_good = nfrp_common::frp::msg::auth_key("s3cret", stale_ts);
+        let stale_good = frpx_common::frp::msg::auth_key("s3cret", stale_ts);
         assert!(
             ctx.verify_login(&stale_good, stale_ts, "run-1").is_err(),
             "一年前的正确凭证必须被拒（否则就是无限期重放）"
@@ -531,8 +531,8 @@ mod tests {
     fn oidc_未就绪时拒绝登录而不是放行() {
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
-                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                method: frpx_common::security::AuthMethod::Oidc,
+                oidc: frpx_common::auth::oidc::ServerOidcConfig {
                     issuer: "https://idp.example.com".into(),
                     ..Default::default()
                 },
@@ -548,13 +548,13 @@ mod tests {
         let e = ctx
             .verify_login(
                 "any.token.here",
-                nfrp_common::util::now_unix_secs() as i64,
+                frpx_common::util::now_unix_secs() as i64,
                 "run-a",
             )
             .unwrap_err()
             .to_string();
         assert!(e.contains("OIDC"), "{e}");
-        assert!(ctx.auth_method() == nfrp_common::security::AuthMethod::Oidc);
+        assert!(ctx.auth_method() == frpx_common::security::AuthMethod::Oidc);
     }
 
     /// 回归（Round 5）：OIDC + 配置 `auth.token` 时，即使 JWKS 尚未拉取
@@ -564,9 +564,9 @@ mod tests {
     fn oidc_未就绪时仍保留配置_token_作控制密钥() {
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
+                method: frpx_common::security::AuthMethod::Oidc,
                 token: "configured-control-token".into(),
-                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                oidc: frpx_common::auth::oidc::ServerOidcConfig {
                     issuer: "https://idp.example.com".into(),
                     ..Default::default()
                 },
@@ -592,8 +592,8 @@ mod tests {
     fn 认证槽可写回_否则_oidc_永久不可用() {
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
-                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                method: frpx_common::security::AuthMethod::Oidc,
+                oidc: frpx_common::auth::oidc::ServerOidcConfig {
                     issuer: "https://idp.example.com".into(),
                     ..Default::default()
                 },
@@ -617,7 +617,7 @@ mod tests {
             "回填后槽位必须是 Oidc，否则 oidc 模式永远登不上"
         );
         // 认证方式不变（仍走 OIDC 路径）
-        assert_eq!(ctx.auth_method(), nfrp_common::security::AuthMethod::Oidc);
+        assert_eq!(ctx.auth_method(), frpx_common::security::AuthMethod::Oidc);
     }
 
     /// 刷新是幂等的：已经是可用状态时不应重复拉取（也不能把状态改坏）。
@@ -625,8 +625,8 @@ mod tests {
     async fn oidc_已就绪时刷新是空操作() {
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
-                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                method: frpx_common::security::AuthMethod::Oidc,
+                oidc: frpx_common::auth::oidc::ServerOidcConfig {
                     issuer: "https://idp.example.com".into(),
                     ..Default::default()
                 },
@@ -650,14 +650,14 @@ mod tests {
         });
         let ctx = SecurityContext::from_config(&c).unwrap();
         ctx.refresh_oidc().await.unwrap();
-        assert_eq!(ctx.auth_method(), nfrp_common::security::AuthMethod::Token);
+        assert_eq!(ctx.auth_method(), frpx_common::security::AuthMethod::Token);
     }
 
     #[test]
     fn oidc_配置缺_issuer_时构造就失败() {
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
+                method: frpx_common::security::AuthMethod::Oidc,
                 ..Default::default()
             };
         });
@@ -806,8 +806,8 @@ mod tests {
         let idp = SlowOidcMock::start(false).await;
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
-                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                method: frpx_common::security::AuthMethod::Oidc,
+                oidc: frpx_common::auth::oidc::ServerOidcConfig {
                     issuer: idp.issuer(),
                     allow_insecure_issuer: true,
                     ..Default::default()
@@ -882,8 +882,8 @@ mod tests {
         let idp = SlowOidcMock::start(true).await;
         let c = cfg_with(|c| {
             c.auth = ServerAuthConfig {
-                method: nfrp_common::security::AuthMethod::Oidc,
-                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                method: frpx_common::security::AuthMethod::Oidc,
+                oidc: frpx_common::auth::oidc::ServerOidcConfig {
                     issuer: idp.issuer(),
                     allow_insecure_issuer: true,
                     ..Default::default()

@@ -32,7 +32,7 @@
 //! 指标计数只是原子量。`listen` 的 accept 分支先释放 `Registry` 相关读锁，
 //! 再由协议处理函数获取 `VhostTable` 锁。
 //!
-//! 不变量：`nfrp_server::vhost::{VhostKind, VhostRoute, VhostTable, VhostOpts,
+//! 不变量：`frpx_server::vhost::{VhostKind, VhostRoute, VhostTable, VhostOpts,
 //! bind, run_vhost}` 是外部唯一依赖的公开路径；子模块之间只放宽到
 //! `pub(super)` / `pub(crate)`，不新增 `pub` 项。
 

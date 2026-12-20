@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use nfrp_common::{
+use frpx_common::{
     config::{ClientConfig, ProxyConfig},
     frp::{
         conn::{self, FrpConn},
@@ -88,7 +88,7 @@ impl Drop for P2PTunnelSessionGuard {
 /// ## 怎么才不会再搞错
 ///
 /// 别读日志猜，**抓包**：用 [`server/examples/dump_frpc.rs`] 当假 frps
-/// （`cargo run -p nfrp-server --example dump_frpc -- 17777`），把官方 frpc 的
+/// （`cargo run -p frpx-server --example dump_frpc -- 17777`），把官方 frpc 的
 /// `serverAddr` 指过去，它会把你收到的每个消息原样打成 JSON，`proxy_name`
 /// 带不带前缀一眼就能看清。
 ///
@@ -140,11 +140,11 @@ pub(crate) fn resolve_uploaded_proxy(
 /// 其中一边漏掉（这个坑在 `security.rs` 的注释里专门标过）。
 pub(crate) async fn current_credential(
     cfg: &ClientConfig,
-    token_source: &Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
-) -> Result<nfrp_common::security::Credential> {
+    token_source: &Option<Arc<frpx_common::auth::oidc::TokenSource>>,
+) -> Result<frpx_common::security::Credential> {
     let control_token = cfg.effective_token().to_string();
     Ok(match token_source {
-        Some(src) => nfrp_common::security::Credential::Oidc {
+        Some(src) => frpx_common::security::Credential::Oidc {
             access_token: src
                 .token()
                 .await
@@ -153,7 +153,7 @@ pub(crate) async fn current_credential(
             // 绝不能把 access token 混进控制通道密钥里。
             token: control_token,
         },
-        None => nfrp_common::security::Credential::Token(control_token),
+        None => frpx_common::security::Credential::Token(control_token),
     })
 }
 
@@ -194,7 +194,7 @@ pub(crate) struct SessionDeps {
     pub(crate) session_tx: tokio::sync::watch::Sender<Option<Arc<ClientSession>>>,
     pub(crate) health: Arc<health::Monitor>,
     pub(crate) logged_in_once: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) token_source: Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
+    pub(crate) token_source: Option<Arc<frpx_common::auth::oidc::TokenSource>>,
     pub(crate) store: Arc<store::Store>,
     pub(crate) proxies: registry::ProxyTable,
     pub(crate) hub: Option<Arc<web::Hub>>,
@@ -209,7 +209,7 @@ pub(crate) struct SessionDeps {
 ///
 /// 只处理**服务端主动下发**的那几类；不认识的整帧忽略（前向兼容）。
 async fn handle_nlink_frame(
-    frame: &nfrp_common::nlink::Frame,
+    frame: &frpx_common::nlink::Frame,
     nlink: &nlink::ClientNLink,
     link: &Arc<ServerLink>,
     run_id: &Arc<String>,
@@ -217,7 +217,7 @@ async fn handle_nlink_frame(
     health: &Arc<health::Monitor>,
     p2p_route: &Option<Arc<p2p::P2PRoute>>,
 ) -> bool {
-    use nfrp_common::nlink::frame::{
+    use frpx_common::nlink::frame::{
         FrameKind, TAG_CODE, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_RESUME_TOKEN,
         TAG_SESSION,
     };
@@ -242,7 +242,7 @@ async fn handle_nlink_frame(
             // （令牌绑定的也是新 id）。未换发时回传值与原 id 相同，幂等。
             if let Some(raw) = frame.tlvs.get(TAG_SESSION) {
                 if let Ok(bytes) = <[u8; 16]>::try_from(raw) {
-                    let sid = nfrp_common::nlink::session::ConnectionId::from_bytes(bytes);
+                    let sid = frpx_common::nlink::session::ConnectionId::from_bytes(bytes);
                     if nlink.session() != sid {
                         debug!("服务端换发了新的 NLink session id，已同步到本地状态");
                     }
@@ -373,14 +373,14 @@ async fn handshake_once(
     with_preamble: bool,
     previous_run_id: Option<&str>,
     preamble_sent: &std::sync::atomic::AtomicBool,
-) -> Result<(FrpConn, String, bool, msg::NfrpCaps, Option<String>)> {
+) -> Result<(FrpConn, String, bool, msg::FrpxCaps, Option<String>)> {
     let stream = link.connect().await?;
     // 私有能力只是**声明支持**，真正开不开看服务端回显 ——
     // 连官方 frps / 第三方 frps 时对方不会回显，行为与不开完全一致。
-    let declared = msg::NfrpCaps {
+    let declared = msg::FrpxCaps {
         udp_binary: cfg.private_caps,
         // v1 大报文上限只在 v1 声明：v2 有自己的 64 KiB 帧上限，不参与协商。
-        udp_large: cfg.private_caps && link.wire == nfrp_common::frp::WireVersion::V1,
+        udp_large: cfg.private_caps && link.wire == frpx_common::frp::WireVersion::V1,
         server_cmd: cfg.private_caps,
         // **无条件**声明"我的工作连接会带凭证"。
         //
@@ -487,7 +487,7 @@ pub(crate) struct MatchedNewProxyResp {
 ///
 /// 三个关联层次：
 /// 1. **request_id**：客户端在 `NewProxy.request_id` 里带一个本次控制连接内
-///    唯一的 ID，NFRP 服务端原样回显到 `NewProxyResp.request_id`。这是最可靠
+///    唯一的 ID，FrpX 服务端原样回显到 `NewProxyResp.request_id`。这是最可靠
 ///    的关联，插件改名 / 失败回执省略 `proxy_name` 都不受影响；
 /// 2. **回显名**：旧服务端（或官方 frps）不回显 request_id 时，按回显名找同名
 ///    的最早在途尝试；
@@ -532,7 +532,7 @@ impl ProxyAttempts {
 
     /// 尝试 ID 对应的线上 `request_id`（写入 `NewProxy.request_id`）。
     pub(crate) fn request_id_for(id: u64) -> String {
-        format!("nfrp-{id}")
+        format!("frpx-{id}")
     }
 
     /// `ServerCmd(add_proxy)` 成功替换同名代理：该名字此前发出的尝试全部
@@ -672,10 +672,10 @@ impl ProxyAttempts {
 pub(crate) fn stamp_request_id(conn: &FrpConn, msg: &mut NewProxy, id: u64) {
     msg.request_id = ProxyAttempts::request_id_for(id);
     let limit = match conn.version() {
-        nfrp_common::frp::WireVersion::V2 => {
-            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD.saturating_sub(2)
+        frpx_common::frp::WireVersion::V2 => {
+            frpx_common::frp::wire::MAX_FRAME_PAYLOAD.saturating_sub(2)
         }
-        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+        frpx_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
     };
     let fits = FrpMessage::NewProxy(msg.clone())
         .encode_body()
@@ -769,7 +769,7 @@ fn resume_commit_names(
 /// 官方 frpc 的展示口径：`NewProxyResp.remote_addr` 在 wire 上对 tcp / udp 只有
 /// `:<port>`（官方 frps v0.72.1），展示时再拼上 `serverAddr`；http / https /
 /// tcpmux 官方已经是完整 `host:port`（80/443 时为裸域名），stcp / xtcp / sudp
-/// 为空。这里仅当 remote_addr 以 `:` 开头时才拼接，兼容旧版 NFRP 服务端返回的
+/// 为空。这里仅当 remote_addr 以 `:` 开头时才拼接，兼容旧版 FrpX 服务端返回的
 /// `host:port` / `host:port/udp`，避免升级不同步时显示成 `127.0.0.1127.0.0.1:...`。
 pub(crate) fn display_remote_addr(
     server_addr: &str,
@@ -1167,7 +1167,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         .await
         {
             Ok(v) => Ok(v),
-            // 自动回退：对端不认 preamble 时（官方 frps 会把 `NFRPLNK1` 当成
+            // 自动回退：对端不认 preamble 时（官方 frps 会把 `FRPXLNK1` 当成
             //   v1 消息头直接报错），立刻用标准模式重连一次。用户只会在日志里
             //   看到一行 warn，隧道照常工作。
             //
@@ -1227,12 +1227,12 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // `{sub}.{name}` 当成"已删除代理"。
     //
     // 三种服务端回执：
-    // * **当前 NFRP**：回显 `user`（OIDC 是 sub），按回显更新；
-    // * **旧版 NFRP**：没回显 `user`，但回显了 `_nfrp` 能力（如 work_conn_cred）
+    // * **当前 FrpX**：回显 `user`（OIDC 是 sub），按回显更新；
+    // * **旧版 FrpX**：没回显 `user`，但回显了 `_frpx` 能力（如 work_conn_cred）
     //   —— 它仍按 `{sub}.` 命名空间处理，保留启动时预读的 sub；
-    // * **官方 frps**：既没有 `user` 也没有 `_nfrp`。官方 frpc 只按自己配置的
+    // * **官方 frps**：既没有 `user` 也没有 `_frpx`。官方 frpc 只按自己配置的
     //   顶层 user 拼/剥线上名（常为空 ⇒ `echo`），且不认 `LoginResp.user`。
-    //   这里必须清掉预读的 sub、回退配置 `user`，否则连官方 frps 时 NFRP 会
+    //   这里必须清掉预读的 sub、回退配置 `user`，否则连官方 frps 时 FrpX 会
     //   注册 `{sub}.echo`，与官方 frpc / visitor 的 `echo` 对不上（OS-NC 的
     //   stcp / xtcp 访客等混用场景会找不到隧道）。
     if let Some(user) = effective_user {
@@ -1381,7 +1381,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             continue;
         }
         // 官方语义：`[transport].useEncryption` 是**客户端级**开关，作用于所有代理。
-        // 代理级字段是 NFRP 的扩展（允许单条代理单独开），两者取或。
+        // 代理级字段是 FrpX 的扩展（允许单条代理单独开），两者取或。
         // 服务端就是按这个字段决定要不要解密/解压的，漏传会导致"客户端加密、
         // 服务端明文透传"—— 用户看到的是能连上但数据全乱。
         let mut msg = effective_new_proxy(p, &cfg);
@@ -1503,9 +1503,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         };
         reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
         let msg = match event {
-            nfrp_common::frp::conn::ConnEvent::Msg(m) => Some(*m),
-            nfrp_common::frp::conn::ConnEvent::Closed => None,
-            nfrp_common::frp::conn::ConnEvent::NLink(f) => {
+            frpx_common::frp::conn::ConnEvent::Msg(m) => Some(*m),
+            frpx_common::frp::conn::ConnEvent::Closed => None,
+            frpx_common::frp::conn::ConnEvent::NLink(f) => {
                 // 注册窗口期内就可能收到身份令牌 / 续传回执，必须立刻处理：
                 // 令牌丢了会导致之后每一条工作连接都被服务端拒绝。
                 resumed |=
@@ -1675,14 +1675,14 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         && nlink
             .features
             .active()
-            .contains(nfrp_common::nlink::CAP_RESUME)
+            .contains(frpx_common::nlink::CAP_RESUME)
         && conn
             .nlink()
-            .is_some_and(|st| st.caps.contains(nfrp_common::nlink::CAP_RESUME))
+            .is_some_and(|st| st.caps.contains(frpx_common::nlink::CAP_RESUME))
     {
         let names = resume_commit_names(&proxies, &registered, &health, &cfg.wire_user());
         let peer_caps = conn.nlink().map(|st| st.caps).unwrap_or_default();
-        let plan = nfrp_common::nlink::frame::encode_resume_commit_for_peer(&names, peer_caps);
+        let plan = frpx_common::nlink::frame::encode_resume_commit_for_peer(&names, peer_caps);
         if !plan.skipped.is_empty() {
             warn!(
                 skipped = plan.skipped.len(),
@@ -1732,7 +1732,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     loop {
         tokio::select! {
             Some(ip) = async { reports.as_mut()?.recv().await }, if reports.is_some() => {
-                conn.send_msg(&FrpMessage::ServerCmdResp(nfrp_common::frp::msg::ServerCmdResp {
+                conn.send_msg(&FrpMessage::ServerCmdResp(frpx_common::frp::msg::ServerCmdResp {
                     op: "frpx.ban.v1".into(),
                     id: crate::reports::signed(&run_id,ip),
                     ..Default::default()
@@ -1740,8 +1740,8 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             }
             event = conn.recv_event() => {
                 let msg = match event? {
-                    nfrp_common::frp::conn::ConnEvent::Msg(m) => *m,
-                    nfrp_common::frp::conn::ConnEvent::Closed => {
+                    frpx_common::frp::conn::ConnEvent::Msg(m) => *m,
+                    frpx_common::frp::conn::ConnEvent::Closed => {
                         info!("服务端关闭了控制连接");
                         // 控制连接没了：还在等的打洞请求必须立刻失败，
                         // 否则 visitor 会干等到超时才回退中继
@@ -1750,7 +1750,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         }
                         break;
                     }
-                    nfrp_common::frp::conn::ConnEvent::NLink(f) => {
+                    frpx_common::frp::conn::ConnEvent::NLink(f) => {
                         let _ = handle_nlink_frame(
                             &f, &nlink, &link, &run_id, &proxies, &health, &p2p_route,
                         )
@@ -1929,8 +1929,8 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::config::ProxyConfig;
-    use nfrp_common::frp::WireVersion;
+    use frpx_common::config::ProxyConfig;
+    use frpx_common::frp::WireVersion;
 
     use crate::tests::full_tcp_config;
 
@@ -2059,7 +2059,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn nat_hole_resp_during_registration_reaches_waiter() {
-        let mut cfg = nfrp_common::config::ClientConfig::default();
+        let mut cfg = frpx_common::config::ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
         cfg.p2p_enable = true;
         cfg.p2p_port = Some(12345);
@@ -2127,13 +2127,13 @@ mod tests {
     /// 官方 frps 登录后马上就向客户端要一条工作连接放进自己的池子（早于
     /// `NewProxyResp`）。如果这条连接随后被 xtcp 的 `NatHoleSid` 选中，而它
     /// 在生成时 `p2p_route == None`，客户端会把它当成普通中继：把 SID 帧写进
-    /// 内网服务，也永远不会回 `NatHoleClient`。官方 frps + NFRP provider 的
+    /// 内网服务，也永远不会回 `NatHoleClient`。官方 frps + FrpX provider 的
     /// `ONN` 混合互操作实测 3/3 卡死（10 秒超时，随后回退中继失败）。
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn req_work_conn_during_registration_keeps_p2p_route_for_nathole() {
-        use nfrp_common::frp::conn::{ConnEvent, FrpConn};
-        use nfrp_common::frp::msg::{NatHoleSid, StartWorkConn};
+        use frpx_common::frp::conn::{ConnEvent, FrpConn};
+        use frpx_common::frp::msg::{NatHoleSid, StartWorkConn};
         use tokio::net::{TcpListener, UdpSocket};
 
         const SID: &str = "r29-registration-nathole-sid";
@@ -2331,9 +2331,9 @@ mod tests {
         run_id: &str,
         resume_ok: bool,
         restored: &[&str],
-    ) -> (FrpConn, nfrp_common::frp::mux::MuxAcceptor) {
+    ) -> (FrpConn, frpx_common::frp::mux::MuxAcceptor) {
         let (stream, _) = listener.accept().await.expect("假服务端 accept");
-        let mut acc = nfrp_common::frp::mux::serve(Box::pin(stream), None);
+        let mut acc = frpx_common::frp::mux::serve(Box::pin(stream), None);
         let ctrl = acc.accept().await.expect("应收到 yamux 控制流");
         let conn = control_handshake_with_nlink(ctrl, run_id, resume_ok, restored).await;
         (conn, acc)
@@ -2341,23 +2341,23 @@ mod tests {
 
     /// 在任意已建立的流（裸 TCP / yamux 流）上完成假服务端握手并回 ResumeResp。
     async fn control_handshake_with_nlink(
-        stream: nfrp_common::frp::stream::BoxStream,
+        stream: frpx_common::frp::stream::BoxStream,
         run_id: &str,
         resume_ok: bool,
         restored: &[&str],
     ) -> FrpConn {
-        use nfrp_common::frp::conn::ServerAccept;
-        use nfrp_common::nlink::frame::{Frame, FrameKind, TAG_DETAIL, TAG_OK};
+        use frpx_common::frp::conn::ServerAccept;
+        use frpx_common::nlink::frame::{Frame, FrameKind, TAG_DETAIL, TAG_OK};
 
         let accepted = conn::server_handshake_authz_ext(
             stream,
-            &nfrp_common::security::AuthProvider::Token(String::new()),
+            &frpx_common::security::AuthProvider::Token(String::new()),
             run_id,
-            |_| Ok(nfrp_common::security::Role::unrestricted()),
+            |_| Ok(frpx_common::security::Role::unrestricted()),
             0,
             None,
             None,
-            Some(nfrp_common::nlink::compiled_caps().bits()),
+            Some(frpx_common::nlink::compiled_caps().bits()),
         )
         .await
         .expect("假服务端握手");
@@ -2474,7 +2474,7 @@ mod tests {
             while let Ok(Some(m)) = conn.recv_msg().await {
                 if let FrpMessage::NewProxy(np) = &m {
                     conn.send_msg(&FrpMessage::NewProxyResp(
-                        nfrp_common::frp::msg::NewProxyResp {
+                        frpx_common::frp::msg::NewProxyResp {
                             proxy_name: np.proxy_name.clone(),
                             remote_addr: "127.0.0.1:6200".into(),
                             error: String::new(),
@@ -2620,8 +2620,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn resume_after_unhealthy_member_is_omitted_from_commit_and_closed() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2643,7 +2643,7 @@ mod tests {
                         let m = *m;
                         if let FrpMessage::NewProxy(np) = &m {
                             conn.send_msg(&FrpMessage::NewProxyResp(
-                                nfrp_common::frp::msg::NewProxyResp {
+                                frpx_common::frp::msg::NewProxyResp {
                                     proxy_name: np.proxy_name.clone(),
                                     remote_addr: "127.0.0.1:6200".into(),
                                     error: String::new(),
@@ -2784,9 +2784,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn resume_commit_includes_panel_added_proxy_during_registration_window() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2838,7 +2838,7 @@ mod tests {
                                 // 客户端已确认收下新增代理；此时才完成初始代理注册，
                                 // 让注册窗口在"面板代理已存在"之后结束。
                                 conn.send_msg(&FrpMessage::NewProxyResp(
-                                    nfrp_common::frp::msg::NewProxyResp {
+                                    frpx_common::frp::msg::NewProxyResp {
                                         proxy_name: "alice.initial".into(),
                                         remote_addr: "127.0.0.1:6200".into(),
                                         error: String::new(),
@@ -2959,9 +2959,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn resume_commit_keeps_shadowed_config_proxy_after_dynamic_remove() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3168,9 +3168,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn resume_window_panel_add_replacing_unhealthy_dynamic_proxy_is_committed() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3374,8 +3374,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn late_new_proxy_resp_after_panel_remove_closes_zombie_proxy() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3540,9 +3540,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn panel_added_proxy_gets_no_spurious_new_proxy_on_unrelated_health_flip() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::FrameKind;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::FrameKind;
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3739,9 +3739,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn stale_probe_tick_after_panel_replace_keeps_proxy_in_resume_commit() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4039,7 +4039,7 @@ mod tests {
         let m = a.match_response(
             &NewProxyResp {
                 proxy_name: "alice.other".into(),
-                request_id: "nfrp-999".into(),
+                request_id: "frpx-999".into(),
                 error: "late".into(),
                 ..Default::default()
             },
@@ -4124,9 +4124,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn stale_new_proxy_resp_error_after_panel_replace_keeps_proxy_in_resume_commit() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4334,8 +4334,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round18_initial_registration_of_ten_60kb_names_does_not_deadlock() {
-        use nfrp_common::config::Protocol;
-        use nfrp_common::frp::conn::ConnEvent;
+        use frpx_common::config::Protocol;
+        use frpx_common::frp::conn::ConnEvent;
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4440,8 +4440,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round18_rollback_restore_keeps_old_local_config_and_sends_no_close_proxy() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4598,8 +4598,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round18_late_rollback_of_failed_add_keeps_later_successful_add() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4762,8 +4762,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round18_dashboard_add_response_carries_client_level_transport_flags() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4866,7 +4866,7 @@ mod tests {
     /// 流控窗口；这样对端只要不读控制流，写就一定会真正停滞。
     #[allow(clippy::field_reassign_with_default)]
     fn long_name_registration_cfg(port: u16, count: usize) -> Arc<ClientConfig> {
-        use nfrp_common::config::Protocol;
+        use frpx_common::config::Protocol;
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
@@ -4988,8 +4988,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round19_slow_registration_write_progress_resets_reply_deadline() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::NewProxyResp;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::NewProxyResp;
 
         const PROXIES: usize = 64;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5061,15 +5061,15 @@ mod tests {
     /// 排不空，30 s 后报「写注册请求超时」。修复后读侧在写背压时仍会读，
     /// 两个方向都能继续推进。
     async fn ws_long_name_registration_completes(proxies: usize) {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::NewProxyResp;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::NewProxyResp;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
         let server = tokio::spawn(async move {
             let (raw, _) = listener.accept().await.expect("假服务端 accept");
-            let ws = nfrp_common::ws::accept(raw)
+            let ws = frpx_common::ws::accept(raw)
                 .await
                 .expect("假服务端 WS 升级");
             let mut conn =
@@ -5149,7 +5149,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round19_oversized_initial_new_proxy_is_rejected_locally() {
-        use nfrp_common::config::Protocol;
+        use frpx_common::config::Protocol;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5213,7 +5213,7 @@ mod tests {
     // Round 21（auth-oidc）：OIDC token 获取有自己的预算，不共享登录死线
     // -----------------------------------------------------------------------
 
-    use nfrp_common::auth::oidc::{ClientOidcConfig, TokenSource};
+    use frpx_common::auth::oidc::{ClientOidcConfig, TokenSource};
 
     const SLOW_IDP_TOKEN: &str = "slow-idp-access-token";
     const SLOW_IDP_BODY: &str =
@@ -5330,7 +5330,7 @@ mod tests {
     ///
     /// NLink 的 `install()` 是进程级 OnceLock：同进程其它测试可能已用
     /// `nlink.enable = true` 初始化过它，于是客户端在 Login 之前可能先发
-    /// 36 字节 preamble。两种形态都接受：有 `NFRPLNK1` 魔术字就跳过
+    /// 36 字节 preamble。两种形态都接受：有 `FRPXLNK1` 魔术字就跳过
     /// preamble，再读 v1 Login；没有就直接把这 8 字节当帧头。
     async fn read_oidc_login<S>(socket: &mut S) -> Option<SeenOidcLogin>
     where
@@ -5342,8 +5342,8 @@ mod tests {
         if socket.read_exact(&mut first).await.is_err() {
             return None;
         }
-        if first == nfrp_common::nlink::MAGIC {
-            let fixed_rest = nfrp_common::nlink::frame::PREAMBLE_FIXED - first.len();
+        if first == frpx_common::nlink::MAGIC {
+            let fixed_rest = frpx_common::nlink::frame::PREAMBLE_FIXED - first.len();
             let mut rest = vec![0u8; fixed_rest];
             if socket.read_exact(&mut rest).await.is_err() {
                 return None;
@@ -5364,7 +5364,7 @@ mod tests {
         }
         assert_eq!(
             head[0],
-            nfrp_common::frp::v1::TYPE_LOGIN,
+            frpx_common::frp::v1::TYPE_LOGIN,
             "OIDC 登录首帧必须是明文 Login"
         );
         let len = i64::from_be_bytes(head[1..9].try_into().unwrap());
@@ -5385,9 +5385,9 @@ mod tests {
         })
     }
 
-    /// 假服务端回一条成功的 LoginResp（含 NLink ack）；`nfrp` 模拟 NFRP 服务端
-    /// 回显的 `_nfrp` 能力（官方 frps 为 `None`）。
-    async fn send_oidc_login_resp<S>(socket: &mut S, nfrp: Option<nfrp_common::frp::msg::NfrpCaps>)
+    /// 假服务端回一条成功的 LoginResp（含 NLink ack）；`frpx` 模拟 FrpX 服务端
+    /// 回显的 `_frpx` 能力（官方 frps 为 `None`）。
+    async fn send_oidc_login_resp<S>(socket: &mut S, frpx: Option<frpx_common::frp::msg::FrpxCaps>)
     where
         S: tokio::io::AsyncWrite + Unpin,
     {
@@ -5395,21 +5395,21 @@ mod tests {
         // 回显 NLink ack：否则客户端会把“服务端没回显”当成对端不支持
         // 而调用 `mark_fallback()`，改掉进程级 OnceLock 的全局状态，
         // 影响同进程并行运行的其它 NLink 用例。
-        let resp = nfrp_common::frp::msg::LoginResp {
-            version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
+        let resp = frpx_common::frp::msg::LoginResp {
+            version: frpx_common::frp::FRP_WIRE_VERSION.to_string(),
             run_id: "run-oidc-slow-idp".to_string(),
-            nfrp,
+            frpx,
             #[cfg(feature = "nlink")]
-            nlink: Some(nfrp_common::nlink::LoginAck {
-                version: nfrp_common::nlink::PROTOCOL_VERSION,
-                caps: nfrp_common::nlink::compiled_caps().bits(),
+            nlink: Some(frpx_common::nlink::LoginAck {
+                version: frpx_common::nlink::PROTOCOL_VERSION,
+                caps: frpx_common::nlink::compiled_caps().bits(),
                 trace_id: String::new(),
                 session: String::new(),
             }),
             ..Default::default()
         };
         let body = serde_json::to_vec(&resp).expect("序列化 LoginResp");
-        let frame = nfrp_common::frp::v1::encode_msg(nfrp_common::frp::v1::TYPE_LOGIN_RESP, &body);
+        let frame = frpx_common::frp::v1::encode_msg(frpx_common::frp::v1::TYPE_LOGIN_RESP, &body);
         let _ = socket.write_all(&frame).await;
         let _ = socket.flush().await;
     }
@@ -5419,13 +5419,13 @@ mod tests {
     async fn spawn_oidc_login_server(
         reply_login: bool,
     ) -> (u16, tokio::sync::oneshot::Receiver<SeenOidcLogin>) {
-        spawn_oidc_login_server_with_nfrp(reply_login, None).await
+        spawn_oidc_login_server_with_frpx(reply_login, None).await
     }
 
-    /// 同 [`spawn_oidc_login_server`]，但可指定 LoginResp 里回显的 `_nfrp` 能力。
-    async fn spawn_oidc_login_server_with_nfrp(
+    /// 同 [`spawn_oidc_login_server`]，但可指定 LoginResp 里回显的 `_frpx` 能力。
+    async fn spawn_oidc_login_server_with_frpx(
         reply_login: bool,
-        nfrp: Option<nfrp_common::frp::msg::NfrpCaps>,
+        frpx: Option<frpx_common::frp::msg::FrpxCaps>,
     ) -> (u16, tokio::sync::oneshot::Receiver<SeenOidcLogin>) {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5440,7 +5440,7 @@ mod tests {
             };
             let _ = tx.send(seen);
             if reply_login {
-                send_oidc_login_resp(&mut socket, nfrp).await;
+                send_oidc_login_resp(&mut socket, frpx).await;
             }
             // 保持连接直到客户端关闭（成功用例由测试 abort；超时用例由客户端 drop）。
             let mut tmp = [0u8; 1024];
@@ -5478,7 +5478,7 @@ mod tests {
             let Ok((socket, _)) = listener.accept().await else {
                 return;
             };
-            let mut acceptor = nfrp_common::frp::mux::serve(Box::pin(socket), None);
+            let mut acceptor = frpx_common::frp::mux::serve(Box::pin(socket), None);
             let gate_deadline = tokio::time::Instant::now() + prelogin_gate;
             let mut ctrl = match tokio::time::timeout_at(gate_deadline, acceptor.accept()).await {
                 Ok(Some(stream)) => {
@@ -5531,7 +5531,7 @@ mod tests {
         // 比默认 10 秒短得多：旧实现把 OIDC token 获取也塞进这 2 秒死线里，
         // 慢 IdP（3 秒）还没回 token 就被取消，根本发不出 Login。
         cfg.dial_server_timeout = 2;
-        cfg.auth.method = nfrp_common::security::AuthMethod::Oidc;
+        cfg.auth.method = frpx_common::security::AuthMethod::Oidc;
         cfg.auth.oidc = ClientOidcConfig {
             client_id: "slow-idp-client".into(),
             client_secret: "slow-idp-secret".into(),
@@ -5729,8 +5729,8 @@ mod tests {
     }
 
     /// Round 29（OS-NC 混用 wire-name）：官方 frps 既没有 `LoginResp.user` 也没有
-    /// `_nfrp` 回显；官方 frpc 只按配置的顶层 `user` 拼/剥线上名。客户端启动时
-    /// 从 OIDC token 预读的 sub 只适用于 NFRP 服务端的 `{sub}.` 命名空间 ——
+    /// `_frpx` 回显；官方 frpc 只按配置的顶层 `user` 拼/剥线上名。客户端启动时
+    /// 从 OIDC token 预读的 sub 只适用于 FrpX 服务端的 `{sub}.` 命名空间 ——
     /// 连官方 frps 时必须回退配置 user，否则 provider 注册 `{sub}.echo`、官方
     /// visitor 访问 `echo` 会找不到隧道（stcp/xtcp 互操作失败）。
     #[tokio::test]
@@ -5759,28 +5759,28 @@ mod tests {
         assert_eq!(
             cfg.wire_user(),
             "alice",
-            "官方 frps 不回显 user / _nfrp：线上名前缀必须回退配置 user（官方 frpc 语义），\
+            "官方 frps 不回显 user / _frpx：线上名前缀必须回退配置 user（官方 frpc 语义），\
              不能沿用预读 sub"
         );
         session.abort();
         let _ = session.await;
     }
 
-    /// 旧版 NFRP 服务端：没有 `LoginResp.user` 但回显了 `_nfrp` 能力 —— 它仍按
+    /// 旧版 FrpX 服务端：没有 `LoginResp.user` 但回显了 `_frpx` 能力 —— 它仍按
     /// `{sub}.` 命名空间处理，客户端必须保留预读的 sub（不能回退配置 user）。
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
-    async fn oidc_old_nfrp_server_without_user_echo_keeps_preread_sub() {
+    async fn oidc_old_frpx_server_without_user_echo_keeps_preread_sub() {
         let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
             status: 200,
             delay: Duration::ZERO,
         }])
         .await;
-        let caps = nfrp_common::frp::msg::NfrpCaps {
+        let caps = frpx_common::frp::msg::FrpxCaps {
             work_conn_cred: true,
             ..Default::default()
         };
-        let (port, login_rx) = spawn_oidc_login_server_with_nfrp(true, Some(caps)).await;
+        let (port, login_rx) = spawn_oidc_login_server_with_frpx(true, Some(caps)).await;
         let cfg = oidc_session_cfg(port, &idp_base);
         cfg.set_effective_user(Some("pre-read-sub".into()));
         let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
@@ -5788,16 +5788,16 @@ mod tests {
 
         let _login = tokio::time::timeout(Duration::from_secs(5), login_rx)
             .await
-            .expect("假旧版 NFRP 服务端应收到 Login")
+            .expect("假旧版 FrpX 服务端应收到 Login")
             .expect("假服务端记录通道");
         assert!(
             wait_logged_in(&logged_in_once, Duration::from_secs(3)).await,
-            "旧版 NFRP 风格 LoginResp 应能完成登录"
+            "旧版 FrpX 风格 LoginResp 应能完成登录"
         );
         assert_eq!(
             cfg.wire_user(),
             "pre-read-sub",
-            "回显了 _nfrp 的旧版 NFRP 服务端仍按 sub 命名空间：必须保留预读 sub"
+            "回显了 _frpx 的旧版 FrpX 服务端仍按 sub 命名空间：必须保留预读 sub"
         );
         session.abort();
         let _ = session.await;
@@ -5915,8 +5915,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round21_restored_rollback_reregisters_old_after_health_close() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6146,9 +6146,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn unnamed_new_proxy_resp_error_settles_registration_without_stalling() {
-        use nfrp_common::config::Protocol;
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::config::Protocol;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6293,9 +6293,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn plugin_renamed_new_proxy_resp_settles_and_tracks_wire_alias() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
-        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
+        use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6729,8 +6729,8 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn pong_error_ends_session_so_main_can_reconnect() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::Pong;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::Pong;
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6814,7 +6814,7 @@ mod tests {
     }
 
     /// 官方 frpc 展示口径：tcp/udp 的 wire `remote_addr` 是 `:<port>`，展示时
-    /// 拼 `serverAddr`；vhost 与 visitor 原样；旧 NFRP 服务端的 `host:port` /
+    /// 拼 `serverAddr`；vhost 与 visitor 原样；旧 FrpX 服务端的 `host:port` /
     /// `host:port/udp` 不再重复拼 host。
     #[test]
     fn display_remote_addr_matches_official_frpc_display() {

@@ -1,13 +1,13 @@
 # FrpX 公共库
 
-`nfrp-common` 提供客户端和服务端共用的配置解析、协议编解码、传输和访问控制功能。
+`frpx-common` 提供客户端和服务端共用的配置解析、协议编解码、传输和访问控制功能。
 
 ## 读取服务端配置
 
 使用 `parse_server_toml_with_strict` 解析 TOML 文本。第二个参数设为 `true` 时，遇到未知字段会返回错误。解析器支持 `bindPort` 和 `bind_port` 等不同写法。
 
 ```rust
-use nfrp_common::config::parse_server_toml_with_strict;
+use frpx_common::config::parse_server_toml_with_strict;
 
 let config = parse_server_toml_with_strict(
     r#"
@@ -40,8 +40,8 @@ assert!(config.honeypot_enabled);
 在仓库根目录执行以下命令。
 
 ```text
-cargo check --locked -p nfrp-common
-cargo test --locked -p nfrp-common --lib
+cargo check --locked -p frpx-common
+cargo test --locked -p frpx-common --lib
 ```
 
 [服务端](../server/README.md) · [客户端](../client/README.md) · [许可证](../LICENSE)

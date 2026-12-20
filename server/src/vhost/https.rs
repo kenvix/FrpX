@@ -17,7 +17,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{anyhow, Context, Result};
-use nfrp_common::frp::{
+use frpx_common::frp::{
     conn::FrpConn,
     msg::{FrpMessage, StartWorkConn},
 };
@@ -52,7 +52,7 @@ where
     // 读出 ClientHello（返回原始字节，之后要原样转发给内网服务）
     let (sni, hello_bytes) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        nfrp_common::frp::sni::sniff_client_hello(&mut visitor),
+        frpx_common::frp::sni::sniff_client_hello(&mut visitor),
     )
     .await
     .context("等待 TLS ClientHello 超时")?
@@ -63,7 +63,7 @@ where
     };
 
     let Some((route, _)) = table.lookup_match(&sni, "/", None, VhostKind::Https) else {
-        warn!(%peer, sni = %nfrp_common::util::LogSafe(&sni), "没有匹配的 https 代理");
+        warn!(%peer, sni = %frpx_common::util::LogSafe(&sni), "没有匹配的 https 代理");
         return Ok(());
     };
 
@@ -141,7 +141,7 @@ where
     registry.metrics().https_conns.inc();
     let _guard = ConnGuard::for_proxy(&registry, &route.proxy_name, route.kind.label());
 
-    debug!(%peer, sni = %nfrp_common::util::LogSafe(&sni), proxy = %route.proxy_name, "HTTPS 透传开始");
+    debug!(%peer, sni = %frpx_common::util::LogSafe(&sni), proxy = %route.proxy_name, "HTTPS 透传开始");
     let (stream, leftover) = work_conn.into_stream();
     if !leftover.is_empty() {
         // 极少见：StartWorkConn 之后客户端已经把响应写回来了
@@ -157,10 +157,10 @@ where
     upstream.write_all(&hello_bytes).await?;
     upstream.flush().await?;
     let mut visitor = visitor;
-    let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
+    let r = frpx_common::util::relay_between(&mut visitor, &mut upstream).await;
     record_bytes(&registry, &route.proxy_name, route.kind.label(), &r);
     if let Err(e) = r {
-        debug!(%peer, sni = %nfrp_common::util::LogSafe(&sni), "HTTPS 透传中断：{e}");
+        debug!(%peer, sni = %frpx_common::util::LogSafe(&sni), "HTTPS 透传中断：{e}");
     }
     Ok(())
 }
@@ -173,8 +173,8 @@ mod tests {
     use crate::pool::{dummy_client, ClientState};
     use crate::registry::ServerLimits;
     use crate::vhost::router::tests::{route_of, table_with};
-    use nfrp_common::config::HttpPluginConfig;
-    use nfrp_common::plugin::{PluginManager, OP_NEW_USER_CONN};
+    use frpx_common::config::HttpPluginConfig;
+    use frpx_common::plugin::{PluginManager, OP_NEW_USER_CONN};
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
@@ -371,7 +371,7 @@ mod tests {
         assert!(client
             .submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )))
             .is_none());
         let mut route = route_of(&client, "web", "a.example.com", &["/"]);
@@ -435,7 +435,7 @@ mod tests {
         assert!(client
             .submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )))
             .is_none());
         let mut route = route_of(&client, "web", "a.example.com", &["/"]);
@@ -561,7 +561,7 @@ mod tests {
         assert!(client
             .submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )))
             .is_none());
         let mut route = route_of(&client, "web", "a.example.com", &["/"]);

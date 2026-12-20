@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://api.github.com"
-DEFAULT_REPO = "kenvix/Rust-Frp"
+DEFAULT_REPO = "kenvix/FrpX"
 TOKEN_CANDIDATES = [
     ROOT.parent / "tmp" / "gh-token.txt",
     ROOT / "tmp" / "gh-token.txt",
@@ -55,7 +55,7 @@ def token() -> str | None:
 
 
 def api_get(url: str, tok: str | None, tries: int = 4) -> dict:
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "nfrp-dist-verify"}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "frpx-dist-verify"}
     if tok:
         headers["Authorization"] = "Bearer " + tok
     last: Exception | None = None
@@ -118,10 +118,9 @@ def compare(local_dir: Path, assets: list[dict], check_android: bool) -> int:
 
     if check_android:
         android_dir = local_dir.parent / "android"
-        ver = next((n for n in remote if n.startswith("nfrp-android-")), None)
-        if ver:
-            want_name = ver
-            current = [p.name for p in android_dir.glob("nfrp-android-v*.zip")]
+        if "frpx-android.zip" in remote:
+            want_name = "frpx-android.zip"
+            current = [p.name for p in android_dir.glob("frpx-android*.zip")] if android_dir.is_dir() else []
             extra = sorted(n for n in current if n != want_name)
             if want_name not in current:
                 rows.append(("缺失", want_name, "dist/android 里没有当前版本的安卓包"))

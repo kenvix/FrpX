@@ -1,6 +1,6 @@
 //! NLink v1 的端到端用例。
 //!
-//! 这些用例的名字**必须**与 `nfrp_common::nlink::policy::MATRIX` 里的
+//! 这些用例的名字**必须**与 `frpx_common::nlink::policy::MATRIX` 里的
 //! `e2e` 字段逐字一致 —— `scripts/nlink_matrix_check.py` 会逐行来这个文件里
 //! 找同名的 `#[tokio::test]`，找不到就判 CI 失败。所以"矩阵里写了、其实没测"
 //! 这件事没有藏身之处。
@@ -21,11 +21,11 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, ConnEvent, FrpConn},
-        msg::{FrpMessage, NewProxy, NfrpCaps},
+        msg::{FrpMessage, FrpxCaps, NewProxy},
         quic,
         stream::BoxStream,
         WireVersion,
@@ -48,7 +48,7 @@ use nfrp_common::{
     security::Credential,
     util,
 };
-use nfrp_server::{serve_on, Registry, ServerLimits};
+use frpx_server::{serve_on, Registry, ServerLimits};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -180,7 +180,7 @@ async fn login_with_preamble(
         user,
         &empty_metas(),
         0,
-        NfrpCaps::default(),
+        FrpxCaps::default(),
         pre,
     )
     .await?;
@@ -197,7 +197,7 @@ fn preamble(caps: &[&str]) -> Preamble {
 async fn register_proxy(
     conn: &mut FrpConn,
     proxy: NewProxy,
-) -> nfrp_common::frp::msg::NewProxyResp {
+) -> frpx_common::frp::msg::NewProxyResp {
     conn.send_msg(&FrpMessage::NewProxy(proxy))
         .await
         .expect("发送 NewProxy");
@@ -313,7 +313,7 @@ async fn serve_work_conn(
         &Credential::Token(TOKEN.to_string()),
         ts,
         identity,
-        nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
+        frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
     )
     .await?;
     let mut dst = TcpStream::connect(local).await?;
@@ -358,7 +358,7 @@ async fn nlink_quic_多路复用_同一条连接跑多条流() {
     start_server_on(cfg, port).await;
 
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (endpoint, connection) = quic::connect_with_alpn(&addr, None, nfrp_common::nlink::ALPN)
+    let (endpoint, connection) = quic::connect_with_alpn(&addr, None, frpx_common::nlink::ALPN)
         .await
         .expect("NLink QUIC 应当能连上");
 
@@ -378,7 +378,7 @@ async fn nlink_quic_多路复用_同一条连接跑多条流() {
             "quic-user",
             &empty_metas(),
             0,
-            NfrpCaps::default(),
+            FrpxCaps::default(),
             Some(pre),
         )
         .await
@@ -479,7 +479,7 @@ async fn nlink_nat_探测阶梯与失败原因码() {
         .await
         .expect("bind udp");
     sock.set_ttl(1).expect("设置 TTL");
-    sock.send_to(b"nfrp-probe", "127.0.0.1:9")
+    sock.send_to(b"frpx-probe", "127.0.0.1:9")
         .await
         .expect("发送探测");
     let results: Vec<(u8, bool)> = vec![(1, false), (2, false)];
@@ -549,7 +549,7 @@ async fn nlink_身份令牌_伪造与过期都被拒() {
             &Credential::Token(TOKEN.to_string()),
             ts,
             Some(token.as_str()),
-            nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
+            frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
         ),
     )
     .await
@@ -585,7 +585,7 @@ async fn nlink_身份令牌_伪造与过期都被拒() {
             &Credential::Token(TOKEN.to_string()),
             ts,
             Some("v1.9999999999.deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
-            nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
+            frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
         ),
     )
     .await
@@ -615,7 +615,7 @@ async fn nlink_身份令牌_伪造与过期都被拒() {
             &Credential::Token(TOKEN.to_string()),
             ts,
             Some(expired.as_str()),
-            nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
+            frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
         ),
     )
     .await
@@ -646,7 +646,7 @@ async fn nlink_限流_按代理令牌桶真的限速() {
     let remote = free_port();
 
     let mut cfg = nlink_cfg(&["rate-limit"]);
-    cfg.nlink.limits = vec![nfrp_common::nlink::ratelimit::RateLimitRule {
+    cfg.nlink.limits = vec![frpx_common::nlink::ratelimit::RateLimitRule {
         proxy: "web".into(),
         user: "rl-user".into(),
         rate: 64 * 1024,
@@ -998,7 +998,7 @@ async fn nlink_续传回执名单超单帧上限仍能恢复且不泄漏名额()
     }
     let expected_len = names.len();
     assert!(
-        names.join("\n").len() > nfrp_common::nlink::frame::MAX_FRAME,
+        names.join("\n").len() > frpx_common::nlink::frame::MAX_FRAME,
         "前置：名单必须超过单帧上限才测得到（实际 {} 字节）",
         names.join("\n").len()
     );
@@ -1035,7 +1035,7 @@ async fn nlink_续传回执名单超单帧上限仍能恢复且不泄漏名额()
         .unwrap_or(false);
     assert!(resumed, "续传必须成功（ok=1）");
     assert!(
-        resp.encode().len() <= nfrp_common::nlink::frame::MAX_FRAME,
+        resp.encode().len() <= frpx_common::nlink::frame::MAX_FRAME,
         "ResumeResp 整帧必须落在单帧上限内：{} 字节",
         resp.encode().len()
     );
@@ -1176,7 +1176,7 @@ async fn nlink_断线续传_身份不匹配不能抢会话_删除的代理会释
     // 续传对账：客户端只报告"最终还在的代理"。这里报空清单，
     // 服务端必须把上次遗留下来、这次配置里已删除的代理回收掉。
     let commit =
-        nfrp_common::nlink::Frame::new(FrameKind::ResumeCommit).with(TAG_DETAIL, Vec::new());
+        frpx_common::nlink::Frame::new(FrameKind::ResumeCommit).with(TAG_DETAIL, Vec::new());
     victim.send_nlink(&commit).await.expect("发送 ResumeCommit");
 
     let mut freed = false;
@@ -1304,7 +1304,7 @@ async fn nlink_续传令牌只能用一次() {
     };
     let token = resp
         .tlvs
-        .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+        .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
         .expect("服务端必须下发一次性续传令牌");
 
     let _ = register_proxy(&mut conn, tcp_proxy("tok", remote, echo)).await;
@@ -1322,7 +1322,7 @@ async fn nlink_续传令牌只能用一次() {
     // ---- 带令牌续传：应当成功 ----
     let mut pre_2nd = pre.clone();
     pre_2nd.tlvs.push(
-        nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+        frpx_common::nlink::frame::TAG_RESUME_TOKEN,
         token.clone().into_bytes(),
     );
     let (mut conn2, _run2, _c2) = login_with_preamble(port, "tok-user", Some(pre_2nd.clone()))
@@ -1390,7 +1390,7 @@ async fn nlink_续传令牌_缺少令牌不能凭会话标识续传() {
     let cfg = nlink_cfg(&["resume"]);
     let (port, registry) = start_server(cfg).await;
 
-    let ok = |f: &nfrp_common::nlink::Frame| {
+    let ok = |f: &frpx_common::nlink::Frame| {
         f.tlvs
             .get(TAG_OK)
             .and_then(|v| v.first().copied())
@@ -1687,7 +1687,7 @@ async fn nlink_round24_旧客户端不能占用在线会话_防止暂停会话�
 /// 0.7.2 分片后不再有名单长度限制。
 #[test]
 fn nlink_resume_commit_超长名单能分片重组() {
-    use nfrp_common::nlink::frame::{
+    use frpx_common::nlink::frame::{
         encode_resume_commit, CommitAssembler, CommitEncoding, MAX_FRAME, TAG_CHUNK, TAG_CHUNKS,
         TAG_RESUME_TOKEN,
     };
@@ -1716,7 +1716,7 @@ fn nlink_resume_commit_超长名单能分片重组() {
             }
         } else {
             got = Some(
-                nfrp_common::nlink::frame::decode_commit_names(enc, part).expect("单帧名单合法"),
+                frpx_common::nlink::frame::decode_commit_names(enc, part).expect("单帧名单合法"),
             );
         }
     }
@@ -1743,7 +1743,7 @@ fn nlink_resume_commit_超长名单能分片重组() {
 /// 这些代理在续传对账后仍全部保留。
 #[tokio::test]
 async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
-    use nfrp_common::nlink::frame::{
+    use frpx_common::nlink::frame::{
         encode_resume_commit_for_peer, COMMIT_CHUNK_BUDGET, MAX_FRAME,
     };
 
@@ -1822,7 +1822,7 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
     assert!(
         frames.iter().all(|f| f
             .tlvs
-            .get(nfrp_common::nlink::frame::TAG_COMMIT_NAMES_V2)
+            .get(frpx_common::nlink::frame::TAG_COMMIT_NAMES_V2)
             .is_some()),
         "协商出 v2 后，特殊名字必须走长度前缀编码"
     );
@@ -1876,7 +1876,7 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
 /// 4. 0.7.11 旧客户端不认识该能力位却仍会直发 v2：新服务端照常接收并精确对账。
 #[tokio::test]
 async fn nlink_resume_commit_v2_仅协商后发送_旧服务端安全回退() {
-    use nfrp_common::nlink::frame::{
+    use frpx_common::nlink::frame::{
         encode_resume_commit, encode_resume_commit_for_peer, TAG_COMMIT_NAMES_V2,
     };
 
@@ -2154,7 +2154,7 @@ async fn wait_resume_saved(registry: &Registry) {
 }
 
 /// 读一条 `ResumeResp` 并断言续传成功（`ok=1`）。
-async fn expect_resume_ok(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
+async fn expect_resume_ok(conn: &mut FrpConn) -> frpx_common::nlink::Frame {
     loop {
         match next_event(conn, 2000).await.expect("读事件") {
             ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => {
@@ -2172,7 +2172,7 @@ async fn expect_resume_ok(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
 }
 
 /// 读一条 `ResumeResp`（不校验 `ok`）。
-async fn read_resume_resp(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
+async fn read_resume_resp(conn: &mut FrpConn) -> frpx_common::nlink::Frame {
     loop {
         match next_event(conn, 2000).await.expect("读事件") {
             ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => return f,
@@ -2182,7 +2182,7 @@ async fn read_resume_resp(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
     }
 }
 
-fn resume_resp_ok(frame: &nfrp_common::nlink::Frame) -> bool {
+fn resume_resp_ok(frame: &frpx_common::nlink::Frame) -> bool {
     frame
         .tlvs
         .get(TAG_OK)
@@ -2439,7 +2439,7 @@ async fn nlink_兼容边界_官方忽略的字段与报错的字段() {
     assert_eq!(w.timestamp, 1);
 
     // ---- B. 没协商时**一个字节都不多**：这是"对官方零影响"的硬保证 ----
-    let plain = nfrp_common::frp::msg::NewWorkConn {
+    let plain = frpx_common::frp::msg::NewWorkConn {
         run_id: "abc".into(),
         privilege_key: "k".into(),
         timestamp: 1,
@@ -2451,7 +2451,7 @@ async fn nlink_兼容边界_官方忽略的字段与报错的字段() {
         "未协商时不能出现 _nlink 字段：{json}"
     );
 
-    let resp = nfrp_common::frp::msg::LoginResp {
+    let resp = frpx_common::frp::msg::LoginResp {
         run_id: "abc".into(),
         ..Default::default()
     };
@@ -2501,7 +2501,7 @@ async fn nlink_兼容边界_官方忽略的字段与报错的字段() {
     );
 
     // ---- E. 矩阵与能力位必须一一对应 ----
-    let caps = nfrp_common::nlink::compiled_caps();
+    let caps = frpx_common::nlink::compiled_caps();
     let gaps = matrix_gaps(caps);
     assert!(gaps.is_empty(), "能力位没有对应的矩阵行：{gaps:?}");
     assert_eq!(MATRIX.len(), 13, "矩阵必须有 13 行");

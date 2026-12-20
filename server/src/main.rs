@@ -1,4 +1,4 @@
-//! `nfrp-server` 的命令行入口。
+//! `frpx-server` 的命令行入口。
 //!
 //! 这里只负责：**解析参数 -> 读配置 -> 组装 Registry -> 交棒给 [`serve`]**。
 //! 全部业务逻辑都在库里，方便测试也方便复用。
@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use nfrp_common::{
+use frpx_common::{
     config::{default_config_path, ServerConfig},
     util,
 };
-use nfrp_server::{limits_from, Registry};
+use frpx_server::{limits_from, Registry};
 
 // Windows 服务控制管理器（SCM）CLI：仅 Windows 编译；非 Windows 上连
 // `service` 子命令都不存在（见下方 `Command::Service` 的 cfg）。
@@ -20,12 +20,12 @@ mod service_cli;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "nfrp-server",
+    name = "frpx-server",
     disable_version_flag = true,
     about = "FrpX 服务端（兼容原版 frp）"
 )]
 struct Cli {
-    /// 打印 NFRp 包版本（等价官方 `frps -V` 的格式）
+    /// 打印 FrpX 包版本（等价官方 `frps -V` 的格式）
     #[arg(short = 'V')]
     pkg_version: bool,
 
@@ -77,11 +77,11 @@ struct Cli {
     )]
     log_level: Option<String>,
 
-    /// 覆盖配置里的线协议（frp-v2 / nfrp；NFRP 扩展）
+    /// 覆盖配置里的线协议（frp-v2 / frpx；FrpX 扩展）
     #[arg(long, value_name = "PROTOCOL", global = true)]
     protocol: Option<String>,
 
-    /// 控制/工作复用端口（官方 `-p/--bind_port`；NFRP 旧拼写 `--port` 保留为别名）
+    /// 控制/工作复用端口（官方 `-p/--bind_port`；FrpX 旧拼写 `--port` 保留为别名）
     #[arg(
         short = 'p',
         long = "bind-port",
@@ -376,14 +376,14 @@ async fn main() -> Result<()> {
     };
 
     if cli.pkg_version {
-        println!("nfrp-server {}", env!("CARGO_PKG_VERSION"));
+        println!("frpx-server {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
     // 与原版 frps 一致：`-v` 只打印版本号就退出（脚本/面板会解析它）。
     // 版本 flag 优先于子命令（保留 `-v verify` / `-v completion` 的既有行为）。
     if cli.version || cli.frp_version {
-        println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
+        println!("{}", frpx_common::frp::FRP_WIRE_VERSION);
         return Ok(());
     }
 
@@ -403,7 +403,7 @@ async fn main() -> Result<()> {
 /// 与 `service run` 共用同一份实现 —— 服务模式下只是多了一层 SCM 生命周期
 /// 管理，配置解析、校验、监听与优雅关闭的行为保持一致。
 async fn run_normal(mut cli: Cli) -> Result<()> {
-    // 官方 `frps` 用 `verify` 子命令做配置预检；NFRP 历史上用 `--check`。
+    // 官方 `frps` 用 `verify` 子命令做配置预检；FrpX 历史上用 `--check`。
     // 两者落到同一条只校验、不启动的路径上，避免再长出一套漂移的校验逻辑。
     if let Some(Command::Verify(args)) = &cli.command {
         cli.check = true;
@@ -419,10 +419,10 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
             cmd = strip_completion_descriptions(cmd);
         }
         let mut out = Vec::new();
-        clap_complete::generate(a.shell, &mut cmd, "nfrp-server", &mut out);
+        clap_complete::generate(a.shell, &mut cmd, "frpx-server", &mut out);
         if a.no_descriptions && matches!(a.shell, clap_complete::Shell::Bash) {
             out.extend_from_slice(
-                b"\n# nfrp-server bash completion: descriptions disabled (--no-descriptions)\n",
+                b"\n# frpx-server bash completion: descriptions disabled (--no-descriptions)\n",
             );
         }
         std::io::stdout().write_all(&out)?;
@@ -441,7 +441,7 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
 
     // 官方 `frps verify` 不传 `-c` 时（`cmd/frps/verify.go`）：
     // `cfgFile == ""` → 打印一句 "not specified" 返回 nil（rc 0），**不读**
-    // 默认 `./server.toml`、也不校验 CLI flags。NFRP 的 `--check` 是扩展，
+    // 默认 `./server.toml`、也不校验 CLI flags。FrpX 的 `--check` 是扩展，
     // 仍保留"默认 ./server.toml"的旧行为（见下方 path 选择）。
     if matches!(cli.command, Some(Command::Verify(_)))
         && cli.config.as_ref().is_none_or(|p| p.as_os_str().is_empty())
@@ -467,12 +467,12 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
         (None, ServerConfig::default())
     } else if path.exists() {
         // 官方 `--strict-config`（默认 true）；false 时未知字段按官方语义忽略。
-        let cfg = nfrp_common::config::load_server_config(&path, cli.strict_config)
+        let cfg = frpx_common::config::load_server_config(&path, cli.strict_config)
             .with_context(|| format!("读取配置 {} 失败", path.display()))?;
         (Some(path), cfg)
     } else if !explicit_config && !verify_only {
         // 官方 frps 不传 `-c` 时完全由 flags 配置（v0.72.1 `RegisterServerConfigFlags`）；
-        // NFRP 传统上默认读 ./server.toml。保留"默认文件存在则优先读文件"的
+        // FrpX 传统上默认读 ./server.toml。保留"默认文件存在则优先读文件"的
         // 既有行为，文件不存在时回落到官方 flags 模式（默认 + 显式 flags）。
         (None, ServerConfig::default())
     } else {
@@ -481,18 +481,18 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
             path.display(),
             std::env::args()
                 .next()
-                .unwrap_or_else(|| "nfrp-server".into()),
+                .unwrap_or_else(|| "frpx-server".into()),
             path.display()
         );
     };
     let flags_only = path.is_none();
-    // 所有官方 frps flags 在这里落到 ServerConfig 上；已有 NFRP 覆盖项
+    // 所有官方 frps flags 在这里落到 ServerConfig 上；已有 FrpX 覆盖项
     // （--protocol/--port/--token/--log-level）同样保留。flags-only 模式用
     // 官方 flag 默认值补齐；读文件时只覆盖显式给出的 flag。
     //
     // 官方 `frps verify` 只加载 `-c` 指向的文件（`cmd/frps/verify.go`），
     // 绑定到 flag 的 `serverCfg` 根本没被用到：`verify -c cfg -p -1` 官方
-    // 也是 rc0。这里对齐该行为；NFRP 的 `--check` 是扩展，保留“先套 flag
+    // 也是 rc0。这里对齐该行为；FrpX 的 `--check` 是扩展，保留“先套 flag
     // 再校验”的既有语义。
     if !verify_only {
         apply_server_cli_flags(&mut cfg, &cli, flags_only)?;
@@ -529,7 +529,7 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
                 // tokenSource 的形状与 `TokenSourceExec` 安全门，**不读取
                 // 文件、不执行命令**。此前 `--check` 会 `resolve()`，于是
                 // "文件只在服务启动时才挂载"的部署会得到一个假的预检失败
-                // （官方 rc0 / NFRp rc1）。真正启动（`cli.check == false`）
+                // （官方 rc0 / FrpX rc1）。真正启动（`cli.check == false`）
                 // 才解析并写进 `auth.token`。
                 Some(src.kind.clone())
             } else {
@@ -612,14 +612,14 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
         }
     }
 
-    // 官方 frp 支持、但 nfrp **未实现**的字段：官方 frps 默认 strict 解析，
+    // 官方 frp 支持、但 frpx **未实现**的字段：官方 frps 默认 strict 解析，
     // 未知字段直接报错；FrpX 的 serde 不拒绝未知字段，于是它们被**静默吞掉**。
     // 其中既有"限流/鉴权"语义的（静默忽略会让管理员以为已经限制住了，
     // 实际全部放开），也有纯功能项 —— 必须在日志里明说。
     // 注意放在 init_tracing 之后，否则日志根本没被订阅。
     if !cfg.unsupported_fields.is_empty() {
         tracing::warn!(
-            "配置里有 {} 项字段是官方 frps 支持、但 nfrp 未实现的，已按默认值忽略：{}",
+            "配置里有 {} 项字段是官方 frps 支持、但 FrpX 未实现的，已按默认值忽略：{}",
             cfg.unsupported_fields.len(),
             cfg.unsupported_fields.join(", ")
         );
@@ -649,7 +649,7 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
     if !cfg.allow_ports.is_empty() {
         tracing::info!(
             "allowPorts 已生效：客户端只能申请这些远端端口 {}",
-            nfrp_common::config::format_port_ranges(&cfg.allow_ports)
+            frpx_common::config::format_port_ranges(&cfg.allow_ports)
         );
     } else {
         // **空白名单必须告警**。
@@ -712,10 +712,10 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
         );
     }
 
-    nfrp_server::serve::ensure_protocol(&cfg)?;
+    frpx_server::serve::ensure_protocol(&cfg)?;
 
     // 插件地址/路径的合法性在启动前就检查，`--check` 也要能发现。
-    let plugin_manager = std::sync::Arc::new(nfrp_common::plugin::PluginManager::from_config(
+    let plugin_manager = std::sync::Arc::new(frpx_common::plugin::PluginManager::from_config(
         &cfg.http_plugins,
     )?);
     if !plugin_manager.is_empty() {
@@ -738,7 +738,7 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
         // `--check` 的用途是「systemd reload 前预检 / CI」，放过这些
         // 等于给了一个**假绿灯** —— 而它恰好在安全相关配置上最容易被信。
         validate(&cfg)?;
-        nfrp_server::serve::preflight(&cfg)?;
+        frpx_server::serve::preflight(&cfg)?;
         match &path {
             Some(path) => println!("配置 {} 合法", path.display()),
             None => println!("命令行参数配置合法（未使用配置文件）"),
@@ -750,13 +750,13 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
     let cfg = Arc::new(cfg);
     let registry = Arc::new(Registry::new(limits_from(&cfg)));
     registry.set_plugins(plugin_manager);
-    let extras = nfrp_server::ServeExtras {
+    let extras = frpx_server::ServeExtras {
         config_path: path.clone(),
         log_handle,
         strict_config: cli.strict_config,
         cli_overrides: Some(reload_cli_overrides(&cli)),
     };
-    nfrp_server::serve_with(cfg, registry, extras).await
+    frpx_server::serve_with(cfg, registry, extras).await
 }
 
 /// **配了 `[[roles]]` 但身份不可验证** —— 即"角色划分看起来是租户隔离、
@@ -800,7 +800,7 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
 /// 两者共存、文档说明迁移路径 —— 那是独立的架构改动，不该塞进一个
 /// 安全修复版本里。本版先做**诚实告警**，把"你以为的"和"实际的"对齐。
 /// 把官方 frps 命令行 flags（v0.72.1 `RegisterServerConfigFlags`）应用到
-/// `ServerConfig`，并保留 NFRP 自己的 `--protocol` / `--port`（作为
+/// `ServerConfig`，并保留 FrpX 自己的 `--protocol` / `--port`（作为
 /// `--bind-port` 的别名）/ `--token` / `--log-level` 覆盖项。
 ///
 /// `flags_only = true`（没传 `-c` 且默认 `server.toml` 不存在）时按官方
@@ -825,7 +825,7 @@ fn cli_port_to_u16(flag: &str, value: i64) -> Result<u16> {
 fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -> Result<()> {
     if let Some(p) = &cli.protocol {
         cfg.protocol = p
-            .parse::<nfrp_common::config::Protocol>()
+            .parse::<frpx_common::config::Protocol>()
             .map_err(anyhow::Error::msg)?;
     }
     if let Some(port) = cli.bind_port {
@@ -873,7 +873,7 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         cfg.vhost_http_timeout = timeout;
     }
 
-    // 官方 dashboard_* flags 写的是 `c.WebServer.*`；NFRP 同时有历史顶层
+    // 官方 dashboard_* flags 写的是 `c.WebServer.*`；FrpX 同时有历史顶层
     // `dashboard_*` 字段，两个都写，保证 effective_dashboard_* 与面板安全
     // 检查看到同一份值。
     if let Some(addr) = &cli.dashboard_addr {
@@ -912,7 +912,7 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         // 官方 `LogConfig.Complete()` 的 `EmptyOr(0, 3)`：CLI 显式传 0 也折成
         // 默认 3（flags-only 路径是 Complete 之后覆盖，这里补同一折算）。
         cfg.max_days = if days == 0 {
-            nfrp_common::config::DEFAULT_LOG_MAX_DAYS
+            frpx_common::config::DEFAULT_LOG_MAX_DAYS
         } else {
             days
         };
@@ -928,7 +928,7 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
     }
     if let Some(ranges) = &cli.allow_ports {
         cfg.allow_ports =
-            nfrp_common::config::parse_port_ranges(ranges).map_err(anyhow::Error::msg)?;
+            frpx_common::config::parse_port_ranges(ranges).map_err(anyhow::Error::msg)?;
     }
     if let Some(max) = cli.max_ports_per_client {
         cfg.max_ports_per_client = max;
@@ -954,7 +954,7 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
 /// 新配置，CLI 优先级才会和启动时一致（`--dashboard-user/--dashboard-pwd`、
 /// `--log-level`、以及 bind/vhost 等启动字段）。它与启动路径共用同一个
 /// [`apply_server_cli_flags`]，避免两处 flag 语义漂移。
-fn reload_cli_overrides(cli: &Cli) -> nfrp_server::reload::CliOverrideReapply {
+fn reload_cli_overrides(cli: &Cli) -> frpx_server::reload::CliOverrideReapply {
     let cli = cli.clone();
     Arc::new(move |cfg| apply_server_cli_flags(cfg, &cli, false))
 }
@@ -1341,7 +1341,7 @@ fn bind_hosts_overlap(earlier: &str, later: &str, transport: ListenerTransport) 
 
 /// `localhost` 在 `platform` 上默认解析到的**第一个**回环地址。
 ///
-/// `startup.rs` 走 [`nfrp_common::util::resolve_addr`]（`tokio::net::lookup_host`），
+/// `startup.rs` 走 [`frpx_common::util::resolve_addr`]（`tokio::net::lookup_host`），
 /// 只取 resolver 的首个答案；因此 `localhost` 实际只占用一个具体地址：
 /// * Windows：`getaddrinfo("localhost")` 把 `::1` 排在前面；本机
 ///   `TcpListener::bind("localhost:0")` 也落在 `[::1]`（Round 21 extra 实测）。
@@ -1551,7 +1551,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // `transport_protocol = quic` 的预检跳过实际生效的 UDP 口。
     let quic_explicit = cfg.quic_bind_port.filter(|p| *p > 0);
     let quic_port = quic_explicit
-        .or_else(|| nfrp_common::config::is_quic(&cfg.transport_protocol).then_some(frp_port));
+        .or_else(|| frpx_common::config::is_quic(&cfg.transport_protocol).then_some(frp_port));
     let quic_name = if quic_explicit.is_some() {
         "quic_bind_port"
     } else {
@@ -1676,7 +1676,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // 跟随 `bind_addr` —— 默认 `0.0.0.0` ⇒ 面板端口一旦配了就是**公网可写**：
     // 匿名者能读 `/api/status`（全部客户端、代理名、端口、流量），能
     // `POST /api/clients/kick` 踢掉任意客户端（这条连能力协商都不需要，
-    // 无条件生效），若目标客户端是 nfrp 自研的还能 `POST /api/proxies/add`
+    // 无条件生效），若目标客户端是 frpx 自研的还能 `POST /api/proxies/add`
     // 直接开公网端口。已实测复现过。
     //
     // 所以：绑非回环 + 没配用户名 ⇒ **拒绝启动**，而不是只打一条 warn 让人
@@ -1693,13 +1693,13 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // Basic 头，密码为空时期望值就是 `"admin:"` —— 攻击者随手可构造，
     // 等于**鉴权退化成"知道用户名就能进"**。空密码不是弱密码，是**没有密码**。
     //
-    // 四个判据现在共用 `nfrp_common::config::has_dashboard_creds()` 这一个真源
+    // 四个判据现在共用 `frpx_common::config::has_dashboard_creds()` 这一个真源
     //   （本处 + 热重载闸门 + 暴露判定 + 客户端 webServer 校验）。
     if cfg.effective_dashboard_port().is_some() && {
         let (u, p) = cfg.effective_dashboard_creds();
-        !nfrp_common::config::has_dashboard_creds(&u, &p)
+        !frpx_common::config::has_dashboard_creds(&u, &p)
     } {
-        let loopback = nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr());
+        let loopback = frpx_common::util::is_loopback_addr(cfg.effective_dashboard_addr());
         if loopback {
             tracing::warn!(
                 "面板未配置完整凭据（dashboard_user / dashboard_pwd 需同时非空）—— \
@@ -1710,7 +1710,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
             anyhow::ensure!(
                 cfg.allow_insecure_dashboard,
                 "面板端口 {} 配在了非回环地址 {}，但没有配置完整的凭据 —— \
-                 这会让匿名者可以读面板、踢掉任意客户端、并（对 nfrp 客户端）直接开公网端口。\n\
+                 这会让匿名者可以读面板、踢掉任意客户端、并（对 FrpX 客户端）直接开公网端口。\n\
                  请二选一：① 配置 dashboard_user + dashboard_pwd（两者都不能为空）；\
                 ② 把 bind_addr 设成 127.0.0.1 只让本机访问；\
                  ③ 确实要裸奔就显式写 allow_insecure_dashboard = true（自担风险）。",
@@ -1755,7 +1755,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // 所以判据必须走它；`has_no_auth()` 同时判了 `method`，
     // 这样 OIDC 模式下"没有 token"就不会被误判成"没有认证"。
     if cfg.has_no_auth() {
-        if nfrp_common::util::is_loopback_addr(&cfg.bind_addr) {
+        if frpx_common::util::is_loopback_addr(&cfg.bind_addr) {
             tracing::warn!(
                 "未配置 token：任何人只要能连上 {}:{} 就能使用本服务端（当前只监听回环，仅本机可达）",
                 cfg.bind_addr,
@@ -1808,7 +1808,7 @@ fn nlink_quic_listen_addr(cfg: &ServerConfig) -> Result<Option<std::net::SocketA
             .nlink
             .features()
             .active()
-            .contains(nfrp_common::nlink::CAP_QUIC);
+            .contains(frpx_common::nlink::CAP_QUIC);
     if !enabled {
         return Ok(None);
     }
@@ -1840,7 +1840,7 @@ mod tests {
     #[test]
     fn cli_overrides_reapply_preserves_dashboard_auth_and_log_level() {
         let cli = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "--dashboard-user",
             "cliuser",
             "--dashboard-pwd",
@@ -1886,7 +1886,7 @@ mod tests {
             "cliuser".to_string(),
             "clipw".to_string(),
         ))));
-        let pending = nfrp_server::reload::apply_dynamic(&live, &new, None, &auth);
+        let pending = frpx_server::reload::apply_dynamic(&live, &new, None, &auth);
         assert!(
             pending.fields.is_empty(),
             "CLI 覆盖下无关编辑不得误报需重启：{:?}",
@@ -1998,7 +1998,7 @@ mod tests {
     #[test]
     fn official_verify_subcommand_and_check_are_equivalent() {
         let verify = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "verify",
             "--allow-unsafe",
             "TokenSourceExec",
@@ -2016,13 +2016,13 @@ mod tests {
         );
         assert_eq!(verify.allow_unsafe, vec!["TokenSourceExec".to_string()]);
 
-        let old = Cli::try_parse_from(["nfrp-server", "--check", "-c", "server.toml"])
-            .expect("NFRP 原有 --check 仍可解析");
+        let old = Cli::try_parse_from(["frpx-server", "--check", "-c", "server.toml"])
+            .expect("FrpX 原有 --check 仍可解析");
         assert!(old.check);
         assert!(old.command.is_none());
 
         let allow_before = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "--allow-unsafe",
             "TokenSourceExec",
             "verify",
@@ -2448,7 +2448,7 @@ mod tests {
     }
 
     /// Round 15：不同绑定地址上的同号端口是合法配置（官方 frps 与 Round 14
-    /// 之前的 NFRP 都能同时 bind）；只有同一地址（`localhost` 按其平台首答
+    /// 之前的 FrpX 都能同时 bind）；只有同一地址（`localhost` 按其平台首答
     /// 地址参与比较，见 [`localhost_bind_ip_on`]）才报冲突。覆盖审计给出的
     /// 两个误拒样例与同地址反例。
     ///
@@ -4121,7 +4121,7 @@ mod tests {
     /// 回归测试：面板配在非回环地址上却不配用户名，必须**拒绝启动**。
     ///
     /// 这是实测复现过的漏洞：`dashboard_user` 为空 ⇒ `dashboard.rs` 整块
-    /// 跳过鉴权 ⇒ 匿名者能读 `/api/status`、踢掉任意客户端、并对 nfrp
+    /// 跳过鉴权 ⇒ 匿名者能读 `/api/status`、踢掉任意客户端、并对 frpx
     /// 客户端直接开公网端口。
     #[test]
     fn 面板对外监听却不配用户名必须拒绝启动() {
@@ -4172,7 +4172,7 @@ mod tests {
         // ① 被测：有角色表 + 共享 token
         let mut c = cfg();
         c.token = "s3cret".into();
-        c.roles = vec![nfrp_common::security::RoleConfig {
+        c.roles = vec![frpx_common::security::RoleConfig {
             name: "dev".into(),
             users: vec!["alice".into()],
             ..Default::default()
@@ -4195,7 +4195,7 @@ mod tests {
         // ③ token 为空：不告警（另有更严重的"没有认证"告警）
         let mut c = cfg();
         c.token = String::new();
-        c.roles = vec![nfrp_common::security::RoleConfig {
+        c.roles = vec![frpx_common::security::RoleConfig {
             name: "dev".into(),
             users: vec!["alice".into()],
             ..Default::default()
@@ -4449,7 +4449,7 @@ mod tests {
     /// —— 这是上面那套判定的输入。
     #[test]
     fn 能识别用户是否显式写过_bind_addr() {
-        use nfrp_common::config::parse_server_toml;
+        use frpx_common::config::parse_server_toml;
 
         // 没写 ⇒ false（走"默认值"分支，不拒绝启动）
         let c = parse_server_toml("bind_port = 7000\n").unwrap();
@@ -4486,7 +4486,7 @@ mod tests {
     /// 无认证策略的干扰。
     #[test]
     fn 空bindaddr_归一后参与真实端口冲突检查() {
-        let c = nfrp_common::config::parse_server_toml(
+        let c = frpx_common::config::parse_server_toml(
             "bindAddr = \"\"\nbindPort = 49351\ntoken = \"a-sufficiently-long-token-123456\"\n\
              [webServer]\naddr = \"127.0.0.1\"\nport = 49351\n",
         )
@@ -4510,7 +4510,7 @@ mod tests {
 
         // 没有端口冲突时，空 bindAddr 归一后 `--check` 必须通过（Linux 上原先
         // 也是通过的，但启动会解析 `:port` 失败；现在 check 与 startup 同址）。
-        let c = nfrp_common::config::parse_server_toml(
+        let c = frpx_common::config::parse_server_toml(
             "bindAddr = \"\"\nbindPort = 49351\ntoken = \"a-sufficiently-long-token-123456\"\n",
         )
         .unwrap();
@@ -4528,7 +4528,7 @@ mod tests {
     /// 用带空格的 `" 127.0.0.1 :port"` 解析失败。
     #[test]
     fn 空白监听地址经解析后_validate_看到的是_trim_后的值() {
-        use nfrp_common::config::parse_server_toml;
+        use frpx_common::config::parse_server_toml;
 
         let c = parse_server_toml(
             r#"
@@ -4566,10 +4566,10 @@ port = 48363
 
     /// Round 30：官方 `LogConfig.Complete()` 的 `MaxDays = EmptyOr(MaxDays, 3)`
     /// 对 CLI 覆盖同样生效（flags-only 路径先 `Complete()` 再覆盖，显式 0 会被
-    /// 折成 3）；NFRP 在 `apply_server_cli_flags` 里补同一折算。
+    /// 折成 3）；FrpX 在 `apply_server_cli_flags` 里补同一折算。
     #[test]
     fn cli_log_max_days_zero_folds_to_default_three() {
-        let cli = Cli::try_parse_from(["nfrp-server", "--log-max-days", "0"])
+        let cli = Cli::try_parse_from(["frpx-server", "--log-max-days", "0"])
             .expect("--log-max-days 0 应可解析");
         let mut cfg = ServerConfig::default();
         apply_server_cli_flags(&mut cfg, &cli, true).expect("flags 应可应用");
@@ -4582,7 +4582,7 @@ port = 48363
     #[test]
     fn official_frps_flags_解析并落到_server_config() {
         let cli = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "--bind-addr",
             "127.0.0.1",
             "-p",
@@ -4665,7 +4665,7 @@ port = 48363
         );
         assert_eq!(cfg.subdomain_host, "example.com");
         assert_eq!(
-            nfrp_common::config::format_port_ranges(&cfg.allow_ports),
+            frpx_common::config::format_port_ranges(&cfg.allow_ports),
             "20000-20002,21000"
         );
         assert_eq!(cfg.max_ports_per_client, 5);
@@ -4677,7 +4677,7 @@ port = 48363
 
     #[test]
     fn flags_only_默认值对齐官方且旧_port_别名仍可用() {
-        let cli = Cli::try_parse_from(["nfrp-server"]).unwrap();
+        let cli = Cli::try_parse_from(["frpx-server"]).unwrap();
         let mut cfg = ServerConfig::default();
         apply_server_cli_flags(&mut cfg, &cli, true).unwrap();
         assert!(
@@ -4694,7 +4694,7 @@ port = 48363
         assert_eq!(cfg.web_server.password, "admin");
         assert_eq!(cfg.dashboard_port, None);
 
-        let old = Cli::try_parse_from(["nfrp-server", "--port", "17123"]).unwrap();
+        let old = Cli::try_parse_from(["frpx-server", "--port", "17123"]).unwrap();
         let mut cfg = ServerConfig::default();
         apply_server_cli_flags(&mut cfg, &old, false).unwrap();
         assert_eq!(cfg.bind_port, Some(17123));
@@ -4712,10 +4712,10 @@ port = 48363
     #[test]
     fn strict_config_与_completion_解析() {
         for argv in [
-            vec!["nfrp-server", "--strict-config=false"],
-            vec!["nfrp-server", "--strict_config=false"],
+            vec!["frpx-server", "--strict-config=false"],
+            vec!["frpx-server", "--strict_config=false"],
             vec![
-                "nfrp-server",
+                "frpx-server",
                 "verify",
                 "-c",
                 "s.toml",
@@ -4725,10 +4725,10 @@ port = 48363
             let cli = Cli::try_parse_from(argv.iter().copied()).unwrap();
             assert!(!cli.strict_config, "{argv:?}");
         }
-        assert!(Cli::try_parse_from(["nfrp-server"]).unwrap().strict_config);
+        assert!(Cli::try_parse_from(["frpx-server"]).unwrap().strict_config);
 
         for shell in ["bash", "zsh", "fish", "powershell"] {
-            let cli = Cli::try_parse_from(["nfrp-server", "completion", shell])
+            let cli = Cli::try_parse_from(["frpx-server", "completion", shell])
                 .unwrap_or_else(|e| panic!("{shell}: {e}"));
             assert!(matches!(cli.command, Some(Command::Completion(_))));
         }
@@ -4737,10 +4737,10 @@ port = 48363
         clap_complete::generate(
             clap_complete::Shell::Bash,
             &mut cmd,
-            "nfrp-server",
+            "frpx-server",
             &mut out,
         );
-        assert!(String::from_utf8_lossy(&out).contains("nfrp-server"));
+        assert!(String::from_utf8_lossy(&out).contains("frpx-server"));
     }
 
     #[test]
@@ -4752,16 +4752,16 @@ port = 48363
         ] {
             let mut with = Vec::new();
             let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "nfrp-server", &mut with);
+            clap_complete::generate(shell, &mut cmd, "frpx-server", &mut with);
             let with = String::from_utf8_lossy(&with).into_owned();
 
             let mut without = Vec::new();
             let mut cmd = strip_completion_descriptions(Cli::command());
-            clap_complete::generate(shell, &mut cmd, "nfrp-server", &mut without);
+            clap_complete::generate(shell, &mut cmd, "frpx-server", &mut without);
             if matches!(shell, clap_complete::Shell::Bash) {
                 // 与 main 分支保持一致：bash 静态生成器没有描述，靠标记区分。
                 without.extend_from_slice(
-                    b"\n# nfrp-server bash completion: descriptions disabled (--no-descriptions)\n",
+                    b"\n# frpx-server bash completion: descriptions disabled (--no-descriptions)\n",
                 );
             }
             let without = String::from_utf8_lossy(&without).into_owned();
@@ -4787,12 +4787,12 @@ port = 48363
     #[cfg(windows)]
     #[test]
     fn service_help_列出全部动作与参数() {
-        let top = service_help(&["nfrp-server", "--help"]);
+        let top = service_help(&["frpx-server", "--help"]);
         assert!(
             top.contains("service"),
             "顶层 help 应列出 service 子命令：{top}"
         );
-        let svc = service_help(&["nfrp-server", "service", "--help"]);
+        let svc = service_help(&["frpx-server", "service", "--help"]);
         for action in [
             "install",
             "uninstall",
@@ -4808,7 +4808,7 @@ port = 48363
                 "service --help 应列出 {action}：{svc}"
             );
         }
-        let install = service_help(&["nfrp-server", "service", "install", "--help"]);
+        let install = service_help(&["frpx-server", "service", "install", "--help"]);
         for flag in [
             "--name",
             "--display-name",
@@ -4842,9 +4842,9 @@ port = 48363
             "status",
             "run",
         ] {
-            let h = service_help(&["nfrp-server", "service", action, "--help"]);
+            let h = service_help(&["frpx-server", "service", action, "--help"]);
             assert!(
-                h.contains("nfrp-server"),
+                h.contains("frpx-server"),
                 "{action} --help 应显示默认服务名：{h}"
             );
         }
@@ -4856,18 +4856,18 @@ port = 48363
         use service_cli::{ServiceArgs, ServiceCommand, ServiceStartType};
 
         fn parse(argv: &[&str]) -> Cli {
-            let mut full = vec!["nfrp-server", "service"];
+            let mut full = vec!["frpx-server", "service"];
             full.extend_from_slice(argv);
             Cli::try_parse_from(full).unwrap_or_else(|e| panic!("{argv:?}: {e}"))
         }
 
         for (action, want_default) in [
-            ("uninstall", "nfrp-server"),
-            ("start", "nfrp-server"),
-            ("stop", "nfrp-server"),
-            ("pause", "nfrp-server"),
-            ("continue", "nfrp-server"),
-            ("status", "nfrp-server"),
+            ("uninstall", "frpx-server"),
+            ("start", "frpx-server"),
+            ("stop", "frpx-server"),
+            ("pause", "frpx-server"),
+            ("continue", "frpx-server"),
+            ("status", "frpx-server"),
         ] {
             for (extra, want_name) in [
                 (vec![], want_default),
@@ -4911,7 +4911,7 @@ port = 48363
             Some(Command::Service(ServiceArgs {
                 command: ServiceCommand::Run(a),
             })) => {
-                assert_eq!(a.name, "nfrp-server");
+                assert_eq!(a.name, "frpx-server");
                 assert!(a.config.is_none());
             }
             other => panic!("{other:?}"),
@@ -4923,7 +4923,7 @@ port = 48363
             vec!["install", "--name", "svc"],
             vec!["install", "-c", "server.toml"],
         ] {
-            let mut full = vec!["nfrp-server", "service"];
+            let mut full = vec!["frpx-server", "service"];
             full.extend_from_slice(&bad);
             assert!(
                 Cli::try_parse_from(&full).is_err(),
@@ -4932,7 +4932,7 @@ port = 48363
         }
         // 顶层 -c 不能充当 install 的必填 --config。
         let err = Cli::try_parse_from([
-            "nfrp-server",
+            "frpx-server",
             "-c",
             "root.toml",
             "service",
@@ -4991,7 +4991,7 @@ port = 48363
         }
         assert!(
             Cli::try_parse_from([
-                "nfrp-server",
+                "frpx-server",
                 "service",
                 "install",
                 "--name",
@@ -5014,7 +5014,7 @@ port = 48363
             !help.contains("service"),
             "非 Windows 的 help 不应出现 service 子命令：{help}"
         );
-        let err = Cli::try_parse_from(["nfrp-server", "service", "status"])
+        let err = Cli::try_parse_from(["frpx-server", "service", "status"])
             .expect_err("非 Windows 上 service 应是未知子命令");
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }

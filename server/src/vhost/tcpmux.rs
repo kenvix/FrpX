@@ -19,11 +19,11 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{anyhow, bail, Context, Result};
-use nfrp_common::frp::{
+use frpx_common::frp::{
     conn::FrpConn,
     msg::{constant_time_eq, FrpMessage, StartWorkConn},
 };
-use nfrp_common::http_relay::{canonical_start_line, HeadParts, MAX_HEAD};
+use frpx_common::http_relay::{canonical_start_line, HeadParts, MAX_HEAD};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -114,9 +114,9 @@ const CONNECT_407: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
 /// 看缓冲里是否已有 Go `textproto.Reader` 口径下的完整头部，返回结束偏移。
 ///
 /// Go 的 `ReadRequest` 用 `ReadLine` 逐行读：行尾接受 `\n` 或 `\r\n`，空行
-/// 结束头部。NFRP 原来的 `HttpIo::read_head_raw` 只认 `\r\n\r\n`，纯 LF 请求
+/// 结束头部。FrpX 原来的 `HttpIo::read_head_raw` 只认 `\r\n\r\n`，纯 LF 请求
 /// 会一直等到 30 秒超时；官方却会正常路由并回 200。这里按 Go 口径同时接受
-/// 两种行尾（NFRP 的内部解析仍按同一套 Go 规则，见 [`parse_connect_head`]）。
+/// 两种行尾（FrpX 的内部解析仍按同一套 Go 规则，见 [`parse_connect_head`]）。
 fn go_head_end(buf: &[u8]) -> Option<usize> {
     let mut start = 0;
     while start < buf.len() {
@@ -313,7 +313,7 @@ fn parse_connect_head(raw: &[u8]) -> Result<HeadParts> {
 /// 有意放宽：`http(s)://host...` 绝对形式。官方对 CONNECT 也走
 /// `justAuthority = CONNECT && !HasPrefix("/")` 的补 `http://` 分支，把 scheme
 /// 当 host（`http` / `https`）从而 404；这里先剥掉 scheme / 路径，按真正
-/// authority 选路（保留 NFRP 原先对非标准客户端绝对形式的兼容）。
+/// authority 选路（保留 FrpX 原先对非标准客户端绝对形式的兼容）。
 fn connect_authority(target: &str) -> Result<Option<String>> {
     if let Some(rest) = target
         .strip_prefix("http://")
@@ -445,7 +445,7 @@ fn request_version_at_least_1_1(version: &str) -> bool {
 ///   `TE: chunked` + `Content-Length: abc` 也会被拒）。
 ///
 /// 原实现完全不校验 CL/TE：`Content-Length: abc`、`TE: gzip`、重复冲突 CL
-/// 等官方会直接关连接（无应答）的请求，NFRP 却照常回 200 并进入隧道；
+/// 等官方会直接关连接（无应答）的请求，FrpX 却照常回 200 并进入隧道；
 /// pass-through 时还会把这些畸形 framing 原样交给内网。
 fn validate_connect_framing(parts: &HeadParts) -> Result<()> {
     let proto11 = parts
@@ -487,8 +487,8 @@ fn validate_connect_framing(parts: &HeadParts) -> Result<()> {
 /// `http.Server` 的 Date 逻辑）。
 ///
 /// 配了 `custom404Page` 时官方会读该文件并把原文当 404 body、`Content-Type:
-/// text/html`；原先 NFRP 的 tcpmux 路径没接 `not_found_page`，无论怎么配都
-/// 只回内置中文纯文本。这里补上；未配时的默认 body 保留 NFRP 的简洁中文
+/// text/html`；原先 FrpX 的 tcpmux 路径没接 `not_found_page`，无论怎么配都
+/// 只回内置中文纯文本。这里补上；未配时的默认 body 保留 FrpX 的简洁中文
 /// 提示（有意不照抄官方品牌 HTML），仅头部形状与官方一致。
 fn tcpmux_not_found_response(not_found_page: Option<&[u8]>) -> Vec<u8> {
     let (content_type, body): (&str, &[u8]) = match not_found_page {
@@ -505,7 +505,7 @@ fn tcpmux_not_found_response(not_found_page: Option<&[u8]>) -> Vec<u8> {
          Server: frp/{}\r\n\
          \r\n",
         body.len(),
-        nfrp_common::compat::FRP_COMPAT_VERSION
+        frpx_common::compat::FRP_COMPAT_VERSION
     )
     .into_bytes();
     out.extend_from_slice(body);
@@ -542,10 +542,10 @@ fn tcpmux_not_found_response(not_found_page: Option<&[u8]>) -> Vec<u8> {
 /// 错也才是"认证失败"而不是"连上了但服务器乱发东西"（非透传模式下官方是
 /// 200 + 407 两个响应；透传模式下官方也只写 407，两边已逐字节一致）。
 ///
-/// 另外三处 NFRP 有意的宽松 / 改进：绝对 URI 形式（`CONNECT http://host/`）
+/// 另外三处 FrpX 有意的宽松 / 改进：绝对 URI 形式（`CONNECT http://host/`）
 /// 会按真正 authority 选路（官方把 scheme 当 host 而非 404）；非透传模式会
 /// 把请求头之后预读到、客户端抢跑发来的数据补发上游（官方会丢）；默认
-/// 404 body 保持 NFRP 的简洁中文（头部形状与 `custom404Page` 对齐官方）。
+/// 404 body 保持 FrpX 的简洁中文（头部形状与 `custom404Page` 对齐官方）。
 pub(super) async fn handle_tcpmux<S>(
     visitor: S,
     peer: SocketAddr,
@@ -655,7 +655,7 @@ where
     //
     // tcpmux 在官方与 HTTPS vhost 共用 `handleUserTCPConnection`
     // （`server/proxy/proxy.go:275-288`）：先跑 `NewUserConn`，被拒就关闭访客
-    // 连接、不再取工作连接。NFRP 的 tcpmux 不经 `admit_user` / `spawn_bridge`，
+    // 连接、不再取工作连接。FrpX 的 tcpmux 不经 `admit_user` / `spawn_bridge`，
     // 此前直接走到 `wait_work_conn`，插件策略被整条跳过。与官方一致，插件
     // 拒绝时**不回 HTTP 应答**（也不能先回 200 / 503），直接关连接。
     //
@@ -737,7 +737,7 @@ where
     }
     upstream.flush().await?;
 
-    let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
+    let r = frpx_common::util::relay_between(&mut visitor, &mut upstream).await;
     record_bytes(&registry, &route.proxy_name, route.kind.label(), &r);
     if let Err(e) = r {
         debug!(%peer, %host, "tcpmux 隧道中断：{e}");
@@ -752,8 +752,8 @@ mod tests {
     use crate::pool::{dummy_client, ClientState};
     use crate::registry::ServerLimits;
     use crate::vhost::router::tests::{route, route_of, table_with};
-    use nfrp_common::config::HttpPluginConfig;
-    use nfrp_common::plugin::{PluginManager, OP_NEW_USER_CONN};
+    use frpx_common::config::HttpPluginConfig;
+    use frpx_common::plugin::{PluginManager, OP_NEW_USER_CONN};
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1008,7 +1008,7 @@ mod tests {
             canon("open.example.com:abc:443").unwrap().as_deref(),
             Some("open.example.com:abc:443")
         );
-        // 绝对形式是 NFRP 有意放宽的兼容分支。
+        // 绝对形式是 FrpX 有意放宽的兼容分支。
         assert_eq!(
             canon("http://open.example.com:443/x").unwrap().as_deref(),
             Some("open.example.com")
@@ -1035,7 +1035,7 @@ mod tests {
             (Some("u".to_string()), Some("p".to_string()))
         );
 
-        // 裸 LF 行尾（官方接受，原 NFRP `read_head_raw` 会等 30s 超时）。
+        // 裸 LF 行尾（官方接受，原 FrpX `read_head_raw` 会等 30s 超时）。
         let h = parse_head("CONNECT a.example.com:443 HTTP/1.1\nHost: a.example.com\n\n").unwrap();
         assert_eq!(h.start_token(1), Some("a.example.com:443"));
         assert_eq!(h.get("host"), Some("a.example.com"));
@@ -1298,7 +1298,7 @@ mod tests {
         assert!(client
             .submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )))
             .is_none());
         let mut r = route_of(&client, "mux", "a.example.com", &[""]);
@@ -1418,7 +1418,7 @@ mod tests {
         assert!(client
             .submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )))
             .is_none());
         let mut r = route_of(&client, "mux", "a.example.com", &[""]);
@@ -1554,7 +1554,7 @@ mod tests {
         assert!(client
             .submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )))
             .is_none());
         let mut r = route_of(client, proxy, domain, &[""]);
@@ -1571,7 +1571,7 @@ mod tests {
     ///
     /// 同时钉住 407 的线上字节：与官方
     /// `ProxyUnauthorizedResponse`（空 body + `Content-Length: 0`）逐字节一致，
-    /// 不再是 NFRP 自造的文本 body。随后 `bob:` 的正向对照必须能建立隧道。
+    /// 不再是 FrpX 自造的文本 body。随后 `bob:` 的正向对照必须能建立隧道。
     #[tokio::test]
     async fn tcpmux_缺冒号凭据不绕过空密码认证且_407_字节对齐官方() {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1685,7 +1685,7 @@ mod tests {
     }
 
     /// 官方 `ReadRequest` 会静默关闭的畸形请求：重复 Host、缺冒号头、坏 CL、
-    /// 非 chunked TE、大小写不符的 method、fragment、非法端口。NFRP 不能再
+    /// 非 chunked TE、大小写不符的 method、fragment、非法端口。FrpX 不能再
     /// 回 200 或挂到 30 秒超时。
     #[tokio::test]
     async fn tcpmux_畸形请求静默关闭() {
@@ -1730,7 +1730,7 @@ mod tests {
     }
 
     /// `custom404Page` 对官方 tcpmux 的 `vhost.NotFoundResponse()` 生效；
-    /// NFRP 原先只把它接给 HTTP vhost。同时验证 404 不混入 HTTP 路径的 Date /
+    /// FrpX 原先只把它接给 HTTP vhost。同时验证 404 不混入 HTTP 路径的 Date /
     /// Connection（官方 `Response.Write` 直写没有这两项）。
     #[tokio::test]
     async fn tcpmux_自定义404页面生效且头部对齐官方() {

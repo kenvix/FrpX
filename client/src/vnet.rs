@@ -32,9 +32,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use nfrp_common::auth::oidc::TokenSource;
-use nfrp_common::config::ClientConfig;
-use nfrp_common::vnet::{
+use frpx_common::auth::oidc::TokenSource;
+use frpx_common::config::ClientConfig;
+use frpx_common::vnet::{
     encode_frame_into, open_tun, platform_tun_name, read_json_line, FrameCursor, Subnet, Tun,
     VnetRegister, VnetRegisterResp, MAX_IP_PACKET,
 };
@@ -175,14 +175,14 @@ async fn session(
     current_spec: &mut Option<String>,
 ) -> Result<()> {
     // 官方 v0.72.1 的 `virtualNet` 没有 `serverPort`：未显式配置时落到默认端口
-    // （`DEFAULT_VNET_SERVER_PORT`），不要因为缺 NFRP 私有字段就拒绝连接。
+    // （`DEFAULT_VNET_SERVER_PORT`），不要因为缺 FrpX 私有字段就拒绝连接。
     let port = cfg.virtual_net.effective_server_port();
     let server = format!("{}:{}", cfg.server_addr, port);
     let mut stream = connect_vnet_server(cfg, &server).await?;
 
     // ① 注册。token 字段放的是**privilege_key**（不是原始密钥）——
     //    与普通控制连接的 `Login.privilege_key` 完全同一套语义。
-    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let ts = frpx_common::util::now_unix_secs() as i64;
     let cred = current_credential(cfg, token_source).await?;
     let reg = VnetRegister {
         client: cfg.client_id.clone(),
@@ -216,8 +216,8 @@ async fn session(
         None => {
             let gw = resp.gateway.clone();
             let spec_for_open = spec.clone();
-            // Linux：内核展开 `nfrp%d` 模板挑号；Windows：Wintun 不展开 %d，
-            // 每次建卡都生成 `nfrp-<pid>-<seq>-<rand>` 的唯一适配器名，否则
+            // Linux：内核展开 `frpx%d` 模板挑号；Windows：Wintun 不展开 %d，
+            // 每次建卡都生成 `frpx-<pid>-<seq>-<rand>` 的唯一适配器名，否则
             // 同一台机器上的多个 VNet 客户端会撞进同一个适配器。
             let tun_name = platform_tun_name();
             // Windows 的建卡/配地址会同步跑 PowerShell；别占住 Tokio worker。
@@ -276,7 +276,7 @@ async fn session(
 /// （250ms 错峰、首个成功即返回、整组共享 `dialServerTimeout` 预算；`0` = 不设
 /// 总超时但仍错峰并行）。
 async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStream> {
-    let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, server)
+    let addrs = frpx_common::dns::resolve_all_with(&cfg.dns_server, server)
         .await
         .with_context(|| format!("解析 VirtualNet 服务端地址 {server} 失败"))?;
     if addrs.is_empty() {
@@ -291,7 +291,7 @@ async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStre
     } else {
         Some(tokio::time::Instant::now() + Duration::from_secs(cfg.dial_server_timeout as u64))
     };
-    let stream = nfrp_common::httpc::connect_happy_eyeballs(&addrs, deadline)
+    let stream = frpx_common::httpc::connect_happy_eyeballs(&addrs, deadline)
         .await
         .with_context(|| {
             format!(
@@ -517,7 +517,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::vnet::MAX_FRAME;
+    use frpx_common::vnet::MAX_FRAME;
 
     /// 回归测试（对应官方 v0.71.1 的 VNet 重连退避）：
     /// 连续失败要指数增长，但必须有 300 秒硬上限。
@@ -558,7 +558,7 @@ mod tests {
     fn 永久性_tun_创建失败可被识别() {
         let wintun = anyhow::anyhow!(
             "创建虚拟网卡失败（需要 root 或 CAP_NET_ADMIN）：\
-             创建 Wintun 适配器 [nfrp-1234-0-9f8e7d6c5b4a] 被拒绝（拒绝访问）"
+             创建 Wintun 适配器 [frpx-1234-0-9f8e7d6c5b4a] 被拒绝（拒绝访问）"
         );
         assert!(
             is_permanent_tun_setup_failure(&wintun),
@@ -599,7 +599,7 @@ mod tests {
         let mut expected = Vec::new();
         for p in &payloads {
             batch.push(p).unwrap();
-            expected.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+            expected.extend_from_slice(&frpx_common::vnet::encode_frame(p).unwrap());
         }
         assert_eq!(batch.bytes(), expected.as_slice());
         assert_eq!(batch.len(), expected.len());
@@ -782,7 +782,7 @@ mod tests {
         );
         let got: Vec<u8> = writes.iter().flatten().copied().collect();
         let expected: Vec<u8> = (0..PACKETS)
-            .flat_map(|_| nfrp_common::vnet::encode_frame(&payload).unwrap())
+            .flat_map(|_| frpx_common::vnet::encode_frame(&payload).unwrap())
             .collect();
         assert_eq!(got, expected, "批量写出的线格式必须与逐帧一致");
     }
@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(
             writes[0],
-            nfrp_common::vnet::encode_frame(&payload).unwrap()
+            frpx_common::vnet::encode_frame(&payload).unwrap()
         );
     }
 
@@ -830,7 +830,7 @@ mod tests {
         let payloads: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8 + 1; 64 + i * 37]).collect();
         let mut wire = Vec::new();
         for p in &payloads {
-            wire.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+            wire.extend_from_slice(&frpx_common::vnet::encode_frame(p).unwrap());
         }
 
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -865,9 +865,9 @@ mod tests {
         let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![0x40 + i as u8; 700 + i * 13]).collect();
         let mut wire = Vec::new();
         for p in &payloads[..4] {
-            wire.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+            wire.extend_from_slice(&frpx_common::vnet::encode_frame(p).unwrap());
         }
-        let fifth = nfrp_common::vnet::encode_frame(&payloads[4]).unwrap();
+        let fifth = frpx_common::vnet::encode_frame(&payloads[4]).unwrap();
         let split = fifth.len() / 2;
         wire.extend_from_slice(&fifth[..split]);
 
@@ -926,7 +926,7 @@ mod tests {
 
         let mut wire = Vec::new();
         for p in [&max_ok, &too_big, &after] {
-            wire.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+            wire.extend_from_slice(&frpx_common::vnet::encode_frame(p).unwrap());
         }
 
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1045,7 +1045,7 @@ mod tests {
         let task = tokio::spawn(async move { relay_io(sock_rd, sock_wr, &mut tun).await });
 
         // 先塞一个 socket → TUN 的帧，并等 relay 走到 `tun.write_all` 的 Pending。
-        let blocked = nfrp_common::vnet::encode_frame(&[0x77u8; 1400]).unwrap();
+        let blocked = frpx_common::vnet::encode_frame(&[0x77u8; 1400]).unwrap();
         peer_sock.write_all(&blocked).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -1058,7 +1058,7 @@ mod tests {
             .await
             .expect("TUN 写阻塞时 TUN → socket 方向仍应把帧发出来")
             .unwrap();
-        let got = nfrp_common::vnet::take_frame(&mut wire)
+        let got = frpx_common::vnet::take_frame(&mut wire)
             .unwrap()
             .expect("应收到一个完整帧");
         assert_eq!(got, tun_pkt);
@@ -1086,7 +1086,7 @@ mod tests {
         // 测试自己先不读 socket，所以对端的 write_all 必须放到独立任务里，
         // 否则它会和 relay 的写互相等待。
         let inbound = vec![0x77u8; 1400];
-        let wire = nfrp_common::vnet::encode_frame(&inbound).unwrap();
+        let wire = frpx_common::vnet::encode_frame(&inbound).unwrap();
         let writer = tokio::spawn(async move {
             let mut peer_sock = peer_sock;
             peer_sock.write_all(&wire).await.unwrap();

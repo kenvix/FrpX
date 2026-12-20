@@ -42,7 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nfrp_common::frp::{
+use frpx_common::frp::{
     conn::{FrpConn, CONN_WRITE_TIMEOUT},
     msg::{
         FrpMessage, NatHoleClient, NatHoleDetectBehavior, NatHoleReport, NatHoleResp, NatHoleSid,
@@ -63,7 +63,7 @@ const WAIT_CLIENT: Duration = Duration::from_secs(10);
 /// 响应并开始监听随机端口 / 发低 TTL 探测包；sender 本身还要再睡
 /// `SendDelayMs`（mode4 为 3 秒）。少了这 1 秒，mode4 下 receiver 的 256 个
 /// 随机端口 + 端口范围探测还没铺开，sender 的随机端口包就已打过来
-/// （真实网络 NS-OC bothOfficial / nfrpQueen 可稳定复现）。
+/// （真实网络 NS-OC bothOfficial / frpxQueen 可稳定复现）。
 const SENDER_RESPONSE_DELAY: Duration = Duration::from_secs(1);
 
 /// 最多同时保留多少条未配对会话。每条只存几个地址字符串，但仍要防
@@ -1064,8 +1064,8 @@ pub fn start_session(
 
     let sid = format!(
         "{}{}",
-        nfrp_common::util::now_unix_secs(),
-        nfrp_common::util::new_run_id()
+        frpx_common::util::now_unix_secs(),
+        frpx_common::util::new_run_id()
     );
     let provider_client = entry.client.clone();
     let session = Session {
@@ -1463,11 +1463,11 @@ fn detect_behavior(
 /// 判断当前会话实际能收多大的消息体。
 pub(crate) fn control_message_body_limit(client: &ClientState) -> usize {
     match client.wire_version() {
-        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
-        nfrp_common::frp::WireVersion::V1 if client.caps().udp_large => {
-            nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize
+        frpx_common::frp::WireVersion::V2 => frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        frpx_common::frp::WireVersion::V1 if client.caps().udp_large => {
+            frpx_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize
         }
-        nfrp_common::frp::WireVersion::V1 => nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+        frpx_common::frp::WireVersion::V1 => frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
     }
 }
 
@@ -1552,7 +1552,7 @@ fn max_fitting_prefix_count(len: usize, mut fits: impl FnMut(usize) -> bool) -> 
 ///
 /// 收缩顺序：先只截短 `error`（保留 `transaction_id`）；再从尾部截断
 /// `candidate_addrs`、`assisted_addrs`（保留前缀，仍可继续打洞）；再丢仅用于
-/// PROXY 头 / 插件 XFF 的 NFRP 扩展字段；再省 `detect_behavior` 的可选探测
+/// PROXY 头 / 插件 XFF 的 FrpX 扩展字段；再省 `detect_behavior` 的可选探测
 /// 参数和 `protocol`；再丢整个探测行为；最后才放弃 `transaction_id` / `sid`。任一步
 /// 放得下就停，确保交给 `CtrlCmd::Send` 的消息不会超过对端当前控制帧上限
 /// （否则 `send_msg` 报错会让整条控制连接退出）。
@@ -1564,7 +1564,7 @@ pub(crate) fn fit_nat_hole_resp(mut resp: NatHoleResp, limit: usize) -> NatHoleR
     let full_error = std::mem::take(&mut resp.error);
     let had_error = !full_error.is_empty();
 
-    // 1) 只缩短 error，尽量保留 transaction_id（官方 / NFRP 客户端都按它找等待者）。
+    // 1) 只缩短 error，尽量保留 transaction_id（官方 / FrpX 客户端都按它找等待者）。
     //    空 error 会被客户端当成成功，所以只有留下非空前缀时才在这里返回。
     if had_error && !resp.transaction_id.is_empty() {
         let mut probe = resp.clone();
@@ -1616,7 +1616,7 @@ pub(crate) fn fit_nat_hole_resp(mut resp: NatHoleResp, limit: usize) -> NatHoleR
         return resp;
     }
 
-    // 4) 丢仅用于 PROXY 头 / 插件 XFF 的 NFRP 扩展字段。
+    // 4) 丢仅用于 PROXY 头 / 插件 XFF 的 FrpX 扩展字段。
     resp.src_addr.clear();
     resp.src_port = 0;
     resp.dst_addr.clear();
@@ -1839,7 +1839,7 @@ mod tests {
         pool::{CtrlCmd, WorkItem},
         registry::{Registry, ServerLimits},
     };
-    use nfrp_common::frp::{conn::FrpConn, WireVersion};
+    use frpx_common::frp::{conn::FrpConn, WireVersion};
     use tokio::sync::mpsc;
 
     fn client_with(
@@ -1857,7 +1857,7 @@ mod tests {
             tx,
             Duration::from_secs(60),
             Duration::from_secs(10),
-            nfrp_common::frp::msg::NfrpCaps {
+            frpx_common::frp::msg::FrpxCaps {
                 udp_large,
                 ..Default::default()
             },
@@ -3298,7 +3298,7 @@ mod tests {
     /// 对端能按顺序读到 `StartWorkConn` / `NatHoleSid`，随后是干净 EOF。
     #[tokio::test]
     async fn nat_hole_sid_over_yamux_is_readable_then_clean_eof() {
-        use nfrp_common::frp::mux::{serve, MuxSession};
+        use frpx_common::frp::mux::{serve, MuxSession};
         use tokio::io::AsyncWriteExt as _;
 
         // 用真实 TCP 回环建 yamux 会话（与生产 tcpMux 一致；tokio duplex 与

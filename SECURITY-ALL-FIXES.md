@@ -1,4 +1,4 @@
-# NFrp 安全修复总文档（全部轮次整合）
+# FrpX 安全修复总文档（全部轮次整合）
 
 **整合日期** 2026-10-25（2026-10-29 增补：总览表重写、发布通道收口）  
 **覆盖轮次** 第一轮 ~ 第十七轮（共 14 份报告 + 第十七轮 + 发布通道）  
@@ -54,7 +54,7 @@
 
 ---
 
-# NFrp 安全修复报告
+# FrpX 安全修复报告
 
 日期 2026-10-04（一）/ 10-05（二、三）/ 10-13（四）/ 10-15（五）/ 10-16（六）/ 10-17（七、八、九）
 范围 全仓（common / client / server 三个 crate、184 个依赖、Docker / CI / 打包链路）
@@ -323,7 +323,7 @@ H3 那条正是因此暴露出假通过 —— 如果只跑一遍绿灯就收工
 - OIDC 的 alg 白名单 / 先验签后信 claim / kid fail-closed / exp 无 skew 重放窗口。
 - `cargo audit` 实跑 exit 0；unmaintained 交叉比对中唯一命中的 `ring` 是误报
   （三条公告分别"已撤回"/"`unaffected = <0.17`"/"`patched >= 0.17.12`"，锁定 0.17.14 全豁免）。
-- Dockerfile 有 `USER nfrp`（非 root）；compose 无 docker.sock / privileged /
+- Dockerfile 有 `USER frpx`（非 root）；compose 无 docker.sock / privileged /
   多余端口，挂载均 `:ro`。
 
 ## ⚠️ 第二轮如实标注的"不足为患"项
@@ -351,7 +351,7 @@ H3 那条正是因此暴露出假通过 —— 如果只跑一遍绿灯就收工
 
 **问题** `dashboard_user` 为空时鉴权整块被跳过。面板跟随 `bind_addr`（默认 `0.0.0.0`），
 于是匿名者可读 `/api/status`（全部客户端与代理名）、`/api/clients/kick` 踢掉任意客户端
-（**无条件生效 连能力协商都不需要**）、对 nfrp 客户端还能 `POST /api/proxies/add` 直接开公网端口。
+（**无条件生效 连能力协商都不需要**）、对 frpx 客户端还能 `POST /api/proxies/add` 直接开公网端口。
 
 **实证** 独立工程 `tmp/panel_noauth_repro/` 跑出对照
 
@@ -472,7 +472,7 @@ H3 那条正是因此暴露出假通过 —— 如果只跑一遍绿灯就收工
 **修法** 两道检查（只对写操作）
 
 1. 带 `Origin` 就必须是本机回环来源（浏览器跨站请求必带 Origin 命令行默认不带 所以不误伤脚本）
-2. 写操作必须带 `X-Nfrp-Client: 1` —— 自定义头触发 CORS 预检 本界面不回应预检
+2. 写操作必须带 `X-Frpx-Client: 1` —— 自定义头触发 CORS 预检 本界面不回应预检
    ⇒ 跨站写请求根本发不出去
 3. 非回环 + 无凭据 ⇒ **拒绝启动**（`check_web_server_is_safe()`，**必须在 bind 之前**）
 
@@ -641,9 +641,9 @@ H3 那条正是因此暴露出假通过 —— 如果只跑一遍绿灯就收工
 
 | 文件 | 内容 | 是否会被上传 |
 |---|---|---|
-| `tmp/gh-token.txt` | GitHub PAT（`github_pat_` 前缀） | **否**（`gh_upload.py` 的 `SRC = ROOT / "nfrp"`） |
-| `android/keystore/CREDENTIALS.txt`<br>`android/dist/keystore/CREDENTIALS.txt` | APK 签名口令明文 | **否**（在 `nfrp/` 之外） |
-| `nfrp/dist/keys/release.key` | Ed25519 发布签名私钥 | **否**（被 `.gitignore` 的 `/dist` 挡住 已实测确认） |
+| `tmp/gh-token.txt` | GitHub PAT（`github_pat_` 前缀） | **否**（`gh_upload.py` 的 `SRC = ROOT / "frpx"`） |
+| `android/keystore/CREDENTIALS.txt`<br>`android/dist/keystore/CREDENTIALS.txt` | APK 签名口令明文 | **否**（在 `frpx/` 之外） |
+| `frpx/dist/keys/release.key` | Ed25519 发布签名私钥 | **否**（被 `.gitignore` 的 `/dist` 挡住 已实测确认） |
 
 **好消息** 泄露路径是封闭的 以上都不会被推上 GitHub 或打发布包。
 
@@ -656,7 +656,7 @@ H3 那条正是因此暴露出假通过 —— 如果只跑一遍绿灯就收工
 - 配了 `dashboard_port` 但绑非回环、又没配 `dashboard_user` 的**现有部署会起不来**。
   错误信息里给了三条出路。这是有意为之（那正是漏洞场景）。
 - 客户端 `[webServer]` 监听非回环且无凭据 同样会拒绝启动。
-- 调本地管理界面写接口的命令行脚本需要加 `X-Nfrp-Client: 1` 头。
+- 调本地管理界面写接口的命令行脚本需要加 `X-Frpx-Client: 1` 头。
 
 ### 公开 API
 
@@ -701,7 +701,7 @@ Cargo.lock                  rustls 0.23.45
 
 ---
 
-# NFrp 第四轮安全修复报告（v0.5.5）
+# FrpX 第四轮安全修复报告（v0.5.5）
 
 日期 2026-10-13
 范围 全仓（common / server / client 三个 crate、打包与发布链路）
@@ -841,12 +841,12 @@ DEBUG yamux stream 结束：工作连接凭证不符（privilege_key 不是本�
 
 而 README 明确承诺"官方客户端不需要改任何配置就能连上"，**不能这么修**。
 
-**最终方案（既不破坏互通、又堵住劫持）**：新增能力位 `NfrpCaps::work_conn_cred`：
+**最终方案（既不破坏互通、又堵住劫持）**：新增能力位 `FrpxCaps::work_conn_cred`：
 
 | 客户端 | 服务端的处理 |
 |---|---|
-| **声明了**该能力（NFrp ≥ 0.5.5 恒声明） | 工作连接**必须**带正确凭证，**空凭证也拒** |
-| **没声明**（官方 frpc、老版 NFrp） | 退回"要求源 IP 与控制连接一致" |
+| **声明了**该能力（FrpX ≥ 0.5.5 恒声明） | 工作连接**必须**带正确凭证，**空凭证也拒** |
+| **没声明**（官方 frpc、老版 FrpX） | 退回"要求源 IP 与控制连接一致" |
 
 ★ 关键洞察：这个能力位是**受害者自己**在登录时声明的，**攻击者改不了**。
 所以"拿 run_id 冒充"在这条路径上彻底断了 —— 而且**同 IP 也拦得住**
@@ -854,7 +854,7 @@ DEBUG yamux stream 结束：工作连接凭证不符（privilege_key 不是本�
 
 **复测**：
 - 官方 frpc 0.71.0 经本服务端 **转发成功**（互通保住，`tmp/audit4-interop-a1.py`）
-- NFrp 客户端的四种伪造形态**全部被拒**（`tmp/audit4-verify-A2b.py`），
+- FrpX 客户端的四种伪造形态**全部被拒**（`tmp/audit4-verify-A2b.py`），
   日志分别是 `该会话声明了工作连接凭证能力，但本次工作连接未携带凭证`
   与 `工作连接凭证不符`
 - 646 条测试全绿（含 18 条 e2e）
@@ -945,7 +945,7 @@ func (auth *TokenAuthSetterVerifier) VerifyLogin(m *msg.Login) error {
 }
 ```
 
-（源码：`pkg/auth/token.go`，本轮已核对。）**所以这是继承的协议设计，不是 NFrp 独有缺陷。**
+（源码：`pkg/auth/token.go`，本轮已核对。）**所以这是继承的协议设计，不是 FrpX 独有缺陷。**
 
 **处理**：
 - 加**窗口校验**会拒绝重放，但需要权衡"时钟偏差的客户端"——
@@ -1200,7 +1200,7 @@ RFC 6455 §5.1 的两个 MUST 都没做：未掩码的**客户端**帧被照常�
 
 ---
 
-# NFrp 安全修复报告 · 第五轮（v0.5.6）
+# FrpX 安全修复报告 · 第五轮（v0.5.6）
 
 日期 2026-10-15
 范围 全仓（common / server / client 三个 crate、配置解析、UDP/TLS 传输、打包链路）
@@ -1799,7 +1799,7 @@ INI 路径既大小写敏感、又不报未知键，**两个特性叠加成了"�
 
 **但最终的体积代价让这个改动不划算**（同一份源码、只切 panic 策略）：
 
-| 策略 | nfrp-server | nfrp-client | 代价 |
+| 策略 | frpx-server | frpx-client | 代价 |
 |---|---|---|---|
 | `abort`（**本版采用**） | 3,780,096 B | 3,845,632 B | — |
 | `unwind` | 5,637,632 B | 5,792,256 B | **+49.1% / +50.6%** |
@@ -1820,7 +1820,7 @@ INI 路径既大小写敏感、又不报未知键，**两个特性叠加成了"�
 ★★ **这里记录一次我自己的测量错误**：第一版我量出"两种配置体积**逐字节相同**"，
 并据此写了"差异被 strip+LTO 吃掉"。**那个结论是错的** —— 本机设了
 `CARGO_TARGET_DIR=<构建目录>`，而我两次都在读
-`nfrp/target/release/` 里**同一个上一次发版的旧文件**。
+`frpx/target/release/` 里**同一个上一次发版的旧文件**。
 用 `cargo metadata` 确认真实 target 目录后重测，才得到上面 +50% 的真实数字。
 
 ⇒ **"测量结果反直觉"时，先怀疑测量本身，尤其要确认自己读的是不是刚产出的那个文件。**
@@ -1965,7 +1965,7 @@ M4 改段名小写后，`sec.name == "DEFAULT"` 那处判断必须同步改 —�
 - **教训**（本项目已记录过一次同类事故）：**绝不用 PowerShell 的
   `Set-Content` / `Get-Content -Raw` 往返读写含中文的 UTF-8 文件** ——
   一律用 Python 显式 `encoding="utf-8"`。
-- 损坏版本保留在 `nfrp/Cargo.toml.corrupted` 供对照，可安全删除。
+- 损坏版本保留在 `frpx/Cargo.toml.corrupted` 供对照，可安全删除。
 
 ---
 
@@ -2000,7 +2000,7 @@ M4 改段名小写后，`sec.name == "DEFAULT"` 那处判断必须同步改 —�
 
 ---
 
-# NFrp v0.5.7 安全修复报告（第六轮）
+# FrpX v0.5.7 安全修复报告（第六轮）
 
 日期 2026-10-15
 来源 第六轮安全审计（渗透视角，参考 [KeygraphHQ/shannon](https://github.com/KeygraphHQ/shannon) 方法论）
@@ -2503,7 +2503,7 @@ F 组 ACL/面板矩阵、G 组客户端），只留下了脚本与部分中间�
 
 ---
 
-# NFrp v0.5.8 安全修复报告（第七轮）
+# FrpX v0.5.8 安全修复报告（第七轮）
 
 日期 2026-10-17
 来源 第七轮安全审计（分组并行：A 资源耗尽 / B 传输数据面 / C 并发状态 / D HTTP / E 客户端 / F ACL 与面板）
@@ -2559,7 +2559,7 @@ E-1（回环白名单无条件放行字面量 `localhost`）、C-1（VNet 转发
 - **实测**（`tmp/audit7/d_independent/repro_d71_smuggle.py`，**9/9**）：
   后端回 `TE: chunked, identity`，两个域名同连接 pipeline ⇒ 严格下游只解析出
   **1 条**响应，Bob 的响应体混进 Alice 的响应 —— **跨用户响应走私**。
-- **修复**：响应侧两处统一改用 `nfrp_common::http_relay::is_chunked(&resp)`
+- **修复**：响应侧两处统一改用 `frpx_common::http_relay::is_chunked(&resp)`
   并共用同一变量；不支持的 TE ⇒ `framed=false` ⇒ `Connection: close` 安全失败。
 - **守卫**：端到端脚本（9/9）。⚠ 诚实记录：配套单测守的是 helper
   （本来没坏的那个），退掉修复仍全绿 —— 属"**测试测错了对象**"；
@@ -2728,7 +2728,7 @@ E-1（回环白名单无条件放行字面量 `localhost`）、C-1（VNet 转发
 注释却声称"防伪造"
 
 - **根因**：与官方 frp 行为相同（官方 `ReverseProxy.Rewrite` 删的正是同样 3 个），
-  非 NFrp 回归；但头注释把语义描述成"防伪造"，与实现有落差。
+  非 FrpX 回归；但头注释把语义描述成"防伪造"，与实现有落差。
 - **修复**：补上 `Forwarded` 的剥离；注释收敛为"对齐官方口径，
   其余头为业务可能需要而保留"。
 
@@ -2753,7 +2753,7 @@ E-1（回环白名单无条件放行字面量 `localhost`）、C-1（VNet 转发
 | B | 多条 | yamux 8/8（3000 流、错 token 被拒、畸形帧安全）；QUIC 8/8（垃圾/500 伪造 Initial 全安全）；TLS 记录层畸形全被 rustls 拒绝；vnet token 全拒；WebSocket 精确前 10 字节判据（鉴权未被绕过） |
 | C | 多条 | 端口/域名 TOCTOU 40 轮 0 双成功；配额 churn 无泄漏（`conns_active` 恒回落）；状态机 16/16 不崩无越权；热重载 ~28000 请求 0 全断窗口；面板并发写 12/12 恰好 1 条成功 |
 | D | 25 条 | PROXY protocol 伪造源 IP **不存在**（服务端根本不解析入站 PROXY 头）；tcpmux 21+17 畸形无打错后端；SNI 37 种畸形失败关闭；面板 23 种畸形请求行全 401 |
-| E | 24 条 | `X-Nfrp-Client` 大小写穷举 2048 种全部正确判等；DNS rebinding 排除；static_file 31 向量全 403；第六轮遗留 health_check SSRF 哨兵零命中 |
+| E | 24 条 | `X-Frpx-Client` 大小写穷举 2048 种全部正确判等；DNS rebinding 排除；static_file 31 向量全 403；第六轮遗留 health_check SSRF 哨兵零命中 |
 | F | 多项 | 面板鉴权矩阵 421 条探针零高/零中（3 条低危见第八轮 F8-L1/L2/L3） |
 
 ---
@@ -2779,7 +2779,7 @@ E-1（回环白名单无条件放行字面量 `localhost`）、C-1（VNet 转发
 
 ---
 
-# NFrp v0.5.8 安全修复报告（第八轮）
+# FrpX v0.5.8 安全修复报告（第八轮）
 
 日期 2026-10-17
 来源 第八轮安全审计（收尾轮：第七轮遗留 B-1 实弹复现 + 面板鉴权矩阵复建 + TLS 入站插件数据面）
@@ -2965,7 +2965,7 @@ F7-1 的"边界"段）。
 
 ---
 
-# NFrp v0.5.9 安全修复报告（第九轮）
+# FrpX v0.5.9 安全修复报告（第九轮）
 
 日期 2026-10-17
 来源 第九轮安全审计 —— 覆盖 v0.5.8 发版总结**逐字声明"仍需系统审计"**的面
@@ -3219,7 +3219,7 @@ t=46s 探针全部 `closed`；囤积 40s 后 **0/300 存活**、句柄 delta=12�
 * 根因（源码）：`visitor.rs::check_user` 在 v0.5.7（第六轮 D-2）加了一行
   `if visitor_user.is_empty() { return false; }` —— 而 **`user` 本来就是可选项**：
   双方都不配时官方 frps 走"空 `allow_users` ⇒ 只允许 provider 自己的 user"
-  ⇒ `"" == ""` 放行。nfrp 把这条**合法默认路径**一并拒了
+  ⇒ `"" == ""` 放行。frpx 把这条**合法默认路径**一并拒了
   ⇒ **默认配置下 stcp/xtcp visitor 完全不可用**。
 * 旁证：同一 `check_user` 的既有测试注释自己写着"（除非 provider_user 本身
   是空）"——与实现矛盾。
@@ -3379,11 +3379,11 @@ pub fn server_config(alpn: &[u8]) -> Result<quinn::ServerConfig> {
 
 | 常量 | 值 | 位置 |
 |---|---|---|
-| `frp::quic::ALPN` | `b"nfrp-frp"` | `quic.rs:32` |
-| `p2p::ALPN` | **`b"nfrp-xtcp"`** | `p2p.rs:166` |
+| `frp::quic::ALPN` | `b"frp"` | `quic.rs:33` |
+| `p2p::ALPN` | **`b"frp"`** | `p2p.rs:166` |
 
 但 **`quic::server_config` 只有 2 处调用**（`quic.rs:143` / `:354`），**都传 `ALPN`**；
-而 xtcp 的 `b"nfrp-xtcp"` 走的是 `client/src/p2p.rs:778` 里**独立的 `SERVER_CFG`**，
+而 xtcp 的 QUIC 配置走的是 `client/src/p2p.rs:778` 里**独立的 `SERVER_CFG`**，
 **不共用这个缓存** ⇒ 实际不存在串 ALPN。
 
 ⇒ **这是「靠巧合安全」**，不是当下可利用的缺陷。
@@ -3518,7 +3518,7 @@ v0.5.8 声明未审计的 6 个面，本轮**全部系统覆盖**：
 
 ---
 
-# NFrp 安全审计报告 · 第十轮（第 N 轮）
+# FrpX 安全审计报告 · 第十轮（第 N 轮）
 
 本文件是第十轮审计的完整记录，含两部分：
 
@@ -3532,7 +3532,7 @@ v0.5.8 声明未审计的 6 个面，本轮**全部系统覆盖**：
 
 ---
 
-# 第一部分 · NFrp v0.5.10 安全复扫报告（2026-10-17）
+# 第一部分 · FrpX v0.5.10 安全复扫报告（2026-10-17）
 
 日期 2026-10-17
 来源 第十轮安全审计 —— 对 **v0.5.9 正式发布产物**做全量复扫（第四~九轮全部电池逐项重跑 + 质量门）
@@ -3563,7 +3563,7 @@ rebind/c03、r6-e2e、r5-h1、r5-h3）全部分诊为**探针自身的问题**�
 1. **`cleanup_mine.py` 宽泛子串误杀**（r6-web-b0 假红）：清理规则按命令行子串匹配，
    连同主脚本一起杀掉；根因还叠加 Windows workbuddy venv 的 `python.exe` 是
    redirector（`getppid()` 不指向直接调用者，按父进程跳过无效）。
-   修：规则收窄为 `nfrp-client` / `nfrp-server` / `fake_frps.py` 三个精确目标。
+   修：规则收窄为 `frpx-client` / `frpx-server` / `fake_frps.py` 三个精确目标。
 2. **e1 CSRF 判据拆两组**（webauth）：「缺头 / 头名不等价」必须 403；
    「值任意 / 头名大小写等价」不得按 403 处理（与第九轮排除 #2 的"只判存在性"结论对齐）。
 3. **e1 Basic 认证判据**（webauth）：RFC 7235 允许的 scheme 大小写 / 多空格形式放行（200）；
@@ -3630,11 +3630,11 @@ rebind/c03、r6-e2e、r5-h1、r5-h3）全部分诊为**探针自身的问题**�
 
 ### 0.1 审计对象与身份链
 
-- 源码 = `<工作区>\nfrp`（0.5.10）。与 v0.5.10 源码快照 `tmp\nfrp-src-0510.tar.gz`
+- 源码 = `<工作区>\frpx`（0.5.10）。与 v0.5.10 源码快照 `tmp\frpx-src-0510.tar.gz`
   逐文件 SHA256 比对：**101 相同 / 0 内容不同 / 0 仅快照有 / 8 仅本体有（全部 `dist\*` 发布产物）**
   ⇒ 当前源码与发布快照逐字节一致（证据：`tmp\audit-r10\diff_snap.py`）。
-- 发布件链（发布日已逐字节核验）：`release\nfrp-server.exe`（`BF9C7D99DA7DF82B…`）、
-  `release\nfrp-client.exe`（`1126777622078928…`）= dist zip 内容 = GitHub 发布资产。
+- 发布件链（发布日已逐字节核验）：`release\frpx-server.exe`（`BF9C7D99DA7DF82B…`）、
+  `release\frpx-client.exe`（`1126777622078928…`）= dist zip 内容 = GitHub 发布资产。
   尺寸 3,439,104 / 3,494,400 B。今日复核：该批 release 产物未被触碰（mtime 仍 2026-10-17 23:01）。
 
 ### 0.2 环境
@@ -3653,7 +3653,7 @@ rebind/c03、r6-e2e、r5-h1、r5-h3）全部分诊为**探针自身的问题**�
 
 | 门 | 命令 | rc |
 |---|---|---|
-| build | `cargo build --release -p nfrp-server -p nfrp-client` | 0 |
+| build | `cargo build --release -p frpx-server -p frpx-client` | 0 |
 | fmt | `cargo fmt --all --check` | 0 |
 | clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0（0 告警） |
 | test | `cargo test --workspace` | 0 —— **732 通过 / 0 失败**（7 个 target，与发布时一致） |
@@ -3666,7 +3666,7 @@ rebind/c03、r6-e2e、r5-h1、r5-h3）全部分诊为**探针自身的问题**�
 - 首跑 `cargo test` rc=101：3 个 client `store` 安全测试红
   （`merge_initial_也要挡住危险条目` / `store_里四种本机资源字段都要拦` /
   `store_里的危险字段必须在恢复时被拦下`），且 cargo 认为"无需重编"。
-- 定位证据：该测试二进制 `debug\deps\nfrp_client-e51a…exe` mtime = **2026-10-17 23:37**
+- 定位证据：该测试二进制 `debug\deps\frpx_client-e51a…exe` mtime = **2026-10-17 23:37**
   （另一 Agent 时段）；panic 行号 496/538/585 对当前源码 516/558/603（差 20/20/18 行）；
   server 侧 replay 出 `live_view` never used 伪警（当前源码 `reload.rs:309` 正在使用它）
   ⇒ **二进制来自另一棵源码树**，与当前源码无关。
@@ -3693,7 +3693,7 @@ rebind/c03、r6-e2e、r5-h1、r5-h3）全部分诊为**探针自身的问题**�
 | Stage | 内容 | 状态 |
 |---|---|---|
 | 1 | Miri（nightly；可编译测试子集；并发项 many-seeds） | **部分完成**：编译 362 测试；`frp_config` 38/38 + WS 纯函数 1/1 通过；tokio/mio Windows IOCP 不可执行；Linux TUN 未覆盖（详见文末 Stage 1 节） |
-| 2 | ASan / TSan（Windows MSVC 先试；TSan 走云端 Linux 或如实记未执行） | **部分完成**：ASan 下 `nfrp-common` 371/371、`nfrp-server` 238/238 通过；TSan 在 Windows MSVC 不可用，未执行 |
+| 2 | ASan / TSan（Windows MSVC 先试；TSan 走云端 Linux 或如实记未执行） | **部分完成**：ASan 下 `frpx-common` 371/371、`frpx-server` 238/238 通过；TSan 在 Windows MSVC 不可用，未执行 |
 | 3 | cargo-vet + cargo-deny（供应链） | **部分完成**：`cargo deny check` 四项全绿；`cargo audit` 修复 3 条通告后清零；`cargo vet` 仅初始化 184 条 exemption，**不等于已审计** |
 | 4 | PSF 状态机（不可得则降级手工状态探针） | **降级完成**：新增真实 e2e 乱序消息探针，服务端不崩且后续合法注册成功 |
 | 5 | Phaedra 字段 fuzz（不可得则降级定向变异） | **降级完成**：1200 次确定性 TOML 变异，解析器未 panic |
@@ -3748,10 +3748,10 @@ rebind/c03、r6-e2e、r5-h1、r5-h3）全部分诊为**探针自身的问题**�
 命令：
 
 ```text
-cargo +nightly miri test -p nfrp-common --lib --no-run
+cargo +nightly miri test -p frpx-common --lib --no-run
 ```
 
-结果：**成功**。`nfrp-common` 及其依赖（tokio、rustls、ring 相关构建脚本等）在
+结果：**成功**。`frpx-common` 及其依赖（tokio、rustls、ring 相关构建脚本等）在
 Miri sysroot 下编译通过；证据 `tmp\miri_common_compile.txt`。
 测试清单共 **362** 个（`tmp\miri_common_list.txt`，`-- --list`）。
 
@@ -3760,7 +3760,7 @@ Miri sysroot 下编译通过；证据 `tmp\miri_common_compile.txt`。
 ### A. 配置解析/兼容层（38/38 通过）
 
 ```text
-cargo +nightly miri test -p nfrp-common --lib frp_config:: -- --test-threads=1
+cargo +nightly miri test -p frpx-common --lib frp_config:: -- --test-threads=1
 ```
 
 结果：
@@ -3781,7 +3781,7 @@ test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured;
 ### B. WebSocket 纯函数（1/1 通过）
 
 ```text
-cargo +nightly miri test -p nfrp-common --lib ws::tests::accept_key_matches_rfc_vector -- --test-threads=1
+cargo +nightly miri test -p frpx-common --lib ws::tests::accept_key_matches_rfc_vector -- --test-threads=1
 ```
 
 结果：`1 passed; 0 failed; ... finished in 0.46s`；证据 `tmp\miri_ws_one.txt`。
@@ -3798,7 +3798,7 @@ on OS `windows`
 ```
 
 根因：该测试用 `#[tokio::test]`，tokio 的 Windows IO driver 初始化 `mio` 的
-IOCP；Miri 不支持这个 Windows FFI。**不是 nfrp 的 UB**，是 Miri/Windows 运行时限制。
+IOCP；Miri 不支持这个 Windows FFI。**不是 frpx 的 UB**，是 Miri/Windows 运行时限制。
 证据：`tmp\miri_ws.txt`（16 个 ws 测试，第 1 个通过后中止）。
 
 尝试补 `x86_64-unknown-linux-gnu` nightly target（让 mio 走 epoll）时，
@@ -3825,7 +3825,7 @@ unsafe 路径**。要完整覆盖，需在 Linux 主机装 nightly + miri + rust
 rustup toolchain install nightly --component miri rust-src
 rustup +nightly target add x86_64-unknown-linux-gnu
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
-  cargo +nightly miri test -p nfrp-common --lib -- --test-threads=1
+  cargo +nightly miri test -p frpx-common --lib -- --test-threads=1
 ```
 
 （在 Linux 上还要单独对 `common/src/vnet/tun_linux.rs` 的 unsafe 路径做定向测试。）
@@ -3845,11 +3845,11 @@ MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
 `rust-src` 已安装，`RUSTFLAGS=-Zsanitizer=address`，`-Zbuild-std`。
 
 ```text
-cargo +nightly test -p nfrp-common --lib -Zbuild-std \
+cargo +nightly test -p frpx-common --lib -Zbuild-std \
   --target x86_64-pc-windows-msvc -- --test-threads=1
 # test result: ok. 371 passed; 0 failed; ... finished in 17.15s
 
-cargo +nightly test -p nfrp-server -p nfrp-client --lib -Zbuild-std \
+cargo +nightly test -p frpx-server -p frpx-client --lib -Zbuild-std \
   --target x86_64-pc-windows-msvc -- --test-threads=1
 # test result: ok. 238 passed; 0 failed; ... finished in 14.43s
 ```
@@ -3882,7 +3882,7 @@ Windows MSVC 的 Rust TSan 不受支持；本轮没有 Linux 构建机可用，
 
 ### cargo-deny
 
-新增 `nfrp\deny.toml`（许可证白名单、禁用 wildcard、未知 registry/git 源、
+新增 `frpx\deny.toml`（许可证白名单、禁用 wildcard、未知 registry/git 源、
 RustSec advisory 数据库）。最终：
 
 ```text
@@ -3894,7 +3894,7 @@ advisories ok, bans ok, licenses ok, sources ok
 
 ### cargo-vet（仅基线，不是审计）
 
-`cargo vet init` 生成 `nfrp\supply-chain\{config.toml,audits.toml,imports.lock}`，
+`cargo vet init` 生成 `frpx\supply-chain\{config.toml,audits.toml,imports.lock}`，
 `cargo vet` 输出：
 
 ```text
@@ -3912,7 +3912,7 @@ PSF 工具本轮不可得，降级为真实服务端 e2e 探针：
 合法 `NewProxy` 注册。结果：服务端不崩、不断线，合法注册成功。
 
 ```text
-cargo test -p nfrp-server --test e2e \
+cargo test -p frpx-server --test e2e \
   out_of_state_messages_do_not_kill_control_session -- --nocapture
 # 1 passed
 ```
@@ -3929,7 +3929,7 @@ Phaedra 不可得，降级为确定性 TOML 定向变异：3 个种子 × 400 �
 `Ok`/`Err` 都接受，**panic 即失败**。
 
 ```text
-cargo test -p nfrp-common --lib \
+cargo test -p frpx-common --lib \
   frp_config::tests::定向变异配置不应_panic
 # 1 passed
 ```
@@ -3942,7 +3942,7 @@ cargo test -p nfrp-common --lib \
 实际执行：
 
 ```text
-cargo test -p nfrp-common --lib auth::oidc:: -- --test-threads=1
+cargo test -p frpx-common --lib auth::oidc:: -- --test-threads=1
 # test result: ok. 27 passed; 0 failed
 ```
 
@@ -3985,7 +3985,7 @@ RSA/ES256/ES384 验签、JWKS key 解析、`skip` 语义、subject 与会话 `ru
 验证：
 
 ```text
-cargo test -p nfrp-common --lib
+cargo test -p frpx-common --lib
 # 371 passed（新增 TLS 配置/装载/半配置报错/变异测试）
 
 cargo test --workspace -j 2 -- --test-threads=1
@@ -4013,7 +4013,7 @@ mTLS 已做内存双端真实握手：合法客户端证书通过；不带证书
 
 ---
 
-# NFrp v0.6.0 修复报告（第十一轮）
+# FrpX v0.6.0 修复报告（第十一轮）
 
 日期 2026-10-18
 来源 云端 Linux 测试分诊 —— 修复跨平台测试缺陷 + **照官方 frp 做法重构测试结构**
@@ -4121,7 +4121,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>) -> anyho
 1. `/api/healthz` 免鉴权（容器探针用，只回 `ok`）
 2. Basic Auth 失败 → **401**
 3. 写操作：任何一条 `Origin` 非本机 → **403**
-4. 写操作：缺 `X-Nfrp-Client` 头 → **403**
+4. 写操作：缺 `X-Frpx-Client` 头 → **403**
 5. 其余交给 `route()`
 
 这只是**搬家**，不是改语义。
@@ -4139,7 +4139,7 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>) -> anyho
 
 ### 2.1 `logfile` 测试用了 Windows 专有的"打不开的路径"
 
-**根因**：测试用 `Z:/nfrp-no-such-drive/x.log` 构造错误路径。
+**根因**：测试用 `Z:/frpx-no-such-drive/x.log` 构造错误路径。
 
 * Windows：盘符不存在 ⇒ 打不开 ✓（所以本地一直绿）
 * **Linux：`Z:/...` 是合法的相对路径**（名为 `Z:` 的目录）⇒
@@ -4313,7 +4313,7 @@ p2p 打洞对 `window`（端口预测）参数敏感（云端各 10 次）：
 
 ---
 
-# NFrp v0.6.1 修复报告（Shannon 渗透测试轮）
+# FrpX v0.6.1 修复报告（Shannon 渗透测试轮）
 
 日期 2026-10-20
 来源 **Shannon**（KeygraphHQ 自主 AI 渗透测试器）对本项目的源码 + 运行时审计
@@ -4352,7 +4352,7 @@ Shannon 是 **Keygraph** 的自主 AI 渗透器，核心承诺是 **"No exploit,
 已获得的产物：
 
 * `pre_recon_deliverable.md`（39 KB，架构 / 信任边界 / 全部入口清单）
-* `nfrp_security_report.md`（10 KB）
+* `frpx_security_report.md`（10 KB）
 * 两轮 agent 日志（259 KB）
 
 ---
@@ -4526,7 +4526,7 @@ v3 从 `registry.audit().record(` 起删到配对右括号 + 分号 ⇒ 语法�
 
 ---
 
-# NFrp 第十三轮：负载均衡 / KCP / 健康检查与官方 frp 对齐
+# FrpX 第十三轮：负载均衡 / KCP / 健康检查与官方 frp 对齐
 
 日期 2026-10-20
 本轮性质 **特性对齐 + 缺陷修复**，不是安全审计
@@ -4799,7 +4799,7 @@ req.Host = monitor.header.Get("Host")
 
 ---
 
-# NFrp 第十四轮：测试 flake 消除 + 渗透低危项修复
+# FrpX 第十四轮：测试 flake 消除 + 渗透低危项修复
 
 日期 2026-10-24
 上游来源 **OpenCode** 的渗透测试（`tmp/pentest_round/PENTEST-REPORT.md`）与交接清单
@@ -5130,7 +5130,7 @@ static SEC_HEADERS_WITH_AUTH: [(&str, &str); SEC_HEADERS.len() + 1] = concat_hea
 
 ---
 
-# NFrp 第十五轮：补齐未实现项 + 发现并修掉 OIDC 的 ES256 致命 bug
+# FrpX 第十五轮：补齐未实现项 + 发现并修掉 OIDC 的 ES256 致命 bug
 
 日期 2026-10-24
 来源 第十四轮遗留清单
@@ -5370,7 +5370,7 @@ const VEC_EC_SIG: &[u8] = &[
 
 **动态加载**：全部通过 `LoadLibraryExW` + `GetProcAddress`，**不在链接期依赖
 wintun.dll** —— 没装驱动的机器程序照常启动，只有用到 VirtualNet 时才报错。
-查找顺序：`NFRP_WINTUN_DLL` → exe 目录 → 当前目录 → 系统路径。
+查找顺序：`FRPX_WINTUN_DLL` → exe 目录 → 当前目录 → 系统路径。
 全都找不到时报错**可操作**（含下载地址、架构要求、放置位置）。
 
 ### 为什么用"后台线程 + 通道"而不是接 reactor
@@ -5472,7 +5472,7 @@ future 被 `select!` 取消时那批字节消失。
 
 ---
 
-# NFrp 第十六轮 · 官方 0.71 兼容收尾与真实 e2e（2026-10-25）
+# FrpX 第十六轮 · 官方 0.71 兼容收尾与真实 e2e（2026-10-25）
 
 本文件记录第十轮/第十五轮交接后，对 **官方 frp 0.71 剩余兼容项**、**官方 NatHole / xtcp**、
 **SSH 隧道网关**、**HTTP 插件**、**pprof** 和 **Windows VirtualNet** 的收尾结果。
@@ -5483,7 +5483,7 @@ future 被 `select!` 取消时那批字节消失。
 
 ## 1. 结论先说
 
-- 官方 Windows `frpc.exe 0.71.0` 已与 NFrp 服务端完成**真实 xtcp / NatHole UDP 打洞**，
+- 官方 Windows `frpc.exe 0.71.0` 已与 FrpX 服务端完成**真实 xtcp / NatHole UDP 打洞**，
   visitor 访问成功；不是只看代码或只测登录。
 - 官方 0.71 的控制连接、代理注册、`sshTunnelGateway`、`httpPlugins`、`pprof`、
   `useEncryption` / `useCompression`、`proxyURL`、`dnsServer`、`natHoleStunServer`
@@ -5526,7 +5526,7 @@ future 被 `select!` 取消时那批字节消失。
 
 ### 2.3 真实结果
 
-- 服务端：本地 `nfrp-server`，控制 `28100`；
+- 服务端：本地 `frpx-server`，控制 `28100`；
 - provider / visitor：官方 `frpc 0.71.0`；
 - visitor 本地 `28098`，后端 HTTP `28099`。
 
@@ -5653,9 +5653,9 @@ Windows 只验证 404 / 501（没有 perf signal / `ucontext_t`），不能声�
   有测试用 `wintun.dll` 时真实调用 `WintunCreateAdapter`，断言错误包含
   “拒绝访问”和“管理员”；管理员环境建完即删；无 DLL 时跳过。
 - 缺失 DLL 错误仍由 `缺少_dll_时报错要可操作` 覆盖（含 `wintun.net` 与
-  `NFRP_WINTUN_DLL`）。
+  `FRPX_WINTUN_DLL`）。
 - **未完成**：本次会话 `admin=False`，真实 Wintun 数据面（ping 双向）需提权后跑
-  `cargo test -p nfrp-common -- --ignored 真机`。
+  `cargo test -p frpx-common -- --ignored 真机`。
 
 ---
 
@@ -5675,7 +5675,7 @@ FMT_OK
 
 证据：`tmp/final-handover/workspace-test-2.log`、`clippy3.log`。
 
-云端 Linux release（`CARGO_BUILD_JOBS=2`）已成功编译 `nfrp-server` / `nfrp-client`；
+云端 Linux release（`CARGO_BUILD_JOBS=2`）已成功编译 `frpx-server` / `frpx-client`；
 pprof 端点真实 200。
 
 ---
@@ -5714,20 +5714,20 @@ pprof 端点真实 200。
 # 2026-10-26 · 第十七轮（本地复现报告驱动的 5 项修复）
 
 本轮不是安全审计，而是**外部复现报告的闭环**。报告来自
-《NFrp 本地复现与待修清单-2026-10-26》：在 commit `c7214ab`（0.6.6）上
+《FrpX 本地复现与待修清单-2026-10-26》：在 commit `c7214ab`（0.6.6）上
 **实弹复现**了 4 条问题（其中 3 条仓库从未记录、1 条记录过但没修），另指出
 2 条工程项。全部处理完毕。
 
 | 编号 | 问题 | 严重度 | 状态 |
 |---|---|---|---|
-| NFRP-05 | `/api/status` 手工拼 JSON，控制字符产生非法 JSON | 高（管理面可用性） | 已修 |
-| NFRP-13 | 重复 `Authorization` 取第一个（first-wins） | 中（鉴权差异前置条件） | 已修 |
-| NFRP-07 | `client_id` 换行注入，可伪造日志行 | 中（日志完整性） | 已修 |
-| NFRP-06 | `locations` 前缀匹配被 dot-segment 绕过 | 中（当 ACL 用时无边界） | 已修 |
-| NFRP-09 | 文档称"面板 TLS 未实现"，与代码不符 | 低（文档滞后） | 已修 |
+| FrpX-05 | `/api/status` 手工拼 JSON，控制字符产生非法 JSON | 高（管理面可用性） | 已修 |
+| FrpX-13 | 重复 `Authorization` 取第一个（first-wins） | 中（鉴权差异前置条件） | 已修 |
+| FrpX-07 | `client_id` 换行注入，可伪造日志行 | 中（日志完整性） | 已修 |
+| FrpX-06 | `locations` 前缀匹配被 dot-segment 绕过 | 中（当 ACL 用时无边界） | 已修 |
+| FrpX-09 | 文档称"面板 TLS 未实现"，与代码不符 | 低（文档滞后） | 已修 |
 | 依赖漏洞 | `cargo audit` 报 4 条 RUSTSEC 公告 | 中 | 已清零 |
 
-## NFRP-05　`/api/status` 返回非法 JSON
+## FrpX-05　`/api/status` 返回非法 JSON
 
 **根因**：`status_json()` 用 `format!("{{... {:?} ...}}")` 拼 JSON。Rust 的
 `Debug` 对控制字符输出 `\u{1}`（Rust 语法），JSON 只接受 `\u0001`。
@@ -5745,12 +5745,12 @@ JSON —— 面板 `JSON.parse` 白屏、外部采集器与告警全挂。等效
 
 **回归测试**：`status_json_对控制字符仍然合法`、`status_json_字段齐全`。
 
-## NFRP-13　重复 `Authorization` 头取第一个
+## FrpX-13　重复 `Authorization` 头取第一个
 
 **根因**：`header_value()` 命中第一个同名头就 `return`。
 
 **风险**：单独看不构成绕过（仍需密码）。风险在部署形态：面板前置
-Nginx / WAF / SSO 网关时，上游与 NFrp 对"哪个 `Authorization` 生效"的理解
+Nginx / WAF / SSO 网关时，上游与 FrpX 对"哪个 `Authorization` 生效"的理解
 一旦相反，就是鉴权差异 —— 请求走私类问题的经典前置条件。
 
 **修复**：新增 `unique_header()`，同名安全头出现两次及以上一律 400。
@@ -5759,7 +5759,7 @@ Nginx / WAF / SSO 网关时，上游与 NFrp 对"哪个 `Authorization` 生效"�
 
 **回归测试**：`重复_authorization_被判为畸形`、`重复_authorization_返回_400`。
 
-## NFRP-07　`client_id` 换行注入日志
+## FrpX-07　`client_id` 换行注入日志
 
 **根因**：`info!(%client_id, ...)` 走 `Display`，原样写入，不转义控制字符。
 
@@ -5775,16 +5775,16 @@ OSC 52 剪贴板写入。
 
 **回归测试**：`log_safe_转义控制字符`。
 
-## NFRP-06　`locations` 前缀匹配被 dot-segment 绕过
+## FrpX-06　`locations` 前缀匹配被 dot-segment 绕过
 
 **根因**：`match_location()` 用 `path.starts_with(loc)`，而 `path` 是请求行原文，
 未做百分号解码、未做 dot-segment 归一化，命中后又原样转发。
 
 **复现**：后端会做归一化（nginx / IIS / Apache 默认行为），于是
-`/public/../admin` 在 NFrp 这边命中 `/public`、到后端变成 `/admin`。
+`/public/../admin` 在 FrpX 这边命中 `/public`、到后端变成 `/admin`。
 
 **诚实定性**：上游 `fatedier/frp` 的 `pkg/util/vhost/router.go` 同样是
-`strings.HasPrefix` —— 所以**这不是 NFrp 引入的**，是"对齐上游"的结果。
+`strings.HasPrefix` —— 所以**这不是 FrpX 引入的**，是"对齐上游"的结果。
 但很多用户把 `locations` 当路径级 ACL 用（"只暴露 /public"），实际它不是安全边界。
 
 **修复**：选最保守的方案 —— 请求目标含 dot-segment（`.` / `..`，含 `%2e` /
@@ -5795,7 +5795,7 @@ OSC 52 剪贴板写入。
 
 **回归测试**：`dot_segment_能识别`、`locations_前缀匹配会被_dot_segment_绕过`。
 
-## NFRP-09　文档更正
+## FrpX-09　文档更正
 
 `SECURITY-ALL-FIXES.md` 里"`webServer.tls.*` 面板 HTTPS 未实现"的表述已过时
 （该功能早已实现并有实测），已在原处加**更正说明**并保留原文（不改写历史），
@@ -5951,12 +5951,12 @@ aarch64 任务把它还原出来、放进**自己那个基础镜像更老的容�
 
 | 问题 | 处理 |
 |---|---|
-| 构建目录靠环境变量 `CARGO_TARGET_DIR=D:\cargo-target`，而该目录已被删 | 固定到 `D:\cargo-target-nfrp`，写进 `nfrp/.cargo/config.toml`（本机文件，不入库）；仓库里那份 2026-10-13 的旧 `target/` 归档到 `tmp/target-legacy-20261013/` |
+| 构建目录靠环境变量 `CARGO_TARGET_DIR=D:\cargo-target`，而该目录已被删 | 固定到 `D:\cargo-target-frpx`，写进 `frpx/.cargo/config.toml`（本机文件，不入库）；仓库里那份 2026-10-13 的旧 `target/` 归档到 `tmp/target-legacy-20261013/` |
 | 打包脚本可能读到旧产物 | `release.py pack` 支持 `平台:@release`（从 `cargo metadata` 的 `target_directory` 推导），并在打包后**解包做 sha256 自检**，不一致非零退出 |
 | `dist/release` 只有 3 个包，Release 有 8 个资产 | 补齐（安卓包 + 源码包），并新增 `scripts/verify_dist_matches_release.py` 作为发版闸门 |
 | `dist/android` 并存 0.5.3 ~ 0.6.6 十四份 | 只留当前版本，其余移入 `dist/android/backup/` |
 | crates.io 的 0.6.6 ≠ Release 的 0.6.6，但没人告诉用户 | README 明确写出，并定下"下个版本起先发 crate、再用同一次构建打包 Release" |
-| `nfrp/dist/release` 里还有一份**更早的** 0.6.6（与 Release 字节不同） | 归档为 `nfrp/dist/.legacy-release-20261029/`，交付目录只认仓库上一层 `dist/` |
+| `frpx/dist/release` 里还有一份**更早的** 0.6.6（与 Release 字节不同） | 归档为 `frpx/dist/.legacy-release-20261029/`，交付目录只认仓库上一层 `dist/` |
 | `release.py` 在中文路径下直接崩 | `cargo metadata` 的输出是 UTF-8，而 `text=True` 在简体中文 Windows 上用 GBK 解码 ⇒ 读取线程抛 `UnicodeDecodeError`、`stdout` 变成 `None` ⇒ 报 `TypeError: ... not NoneType`。现在显式 `encoding="utf-8"`，并把"什么都没输出"单独报成一句人话（gpg 的两处调用一并加固） |
 
 ## 七、这一轮的教训

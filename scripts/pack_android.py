@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""打包 Android 交付物：`nfrp-android.zip`（文件名不带版本号，与桌面包一致）。
+"""打包 Android 交付物：`frpx-android.zip`（文件名不带版本号，与桌面包一致）。
 
 包内结构（二进制改名成官方风格 `frps` / `frpc`，与桌面版一致）：
 
 ```
-nfrp-android-aarch64/frps    frps 的 aarch64 构建
-nfrp-android-aarch64/frpc
-nfrp-android-x86_64/frps
-nfrp-android-x86_64/frpc
+frpx-android-aarch64/frps    frps 的 aarch64 构建
+frpx-android-aarch64/frpc
+frpx-android-x86_64/frps
+frpx-android-x86_64/frpc
 README-ANDROID.md
 ```
 
@@ -30,8 +30,8 @@ $env:CC_x86_64_linux_android                   = "$BIN\\x86_64-linux-android26-c
 $env:AR_x86_64_linux_android                   = "$BIN\\llvm-ar.exe"
 $env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER  = "$BIN\\x86_64-linux-android26-clang.cmd"
 
-cargo build --release --target aarch64-linux-android -p nfrp-server -p nfrp-client
-cargo build --release --target x86_64-linux-android  -p nfrp-server -p nfrp-client
+cargo build --release --target aarch64-linux-android -p frpx-server -p frpx-client
+cargo build --release --target x86_64-linux-android  -p frpx-server -p frpx-client
 python scripts/pack_android.py
 ```
 
@@ -65,7 +65,7 @@ README_CANDIDATES = [
 ]
 
 ARCHS = [("aarch64", "aarch64-linux-android"), ("x86_64", "x86_64-linux-android")]
-BINS = [("frps", "nfrp-server"), ("frpc", "nfrp-client")]
+BINS = [("frps", "frpx-server"), ("frpc", "frpx-client")]
 
 
 def log(msg: str) -> None:
@@ -106,7 +106,7 @@ def sha256(p: Path) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="打包 nfrp-android.zip")
+    ap = argparse.ArgumentParser(description="打包 frpx-android.zip")
     ap.add_argument(
         "--out",
         default=str(OUT),
@@ -131,14 +131,14 @@ def main() -> int:
 
     real: dict[str, Path] = {}
     for arch, triple in ARCHS:
-        d = stage / f"nfrp-android-{arch}"
+        d = stage / f"frpx-android-{arch}"
         d.mkdir(parents=True)
         for dst, src in BINS:
             s = target / triple / "release" / src
             if not s.is_file():
                 raise SystemExit(f"缺少产物：{s}\n  先按脚本开头的命令编译该 target")
             shutil.copy2(s, d / dst)
-            real[f"nfrp-android-{arch}/{dst}"] = s
+            real[f"frpx-android-{arch}/{dst}"] = s
             log(f"  {arch:<8} {dst:<5} {s.stat().st_size / 1e6:.2f} MB  ({s})")
 
     readme = next((p for p in README_CANDIDATES if p.is_file()), None)
@@ -146,7 +146,7 @@ def main() -> int:
         raise SystemExit("缺少 README-ANDROID.md，找过：" + ", ".join(str(p) for p in README_CANDIDATES))
     shutil.copy2(readme, stage / "README-ANDROID.md")
 
-    zip_path = out / "nfrp-android.zip"
+    zip_path = out / "frpx-android.zip"
     if zip_path.exists():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

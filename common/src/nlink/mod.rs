@@ -53,12 +53,14 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// 8 字节全部用掉，是为了和 v2 的 `FRP\x00\x02\r\n` 保持同样的"读满 8 字节
 /// 再判断"的处理方式（`FrpConn::detect_version` 本来就先读 8 字节）。
 ///
-/// 选 `NFRPLNK1` 的理由：
+/// 选 `FRPXLNK1` 的理由：
 /// * 官方 v1 的第一条消息是 JSON，首字节一定是 `{`（0x7B）；
-/// * 官方 v2 的首字节是 `F`（0x46），TLS 的首字节是 0x16；
-/// * 三者都不可能等于 `N`（0x4E），所以"首字节是 N 且后 7 字节匹配"这件事
-///   标准 frp 永远不会产生 —— 这就是双栈共存的识别依据。
-pub const MAGIC: [u8; 8] = *b"NFRPLNK1";
+/// * 官方 v2 的魔术字是 `FRP\0\x02\r\n`，TLS 的首字节是 0x16；
+/// * 识别时先比对完整的 8 字节 `FRPXLNK1`，它与官方 v2 前 3 字节虽同为
+///   `FRP`，但第 4 字节是 `X` 而不是 NUL。匹配后消费这 8 字节，再按原有
+///   首字节 / 魔术字规则识别后续的官方 v1 或 v2 握手。标准 frp 不会产生
+///   这 8 字节 preamble，所以不会误判。
+pub const MAGIC: [u8; 8] = *b"FRPXLNK1";
 
 /// v2 下承载扩展帧的**帧类型**（与消息帧 `FRAME_MESSAGE = 16` 并列）。
 ///
@@ -74,9 +76,9 @@ pub const V1_TYPE_BYTE: u8 = 0x7F;
 
 /// NLink QUIC 的 ALPN。
 ///
-/// 与标准 QUIC 传输的 `b"nfrp-frp"` 分开，是为了让**同一个 UDP 端口**
+/// 与标准 QUIC 传输的 `b"frp"` 分开，是为了让**同一个 UDP 端口**
 /// 能同时服务两种客户端：ALPN 在 TLS 握手里协商，不匹配就握不上手。
-pub const ALPN: &[u8] = b"nfrp-nlink";
+pub const ALPN: &[u8] = b"frpx-nlink";
 
 // ---------------------------------------------------------------------------
 // 能力位图

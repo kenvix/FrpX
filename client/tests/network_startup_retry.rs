@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 工作区里真实构建出来的客户端二进制（Cargo 保证 build 先于测试）。
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 /// 至少观察到 3 次登录失败（= 首次尝试 + 至少 2 次重试）。
 const MIN_ATTEMPTS: usize = 3;
@@ -58,7 +58,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r32-startup-retry-{tag}-{}-{nanos}",
+            "frpx-r32-startup-retry-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建测试临时目录");
@@ -107,7 +107,7 @@ impl Client {
             // 不用管道：日志文件不会被 4 KiB 管道缓冲写满而卡住客户端。
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file));
-        let child = command.spawn().expect("启动 nfrp-client");
+        let child = command.spawn().expect("启动 frpx-client");
         Self {
             child,
             log_path,

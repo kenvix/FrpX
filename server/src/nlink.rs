@@ -12,11 +12,11 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use nfrp_common::config::ServerConfig;
-use nfrp_common::nlink::knock::{KnockAuthorizer, KnockRule};
-use nfrp_common::nlink::ratelimit::RateLimiter;
-use nfrp_common::nlink::session::{IdentityKey, ResumeRegistry};
-use nfrp_common::nlink::{Caps, FeatureSet, ServerNLinkConfig};
+use frpx_common::config::ServerConfig;
+use frpx_common::nlink::knock::{KnockAuthorizer, KnockRule};
+use frpx_common::nlink::ratelimit::RateLimiter;
+use frpx_common::nlink::session::{IdentityKey, ResumeRegistry};
+use frpx_common::nlink::{Caps, FeatureSet, ServerNLinkConfig};
 use rand::RngCore;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -75,9 +75,9 @@ pub struct NLinkRuntime {
     ///
     /// 与 `identity` 分开派生（`nlink-resume|` 前缀不同），
     /// 这样身份令牌和续传令牌互不通用。
-    pub resume_key: nfrp_common::nlink::session::ResumeKey,
+    pub resume_key: frpx_common::nlink::session::ResumeKey,
     /// 已签发、待消费的续传令牌。消费与校验在同一把锁里完成，防重放。
-    pub resume_tokens: nfrp_common::nlink::session::PendingTokens,
+    pub resume_tokens: frpx_common::nlink::session::PendingTokens,
 }
 
 impl NLinkRuntime {
@@ -89,8 +89,8 @@ impl NLinkRuntime {
             knock: KnockAuthorizer::new(),
             resume: ResumeRegistry::new(),
             identity: IdentityKey::derive(identity_secret),
-            resume_key: nfrp_common::nlink::session::ResumeKey::derive(identity_secret),
-            resume_tokens: nfrp_common::nlink::session::PendingTokens::new(),
+            resume_key: frpx_common::nlink::session::ResumeKey::derive(identity_secret),
+            resume_tokens: frpx_common::nlink::session::PendingTokens::new(),
             features,
             cfg: nlink,
         }
@@ -123,7 +123,7 @@ impl NLinkRuntime {
             || !self
                 .features
                 .active()
-                .contains(nfrp_common::nlink::CAP_PORT_KNOCK)
+                .contains(frpx_common::nlink::CAP_PORT_KNOCK)
         {
             return None;
         }
@@ -139,7 +139,7 @@ impl NLinkRuntime {
             && self
                 .features
                 .active()
-                .contains(nfrp_common::nlink::CAP_RATE_LIMIT)
+                .contains(frpx_common::nlink::CAP_RATE_LIMIT)
             && !self.limiter.is_empty()
     }
 
@@ -207,12 +207,12 @@ pub async fn try_knock(
     peer: IpAddr,
     auth: &KnockAuthorizer,
 ) -> bool {
-    let mut buf = vec![0u8; nfrp_common::nlink::knock::KNOCK_LEN];
+    let mut buf = vec![0u8; frpx_common::nlink::knock::KNOCK_LEN];
     let read = tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await;
     let Ok(Ok(_)) = read else {
         return false;
     };
-    match nfrp_common::nlink::knock::verify_knock(rule, &buf, peer, std::time::SystemTime::now()) {
+    match frpx_common::nlink::knock::verify_knock(rule, &buf, peer, std::time::SystemTime::now()) {
         Ok(()) => {
             auth.allow(
                 peer,
@@ -247,7 +247,7 @@ pub async fn try_knock(
 /// 由客户端保存到下一次重连。
 pub fn issue_resume_token(
     rt: &NLinkRuntime,
-    session: nfrp_common::nlink::ConnectionId,
+    session: frpx_common::nlink::ConnectionId,
     user: &str,
     client_id: &str,
     ttl_secs: u64,
@@ -255,7 +255,7 @@ pub fn issue_resume_token(
     if !rt
         .features
         .active()
-        .contains(nfrp_common::nlink::CAP_RESUME)
+        .contains(frpx_common::nlink::CAP_RESUME)
     {
         return None;
     }
@@ -273,20 +273,20 @@ pub fn issue_resume_token(
 /// 这里只处理\"服务端应答\"的那几类；其余（BatchResp / ResumeResp 等本就该由
 /// 客户端处理）记 debug 后忽略 —— **不认识就忽略**是这一层的硬约定。
 pub async fn handle_control_frame(
-    conn: &mut nfrp_common::frp::conn::FrpConn,
-    frame: &nfrp_common::nlink::Frame,
+    conn: &mut frpx_common::frp::conn::FrpConn,
+    frame: &frpx_common::nlink::Frame,
     run_id: &str,
 ) -> anyhow::Result<()> {
-    use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL, TAG_VERSION};
-    use nfrp_common::nlink::Frame as NFrame;
+    use frpx_common::nlink::frame::{FrameKind, TAG_DETAIL, TAG_VERSION};
+    use frpx_common::nlink::Frame as NFrame;
 
     match frame.kind {
         FrameKind::Trace => {
             tracing::debug!(
                 target: "nlink_trace",
                 %run_id,
-                trace = %frame.tlvs.get_str(nfrp_common::nlink::frame::TAG_TRACE_ID).unwrap_or_default(),
-                span = %frame.tlvs.get_str(nfrp_common::nlink::frame::TAG_SPAN).unwrap_or_default(),
+                trace = %frame.tlvs.get_str(frpx_common::nlink::frame::TAG_TRACE_ID).unwrap_or_default(),
+                span = %frame.tlvs.get_str(frpx_common::nlink::frame::TAG_SPAN).unwrap_or_default(),
                 "收到 trace 扩展帧"
             );
         }
@@ -294,7 +294,7 @@ pub async fn handle_control_frame(
             // 把兼容性矩阵原样回给客户端：答应\"服务端会怎么对待官方字段\"
             // 这种问题，不该让用户去翻源码。
             let mut detail = String::new();
-            for row in nfrp_common::nlink::policy::MATRIX {
+            for row in frpx_common::nlink::policy::MATRIX {
                 detail.push_str(row.feature);
                 detail.push('|');
                 detail.push_str(row.level.as_str());
@@ -305,7 +305,7 @@ pub async fn handle_control_frame(
                 detail.push('\n');
             }
             let resp = NFrame::new(FrameKind::CompatResp)
-                .with(TAG_VERSION, vec![nfrp_common::nlink::PROTOCOL_VERSION])
+                .with(TAG_VERSION, vec![frpx_common::nlink::PROTOCOL_VERSION])
                 .with(TAG_DETAIL, detail.into_bytes());
             conn.send_nlink(&resp).await?;
         }
@@ -489,7 +489,7 @@ mod tests {
         cfg.nlink.enable = true;
         cfg.nlink.features = vec!["trace".into()];
         let rt = NLinkRuntime::from_config(&cfg, "token");
-        assert_eq!(rt.enabled_mask(), Some(nfrp_common::nlink::CAP_TRACE));
+        assert_eq!(rt.enabled_mask(), Some(frpx_common::nlink::CAP_TRACE));
     }
 
     #[test]
@@ -541,8 +541,8 @@ mod tests {
 
     #[test]
     fn 总开关关闭时敲门与限流都不生效() {
-        use nfrp_common::nlink::knock::KnockRule;
-        use nfrp_common::nlink::ratelimit::RateLimitRule;
+        use frpx_common::nlink::knock::KnockRule;
+        use frpx_common::nlink::ratelimit::RateLimitRule;
 
         let mut cfg = ServerConfig::default();
         // 故意把规则都配上，只把 enable 留 false：配置里有不等于会执行。
@@ -566,8 +566,8 @@ mod tests {
 
     #[test]
     fn 能力没协商时对应数据面也不生效() {
-        use nfrp_common::nlink::knock::KnockRule;
-        use nfrp_common::nlink::ratelimit::RateLimitRule;
+        use frpx_common::nlink::knock::KnockRule;
+        use frpx_common::nlink::ratelimit::RateLimitRule;
 
         let mut cfg = ServerConfig::default();
         cfg.nlink.enable = true;

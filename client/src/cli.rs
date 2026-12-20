@@ -1,6 +1,6 @@
 //! 客户端命令行接口（clap 定义）。
 //!
-//! 职责：声明 `nfrp-client` 的顶层参数、`verify` / `reload` / `status` / `stop`
+//! 职责：声明 `frpx-client` 的顶层参数、`verify` / `reload` / `status` / `stop`
 //! 子命令，以及官方 frpc 的 single-proxy 快捷命令、`nathole` 与 `completion`。
 //! Windows 构建另有 `service` 子命令（SCM 安装 / 启停 / 暂停 / 状态 / 服务态
 //! 运行；参数类型在 `service_cli` 模块，仅 Windows 编译）。
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use nfrp_common::config::Protocol;
+use frpx_common::config::Protocol;
 use serde_json::{json, Map, Value};
 
 /// `-c ""`：官方 cobra 把空串当"未指定配置"（`cfgFile == ""`）——`frpc verify
@@ -28,12 +28,12 @@ pub(crate) fn parse_config_path_allow_empty(
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "nfrp-client",
+    name = "frpx-client",
     disable_version_flag = true,
     about = "FrpX 客户端（兼容原版 frp）"
 )]
 pub(crate) struct Cli {
-    /// 打印 NFRp 包版本（等价官方 `frpc -V` 的格式）
+    /// 打印 FrpX 包版本（等价官方 `frpc -V` 的格式）
     #[arg(short = 'V')]
     pub(crate) pkg_version: bool,
 
@@ -41,7 +41,7 @@ pub(crate) struct Cli {
     /// （Windows 构建另有 `service`：SCM 服务管理）
     ///
     /// **不写子命令时行为与以前完全一致**（读配置、跑隧道）—— 只是多了一层
-    /// 可选的分支，老脚本、启动器拉的 `nfrp-client -c xxx.toml` 不受影响。
+    /// 可选的分支，老脚本、启动器拉的 `frpx-client -c xxx.toml` 不受影响。
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 
@@ -135,7 +135,7 @@ pub(crate) struct Cli {
     )]
     pub(crate) disable_log_color: Option<bool>,
 
-    /// 覆盖配置里的线协议（frp-v2 / nfrp）；single-proxy 命令下也接受官方
+    /// 覆盖配置里的线协议（frp-v2 / frpx）；single-proxy 命令下也接受官方
     /// `-p/--protocol` 的传输协议值（tcp / kcp / quic / websocket / wss /
     /// http-upgrade / http-upgrade-tls）
     #[arg(short = 'p', long, value_name = "PROTOCOL", global = true)]
@@ -731,10 +731,10 @@ pub(crate) fn render_completion(shell: clap_complete::Shell, no_descriptions: bo
         cmd = strip_completion_descriptions(cmd);
     }
     let mut out = Vec::new();
-    clap_complete::generate(shell, &mut cmd, "nfrp-client", &mut out);
+    clap_complete::generate(shell, &mut cmd, "frpx-client", &mut out);
     if no_descriptions && matches!(shell, clap_complete::Shell::Bash) {
         out.extend_from_slice(
-            b"\n# nfrp-client bash completion: descriptions disabled (--no-descriptions)\n",
+            b"\n# frpx-client bash completion: descriptions disabled (--no-descriptions)\n",
         );
     }
     out
@@ -1158,7 +1158,7 @@ pub(crate) fn config_dir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::config::parse_client;
+    use frpx_common::config::parse_client;
 
     /// Round 22 finding 2：官方 `--allow-unsafe` 是 root 的 persistent flag，
     /// 放在 `verify` 前后都必须能解析。
@@ -1166,7 +1166,7 @@ mod tests {
     fn verify_接受写在子命令前后的_allow_unsafe() {
         for argv in [
             vec![
-                "nfrp-client",
+                "frpx-client",
                 "verify",
                 "--allow-unsafe",
                 "TokenSourceExec",
@@ -1174,7 +1174,7 @@ mod tests {
                 "client.toml",
             ],
             vec![
-                "nfrp-client",
+                "frpx-client",
                 "--allow-unsafe",
                 "TokenSourceExec",
                 "verify",
@@ -1182,7 +1182,7 @@ mod tests {
                 "client.toml",
             ],
             vec![
-                "nfrp-client",
+                "frpx-client",
                 "verify",
                 "-c",
                 "client.toml",
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn allow_unsafe_支持逗号列表和重复出现() {
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "verify",
             "--allow-unsafe",
             "OtherFeature,TokenSourceExec",
@@ -1233,7 +1233,7 @@ mod tests {
     #[test]
     fn 启动路径仍接受_allow_unsafe() {
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "--allow-unsafe",
             "TokenSourceExec",
             "-c",
@@ -1248,7 +1248,7 @@ mod tests {
     #[test]
     fn reload_子命令解析配置与_api_timeout() {
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "reload",
             "-c",
             "client.toml",
@@ -1273,8 +1273,8 @@ mod tests {
     #[test]
     fn reload_接受写在子命令前后的_config() {
         for argv in [
-            vec!["nfrp-client", "reload", "-c", "client.toml"],
-            vec!["nfrp-client", "-c", "client.toml", "reload"],
+            vec!["frpx-client", "reload", "-c", "client.toml"],
+            vec!["frpx-client", "-c", "client.toml", "reload"],
         ] {
             let cli = Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
@@ -1296,8 +1296,8 @@ mod tests {
     fn verify_status_stop_接受写在子命令前后的_config() {
         for sub in ["verify", "status", "stop"] {
             for argv in [
-                vec!["nfrp-client", sub, "-c", "client.toml"],
-                vec!["nfrp-client", "-c", "client.toml", sub],
+                vec!["frpx-client", sub, "-c", "client.toml"],
+                vec!["frpx-client", "-c", "client.toml", sub],
             ] {
                 let cli = Cli::try_parse_from(argv.iter().copied())
                     .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
@@ -1318,7 +1318,7 @@ mod tests {
 
     #[test]
     fn reload_api_timeout_默认三十秒() {
-        let cli = Cli::try_parse_from(["nfrp-client", "reload"]).expect("reload 应可解析");
+        let cli = Cli::try_parse_from(["frpx-client", "reload"]).expect("reload 应可解析");
         match cli.command {
             Some(Command::Reload(a)) => assert_eq!(a.api_timeout, "30s"),
             other => panic!("应解析为 reload 子命令：{other:?}"),
@@ -1330,7 +1330,7 @@ mod tests {
     #[test]
     fn status_stop_reload_都有_api_timeout_且接受负值() {
         for sub in ["status", "stop", "reload"] {
-            let cli = Cli::try_parse_from(["nfrp-client", sub]).expect("默认值可解析");
+            let cli = Cli::try_parse_from(["frpx-client", sub]).expect("默认值可解析");
             let got = match &cli.command {
                 Some(Command::Status(a)) => a.api_timeout.as_str(),
                 Some(Command::Stop(a)) => a.api_timeout.as_str(),
@@ -1339,7 +1339,7 @@ mod tests {
             };
             assert_eq!(got, "30s", "{sub} 默认应为 30s");
 
-            let cli = Cli::try_parse_from(["nfrp-client", sub, "--api-timeout", "-1s"])
+            let cli = Cli::try_parse_from(["frpx-client", sub, "--api-timeout", "-1s"])
                 .unwrap_or_else(|e| panic!("{sub} 应接受 --api-timeout -1s: {e}"));
             let got = match &cli.command {
                 Some(Command::Status(a)) => a.api_timeout.as_str(),
@@ -1355,12 +1355,12 @@ mod tests {
     /// 打印 nathole help 并退出 0）；`nathole discover -c cfg` 也要接受。
     #[test]
     fn nathole_无子命令与子命令后的_config() {
-        let cli = Cli::try_parse_from(["nfrp-client", "nathole"]).expect("nathole 可单独解析");
+        let cli = Cli::try_parse_from(["frpx-client", "nathole"]).expect("nathole 可单独解析");
         match cli.command {
             Some(Command::Nathole(a)) => assert!(a.command.is_none()),
             other => panic!("应解析为 nathole：{other:?}"),
         }
-        let cli = Cli::try_parse_from(["nfrp-client", "nathole", "discover", "-c", "x.toml"])
+        let cli = Cli::try_parse_from(["frpx-client", "nathole", "discover", "-c", "x.toml"])
             .expect("nathole discover -c 应可解析");
         match cli.command {
             Some(Command::Nathole(a)) => {
@@ -1377,25 +1377,25 @@ mod tests {
     /// `=false` 必须真的关掉严格模式。
     #[test]
     fn strict_config_支持两种拼写与显式关闭() {
-        let default = Cli::try_parse_from(["nfrp-client", "-c", "c.toml"]).unwrap();
+        let default = Cli::try_parse_from(["frpx-client", "-c", "c.toml"]).unwrap();
         assert!(default.strict_config, "默认严格模式");
         for argv in [
-            vec!["nfrp-client", "--strict-config=false", "-c", "c.toml"],
-            vec!["nfrp-client", "--strict_config=false", "-c", "c.toml"],
+            vec!["frpx-client", "--strict-config=false", "-c", "c.toml"],
+            vec!["frpx-client", "--strict_config=false", "-c", "c.toml"],
             vec![
-                "nfrp-client",
+                "frpx-client",
                 "verify",
                 "-c",
                 "c.toml",
                 "--strict-config=false",
             ],
-            vec!["nfrp-client", "-c", "c.toml", "--strict-config", "false"],
+            vec!["frpx-client", "-c", "c.toml", "--strict-config", "false"],
         ] {
             let cli = Cli::try_parse_from(argv.iter().copied())
                 .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert!(!cli.strict_config, "{argv:?}");
         }
-        let bare = Cli::try_parse_from(["nfrp-client", "--strict-config"]).unwrap();
+        let bare = Cli::try_parse_from(["frpx-client", "--strict-config"]).unwrap();
         assert!(bare.strict_config);
     }
 
@@ -1403,8 +1403,8 @@ mod tests {
     #[test]
     fn config_dir_两种拼写都解析() {
         for argv in [
-            vec!["nfrp-client", "--config-dir", "conf.d"],
-            vec!["nfrp-client", "--config_dir", "conf.d"],
+            vec!["frpx-client", "--config-dir", "conf.d"],
+            vec!["frpx-client", "--config_dir", "conf.d"],
         ] {
             let cli = Cli::try_parse_from(argv.iter().copied()).unwrap();
             assert_eq!(
@@ -1419,7 +1419,7 @@ mod tests {
     fn nathole_discover_与两种拼写() {
         for argv in [
             vec![
-                "nfrp-client",
+                "frpx-client",
                 "nathole",
                 "--nat_hole_stun_server",
                 "stun.example.com:3478",
@@ -1428,7 +1428,7 @@ mod tests {
                 "discover",
             ],
             vec![
-                "nfrp-client",
+                "frpx-client",
                 "nathole",
                 "discover",
                 "--nat-hole-stun-server",
@@ -1456,11 +1456,11 @@ mod tests {
     #[test]
     fn completion_解析四个_shell() {
         for shell in ["bash", "zsh", "fish", "powershell"] {
-            let cli = Cli::try_parse_from(["nfrp-client", "completion", shell])
+            let cli = Cli::try_parse_from(["frpx-client", "completion", shell])
                 .unwrap_or_else(|e| panic!("{shell}: {e}"));
             assert!(matches!(cli.command, Some(Command::Completion(_))));
         }
-        let bad = Cli::try_parse_from(["nfrp-client", "completion", "tcsh"]);
+        let bad = Cli::try_parse_from(["frpx-client", "completion", "tcsh"]);
         assert!(bad.is_err());
         for out in [
             render_completion(clap_complete::Shell::Bash, false),
@@ -1469,7 +1469,7 @@ mod tests {
             render_completion(clap_complete::Shell::PowerShell, false),
         ] {
             assert!(!out.is_empty());
-            assert!(String::from_utf8_lossy(&out).contains("nfrp-client"));
+            assert!(String::from_utf8_lossy(&out).contains("frpx-client"));
         }
     }
 
@@ -1499,7 +1499,7 @@ mod tests {
     #[test]
     fn single_proxy_公共_flags_解析() {
         let cli = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "tcp",
             "-s",
             "frp.example.com",
@@ -1589,7 +1589,7 @@ mod tests {
 
     #[test]
     fn single_proxy_缺_name_报官方错误() {
-        let cli = Cli::try_parse_from(["nfrp-client", "tcp", "-l", "22", "-r", "6000"]).unwrap();
+        let cli = Cli::try_parse_from(["frpx-client", "tcp", "-l", "22", "-r", "6000"]).unwrap();
         let err = cli
             .command
             .as_ref()
@@ -1607,7 +1607,7 @@ mod tests {
     #[test]
     fn single_proxy_各类型专属字段映射() {
         let http = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "http",
             "-n",
             "h",
@@ -1645,7 +1645,7 @@ mod tests {
         assert_eq!(p.host_header_rewrite, "backend.local");
 
         let https = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "https",
             "-n",
             "s",
@@ -1665,7 +1665,7 @@ mod tests {
         assert_eq!(parse_client(&json).unwrap().proxies[0].proxy_type, "https");
 
         let mux = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "tcpmux",
             "-n",
             "m",
@@ -1695,7 +1695,7 @@ mod tests {
     #[test]
     fn single_proxy_secret_代理与_visitor() {
         let stcp = Cli::try_parse_from([
-            "nfrp-client",
+            "frpx-client",
             "stcp",
             "-n",
             "s",
@@ -1721,7 +1721,7 @@ mod tests {
 
         for ty in ["stcp", "sudp", "xtcp"] {
             let cli = Cli::try_parse_from([
-                "nfrp-client",
+                "frpx-client",
                 ty,
                 "visitor",
                 "-n",
@@ -1761,11 +1761,11 @@ mod tests {
     }
 
     /// 官方把 `-p` 作为传输协议：`-p tcp` 不能再被 FrpX 当成未知线协议。
-    /// 同时保留 NFRP 的线协议值（frp-v2）在 single-proxy 下可用。
+    /// 同时保留 FrpX 的线协议值（frp-v2）在 single-proxy 下可用。
     #[test]
     fn single_proxy_protocol_区分传输协议与线协议() {
         let transport =
-            Cli::try_parse_from(["nfrp-client", "tcp", "-n", "t", "-p", "quic"]).unwrap();
+            Cli::try_parse_from(["frpx-client", "tcp", "-n", "t", "-p", "quic"]).unwrap();
         let json = transport
             .command
             .as_ref()
@@ -1779,7 +1779,7 @@ mod tests {
 
         for protocol in ["http-upgrade", "http-upgrade-tls", "httpupgrade"] {
             let hu =
-                Cli::try_parse_from(["nfrp-client", "tcp", "-n", "t", "-p", protocol]).unwrap();
+                Cli::try_parse_from(["frpx-client", "tcp", "-n", "t", "-p", protocol]).unwrap();
             let json = hu
                 .command
                 .as_ref()
@@ -1792,7 +1792,7 @@ mod tests {
             assert!(cfg.http_upgrade_enabled(), "{protocol}");
         }
 
-        let wire = Cli::try_parse_from(["nfrp-client", "tcp", "-n", "t", "-p", "frp-v2"]).unwrap();
+        let wire = Cli::try_parse_from(["frpx-client", "tcp", "-n", "t", "-p", "frp-v2"]).unwrap();
         let json = wire
             .command
             .as_ref()
@@ -1806,11 +1806,11 @@ mod tests {
     /// `visitor` 是 `stcp`/`sudp`/`xtcp` 的子命令；`tcp --visitor` 不存在。
     #[test]
     fn visitor_只在三个类型下可用并且类型专属_flag_不串门() {
-        assert!(Cli::try_parse_from(["nfrp-client", "tcp", "visitor"]).is_err());
-        assert!(Cli::try_parse_from(["nfrp-client", "xtcp", "visitor", "-n", "v"]).is_ok());
+        assert!(Cli::try_parse_from(["frpx-client", "tcp", "visitor"]).is_err());
+        assert!(Cli::try_parse_from(["frpx-client", "xtcp", "visitor", "-n", "v"]).is_ok());
         // 官方按类型注册 flags：tcp 没有 --sk / --remote-port 的错位位置
-        assert!(Cli::try_parse_from(["nfrp-client", "tcp", "-n", "t", "--sk", "s"]).is_err());
-        assert!(Cli::try_parse_from(["nfrp-client", "http", "-n", "h", "-r", "80"]).is_err());
+        assert!(Cli::try_parse_from(["frpx-client", "tcp", "-n", "t", "--sk", "s"]).is_err());
+        assert!(Cli::try_parse_from(["frpx-client", "http", "-n", "h", "-r", "80"]).is_err());
     }
 
     // ---- nathole discover 的纯逻辑（官方 ClassifyNATFeature 镜像） ----
@@ -1919,7 +1919,7 @@ mod tests {
         assert!(help.contains("--display-name <TEXT>"), "{help}");
         assert!(help.contains("--description <TEXT>"), "{help}");
         assert!(
-            !help.contains("[default: nfrp-client]"),
+            !help.contains("[default: frpx-client]"),
             "install 的 --name 必填、不能有默认值：\n{help}"
         );
         assert!(
@@ -1927,7 +1927,7 @@ mod tests {
             "install 的 --start-type 默认 auto：\n{help}"
         );
 
-        // 其它动作与 run 的 --name 可选且默认 nfrp-client（run 另有可选的 --config）。
+        // 其它动作与 run 的 --name 可选且默认 frpx-client（run 另有可选的 --config）。
         for action in [
             "uninstall",
             "start",
@@ -1943,8 +1943,8 @@ mod tests {
             let help = sub.render_help().to_string();
             assert!(help.contains("--name <NAME>"), "{action}: {help}");
             assert!(
-                help.contains("[default: nfrp-client]"),
-                "{action} 的 --name 应默认 nfrp-client：\n{help}"
+                help.contains("[default: frpx-client]"),
+                "{action} 的 --name 应默认 frpx-client：\n{help}"
             );
         }
     }
@@ -1954,11 +1954,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn service_子命令解析且不是_single_proxy() {
-        let cli = Cli::try_parse_from(["nfrp-client", "service", "status"]).unwrap();
+        let cli = Cli::try_parse_from(["frpx-client", "service", "status"]).unwrap();
         assert!(matches!(&cli.command, Some(Command::Service(_))));
         assert!(!cli.command.as_ref().is_some_and(Command::is_single_proxy));
 
-        let cli = Cli::try_parse_from(["nfrp-client", "service", "install"]).unwrap_err();
+        let cli = Cli::try_parse_from(["frpx-client", "service", "install"]).unwrap_err();
         assert!(
             cli.to_string().contains("--name") || cli.to_string().contains("--config"),
             "install 缺必填参数应报用法错误：{cli}"
@@ -1970,7 +1970,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn service_子命令在非_windows_不可用() {
-        let err = Cli::try_parse_from(["nfrp-client", "service", "status"])
+        let err = Cli::try_parse_from(["frpx-client", "service", "status"])
             .expect_err("非 Windows 不应有 service 子命令");
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }

@@ -31,27 +31,27 @@
 //!
 //! 即 `TypedProxyConfig` / `TypedVisitorConfig` 的 camelCase 平铺字段（没有
 //! `version`），代理的本地地址在 v0.72.1 已拆成 `localIP` + `localPort`。
-//! 官方解码用标准 `encoding/json`，**默认忽略未知字段**：所以 NFRP 在官方
+//! 官方解码用标准 `encoding/json`，**默认忽略未知字段**：所以 FrpX 在官方
 //! 形状上额外写入的 `version`、每条记录的 `origin`（来源标记）以及官方
 //! 尚未建模的字段都不会影响官方 frpc 读取。
 //!
-//! NFRP 自己此前写的是 snake_case 的 `ProxyConfig` 平铺（`local_addr` /
-//! `remote_port`）。这种**旧 NFRP 格式仍然能读**：按条目检测（存在
+//! FrpX 自己此前写的是 snake_case 的 `ProxyConfig` 平铺（`local_addr` /
+//! `remote_port`）。这种**旧 FrpX 格式仍然能读**：按条目检测（存在
 //! `local_addr` 或访客存在 snake_case 字段）走旧解码，升级后第一次改写就
 //! 自动迁移成官方形状；迁移前会先备份原文件（见下）。
 //!
-//! 写入时统一写官方形状。NFRP 侧独有、官方不认识的内容：
+//! 写入时统一写官方形状。FrpX 侧独有、官方不认识的内容：
 //!
-//! * 顶层 `version`：给未来 NFRP 迁移留的版本号（官方忽略）；
+//! * 顶层 `version`：给未来 FrpX 迁移留的版本号（官方忽略）；
 //! * 每条记录的 `origin`（`local` / `remote`）：恢复时的安全校验口径；
-//! * 官方存在、但 NFRP 尚未建模的字段（如 HTTP 代理的 `requestHeaders` /
+//! * 官方存在、但 FrpX 尚未建模的字段（如 HTTP 代理的 `requestHeaders` /
 //!   `responseHeaders` 等）：原样保留并写回。
 //!
 //! # 不丢数据
 //!
-//! * 解析失败 / 版本比本程序新 / 旧 NFRP 格式 / 含未建模字段 / 有无法转换的
+//! * 解析失败 / 版本比本程序新 / 旧 FrpX 格式 / 含未建模字段 / 有无法转换的
 //!   条目时，下一次覆盖前先把旧文件备份成 `<path>.bak`（已存在则 `.bak.1` …）；
-//! * 官方形状但 NFRP 解不出来的条目（例如未来新增的代理类型）原样留在
+//! * 官方形状但 FrpX 解不出来的条目（例如未来新增的代理类型）原样留在
 //!   `proxies` / `visitors` 数组里，不因为一次无关的增删被抹掉；
 //! * 写文件仍是"临时文件 + rename"原子写，并在 Unix / Windows 上收紧权限。
 
@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
-use nfrp_common::config::{
+use frpx_common::config::{
     ClientConfig, HttpHeader, NatTraversalConfig, ProxyConfig, VisitorConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -102,12 +102,12 @@ impl StoreOrigin {
     }
 }
 
-/// 官方 store 条目里 NFRP **没有建模**、但原样透传的字段。
+/// 官方 store 条目里 FrpX **没有建模**、但原样透传的字段。
 ///
-/// 官方 `json.Unmarshal` 忽略未知字段；NFRP 把不认识的字段原样写回，这样
-/// "官方写 → NFRP 改一条别的 → 官方读" 不会把官方后续版本新增的字段或
-/// NFRP 尚未实现的字段（如 HTTP 代理的 `requestHeaders` / `responseHeaders`、
-/// 插件里 NFRP 没建模的子字段）丢掉。
+/// 官方 `json.Unmarshal` 忽略未知字段；FrpX 把不认识的字段原样写回，这样
+/// "官方写 → FrpX 改一条别的 → 官方读" 不会把官方后续版本新增的字段或
+/// FrpX 尚未实现的字段（如 HTTP 代理的 `requestHeaders` / `responseHeaders`、
+/// 插件里 FrpX 没建模的子字段）丢掉。
 #[derive(Debug, Clone, Default)]
 struct StoreExtras {
     /// 条目顶层的未知字段。
@@ -156,7 +156,7 @@ fn merge_map(dst: &mut BTreeMap<String, Value>, src: &BTreeMap<String, Value>) {
 /// （老条目没有 `origin` → 缺省 `Unmarked`，恢复时走"先严格后本机"的兜底）。
 /// 新写入的 Remote / Local 都会显式落盘，升级后不再和来源未知的条目混淆。
 ///
-/// 注意：这里的 `Serialize` / `Deserialize` 只用于**旧 NFRP 格式**的读写；
+/// 注意：这里的 `Serialize` / `Deserialize` 只用于**旧 FrpX 格式**的读写；
 /// 新格式的官方 camelCase 转换在 [`proxy_to_official_value`] /
 /// [`decode_official_proxy`] 里手工完成。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,7 +166,7 @@ pub struct StoredProxy {
     /// 来源标记。仅 Unmarked（老文件缺省值）省略。
     #[serde(default, skip_serializing_if = "StoreOrigin::is_unmarked")]
     pub origin: StoreOrigin,
-    /// 官方 store 里 NFRP 未建模、原样保留的字段（不参与旧格式序列化）。
+    /// 官方 store 里 FrpX 未建模、原样保留的字段（不参与旧格式序列化）。
     #[serde(skip)]
     extras: StoreExtras,
 }
@@ -210,18 +210,18 @@ impl From<ProxyConfig> for StoredProxy {
 fn validate_restored(p: &ProxyConfig, origin: StoreOrigin) -> Result<StoreOrigin> {
     match origin {
         StoreOrigin::Remote => {
-            nfrp_common::config::validate_remote_proxy(p, true).map_err(|e| anyhow!("{e}"))?;
+            frpx_common::config::validate_remote_proxy(p, true).map_err(|e| anyhow!("{e}"))?;
             Ok(StoreOrigin::Remote)
         }
         StoreOrigin::Local => {
-            nfrp_common::config::validate_remote_proxy(p, false).map_err(|e| anyhow!("{e}"))?;
+            frpx_common::config::validate_remote_proxy(p, false).map_err(|e| anyhow!("{e}"))?;
             Ok(StoreOrigin::Local)
         }
         StoreOrigin::Unmarked => {
-            if nfrp_common::config::validate_remote_proxy(p, true).is_ok() {
+            if frpx_common::config::validate_remote_proxy(p, true).is_ok() {
                 Ok(StoreOrigin::Remote)
             } else {
-                nfrp_common::config::validate_remote_proxy(p, false).map_err(|e| anyhow!("{e}"))?;
+                frpx_common::config::validate_remote_proxy(p, false).map_err(|e| anyhow!("{e}"))?;
                 Ok(StoreOrigin::Local)
             }
         }
@@ -240,7 +240,7 @@ impl Deref for StoredProxy {
 ///
 /// 官方 store 的 `visitors` 与代理同等重要：stcp / xtcp / sudp visitor 丢了，
 /// 对应隧道就整个不通。字段布局与 [`StoredProxy`] 一致（`origin` 平铺 + 未知
-/// 字段透传），旧 NFRP 文件虽然从未写过 visitors，但手写 / 未来的 snake_case
+/// 字段透传），旧 FrpX 文件虽然从未写过 visitors，但手写 / 未来的 snake_case
 /// visitors 也能按旧格式读。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredVisitor {
@@ -249,7 +249,7 @@ pub struct StoredVisitor {
     /// 来源标记。仅 Unmarked 省略。
     #[serde(default, skip_serializing_if = "StoreOrigin::is_unmarked")]
     pub origin: StoreOrigin,
-    /// 官方 store 里 NFRP 未建模、原样保留的字段。
+    /// 官方 store 里 FrpX 未建模、原样保留的字段。
     #[serde(skip)]
     extras: StoreExtras,
 }
@@ -292,17 +292,17 @@ impl Deref for StoredVisitor {
 ///
 /// 官方 `validateVisitorBaseConfig` 要求 name / serverName / bindPort 非空；
 /// 与代理不同，访客没有"远程不可信"的本机资源字段，但插件类型仍必须是
-/// NFRP 实现了的（`virtual_net`）。被 `enabled = false` 的条目在官方流程里
+/// FrpX 实现了的（`virtual_net`）。被 `enabled = false` 的条目在官方流程里
 /// 先被过滤再校验，因此这里对禁用条目只做解码类检查。
 fn validate_restored_visitor(v: &VisitorConfig) -> Result<()> {
     if v.name.trim().is_empty() {
         bail!("访客名为空");
     }
     let ty = v.visitor_type.trim().to_ascii_lowercase();
-    if !nfrp_common::config::is_visitor_type(&ty) {
+    if !frpx_common::config::is_visitor_type(&ty) {
         bail!("不支持的访客类型 {:?}", v.visitor_type);
     }
-    if !v.plugin.trim().is_empty() && !nfrp_common::config::visitor_plugin_type_supported(&v.plugin)
+    if !v.plugin.trim().is_empty() && !frpx_common::config::visitor_plugin_type_supported(&v.plugin)
     {
         bail!("不支持的访客插件 {:?}", v.plugin);
     }
@@ -321,7 +321,7 @@ fn validate_restored_visitor(v: &VisitorConfig) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// 旧 NFRP snake_case 格式的兼容解码
+// 旧 FrpX snake_case 格式的兼容解码
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -340,7 +340,7 @@ struct LegacyStoredVisitor {
     origin: StoreOrigin,
 }
 
-/// 旧 NFRP 代理条目可能出现的全部键（含 serde alias）。
+/// 旧 FrpX 代理条目可能出现的全部键（含 serde alias）。
 ///
 /// 不在这张表里的键会进 extras.fields：旧文件里若混着官方字段 / 未来字段，
 /// 改成官方形状写回时仍会原样保留。
@@ -438,15 +438,15 @@ const LEGACY_VISITOR_KEYS: &[&str] = &[
 // 官方 camelCase 格式的字段表
 // ---------------------------------------------------------------------------
 
-/// 官方代理条目里 NFRP **建模**了的全部字段（各代理类型并集）。
+/// 官方代理条目里 FrpX **建模**了的全部字段（各代理类型并集）。
 ///
-/// NFRP 的 `ProxyConfig` 是扁平结构（类型专属字段也都存在），所以这里按
+/// FrpX 的 `ProxyConfig` 是扁平结构（类型专属字段也都存在），所以这里按
 /// **并集**消费并写回：官方按类型解码时忽略不属于该类型的字段，行为不变；
-/// NFRP 自己则不会因为类型切换 / 历史数据丢掉这些值。
+/// FrpX 自己则不会因为类型切换 / 历史数据丢掉这些值。
 ///
 /// 故意**不在**表里的官方字段（它们进 `extras` 原样保留）：
 /// * `requestHeaders` / `responseHeaders`（HTTP 代理的请求/响应头改写，
-///   NFRP 尚未实现，配置解析层也是丢弃）；
+///   FrpX 尚未实现，配置解析层也是丢弃）；
 /// * `localAddr`（v0.72.1 之前官方 / 第三方旧工具写的合并式地址，见读取逻辑）。
 const OFFICIAL_PROXY_KEYS: &[&str] = &[
     "name",
@@ -498,7 +498,7 @@ const OFFICIAL_HEALTH_CHECK_KEYS: &[&str] = &[
 
 const OFFICIAL_NAT_TRAVERSAL_KEYS: &[&str] = &["disableAssistedAddrs"];
 
-/// 官方访客条目里 NFRP 建模了的全部字段（stcp / xtcp / sudp 并集）。
+/// 官方访客条目里 FrpX 建模了的全部字段（stcp / xtcp / sudp 并集）。
 const OFFICIAL_VISITOR_KEYS: &[&str] = &[
     "name",
     "type",
@@ -866,7 +866,7 @@ fn decode_official_proxy(raw: &Value) -> Result<(ProxyConfig, StoreExtras)> {
     }
     if let Some(hc) = take_object(obj, "healthCheck")? {
         p.health_check_type = take_string(hc, "type")?;
-        // 缺省值与 NFRP 配置解析（serde default）一致；显式的 0 原样保留。
+        // 缺省值与 FrpX 配置解析（serde default）一致；显式的 0 原样保留。
         p.health_check_timeout_s = take_opt_u64(hc, "timeoutSeconds")?.unwrap_or(3);
         p.health_check_max_failed = u32::try_from(take_opt_u64(hc, "maxFailed")?.unwrap_or(1))
             .context("healthCheck.maxFailed 超出 u32")?;
@@ -896,7 +896,7 @@ fn decode_official_proxy(raw: &Value) -> Result<(ProxyConfig, StoreExtras)> {
     }
     if !used_local_addr {
         // 官方 Complete() 把空 localIP 补成 127.0.0.1；这里直接记账成等价地址，
-        // 免得留下只有主机、没有端口的 `local_addr`（NFRP 的连接代码要求 ip:port）。
+        // 免得留下只有主机、没有端口的 `local_addr`（FrpX 的连接代码要求 ip:port）。
         addr = format_local_addr(&local_ip, local_port);
     }
     p.local_addr = addr;
@@ -941,7 +941,7 @@ fn decode_official_visitor(raw: &Value) -> Result<(VisitorConfig, StoreExtras)> 
     if visitor_type.is_empty() {
         visitor_type = "stcp".to_string();
     }
-    if !nfrp_common::config::is_visitor_type(&visitor_type) {
+    if !frpx_common::config::is_visitor_type(&visitor_type) {
         bail!("不支持的访客类型 {visitor_type:?}");
     }
     let mut v = VisitorConfig {
@@ -1074,7 +1074,7 @@ fn plugin_to_official_value(p: &ProxyConfig, extra: &BTreeMap<String, Value>) ->
             header_ops_value(&p.plugin_request_headers),
         );
     }
-    // 官方该插件类型没有的字段也照写（官方忽略未知字段，但 NFRP 下次还能读回）。
+    // 官方该插件类型没有的字段也照写（官方忽略未知字段，但 FrpX 下次还能读回）。
     merge_extra_fields(&mut m, extra);
     Value::Object(m)
 }
@@ -1215,7 +1215,7 @@ fn proxy_to_official_value(entry: &StoredProxy) -> Value {
         m.insert("natTraversal".to_string(), Value::Object(nt));
     }
 
-    // 官方存在但 NFRP 未建模的字段（requestHeaders / responseHeaders / 未来字段）。
+    // 官方存在但 FrpX 未建模的字段（requestHeaders / responseHeaders / 未来字段）。
     merge_extra_fields(&mut m, &ex.fields);
     write_origin(&mut m, entry.origin);
     Value::Object(m)
@@ -1344,11 +1344,11 @@ fn write_local_fields(m: &mut Map<String, Value>, local_addr: &str) {
 struct StoreState {
     dynamic: BTreeMap<String, StoredProxy>,
     visitors: BTreeMap<String, StoredVisitor>,
-    /// 官方形状但 NFRP 解不出来 / 过不了校验的条目：原样写回，不因一次无关
-    /// 增删被抹掉（官方仍然能读；NFRP 下次启动会再尝试一遍）。
+    /// 官方形状但 FrpX 解不出来 / 过不了校验的条目：原样写回，不因一次无关
+    /// 增删被抹掉（官方仍然能读；FrpX 下次启动会再尝试一遍）。
     opaque_proxies: Vec<Value>,
     opaque_visitors: Vec<Value>,
-    /// 顶层未知字段（官方忽略；NFRP 原样写回）。
+    /// 顶层未知字段（官方忽略；FrpX 原样写回）。
     top_extras: Map<String, Value>,
     /// 下一次覆盖前是否必须备份旧文件。
     backup_needed: bool,
@@ -1506,7 +1506,7 @@ impl StoreState {
             return;
         };
 
-        // 旧 NFRP 格式：有 `local_addr`（snake_case）就按旧格式解。
+        // 旧 FrpX 格式：有 `local_addr`（snake_case）就按旧格式解。
         if obj.contains_key("local_addr") {
             self.backup_needed = true;
             match serde_json::from_value::<LegacyStoredProxy>(raw.clone()) {
@@ -1551,7 +1551,7 @@ impl StoreState {
             return;
         }
 
-        // 官方格式：先读 origin（NFRP 扩展，官方忽略），再转换。
+        // 官方格式：先读 origin（FrpX 扩展，官方忽略），再转换。
         let mut origin = match origin_from_obj(obj) {
             Ok(origin) => origin,
             Err(e) => {
@@ -2345,7 +2345,7 @@ mod tests {
     /// 而不是进程 cwd；`-c /somewhere/frpc.toml` 必须读写 `/somewhere/store.json`。
     #[test]
     fn 相对_store_path_按配置文件目录解析() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-relative-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-relative-{}", std::process::id()));
         let cfg_dir = dir.join("cfg");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&cfg_dir).unwrap();
@@ -2396,7 +2396,7 @@ mod tests {
 
     #[test]
     fn 落盘并能在新进程里读回() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let c = cfg_with_path(&path);
@@ -2425,7 +2425,7 @@ mod tests {
 
     #[test]
     fn 文件损坏不拦启动() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-bad-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2442,7 +2442,7 @@ mod tests {
 
     #[test]
     fn 目录不存在会自动创建() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-mk-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-mk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("deep").join("store.json");
         let c = cfg_with_path(&path);
@@ -2478,7 +2478,7 @@ mod tests {
     /// 重启后直接生效 ⇒ 任意文件读取，且绕过了此前专门为此写的闸门。
     #[test]
     fn store_里的危险字段必须在恢复时被拦下() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-h3-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-h3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2527,7 +2527,7 @@ mod tests {
     /// 四种危险字段逐个验证（不止 pluginLocalPath）；同样显式标 `origin: "remote"`。
     #[test]
     fn store_里四种本机资源字段都要拦() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-h3b-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-h3b-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2570,7 +2570,7 @@ mod tests {
     /// 干净的 store 仍要正常恢复 —— 修复不能误伤合法用法。
     #[test]
     fn store_里的合法代理仍能恢复() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-h3c-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-h3c-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2615,7 +2615,7 @@ mod tests {
     /// 旧实现恢复时一律按 `is_remote = true` 校验，把两类合法条目全丢掉了。
     #[test]
     fn 本机添加的插件与内网地址代理重启后仍能恢复() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-r8-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-r8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2673,7 +2673,7 @@ mod tests {
     /// 带插件字段 / 非回环 local_addr 的远程条目不能借 store 恢复溜进运行态。
     #[test]
     fn 远程来源的条目仍按严格口径校验() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-r8r-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-r8r-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2743,7 +2743,7 @@ mod tests {
     /// 回写时也不会莫名其妙给它加上 local 标记。
     #[test]
     fn 老格式条目缺省按_remote_恢复() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-r8old-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-r8old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2770,7 +2770,7 @@ mod tests {
     /// 且升级回写时带上正确来源（Local / Remote），下次启动不再需要兜底。
     #[test]
     fn 老格式无_origin_的本机插件与内网代理升级后可恢复并回写来源() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-r9legacy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-r9legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -2862,7 +2862,7 @@ mod tests {
     }
 
     /// 官方 v0.72.1 store 形状（camelCase TypedProxyConfig / TypedVisitorConfig）的
-    /// 富样本：覆盖所有代理类型、访客类型、插件、官方未知字段与 NFRP 未建模字段。
+    /// 富样本：覆盖所有代理类型、访客类型、插件、官方未知字段与 FrpX 未建模字段。
     fn official_rich_store() -> serde_json::Value {
         serde_json::json!({
             "version": 1,
@@ -2893,7 +2893,7 @@ mod tests {
                     "localIP": "127.0.0.1",
                     "localPort": 18080,
                     "remotePort": 16000,
-                    // 官方 tcp 代理不认 requestHeaders / futureField，但 NFRP 会原样保留。
+                    // 官方 tcp 代理不认 requestHeaders / futureField，但 FrpX 会原样保留。
                     "requestHeaders": { "set": { "X-Req": "1" } },
                     "futureField": { "a": [1, 2] }
                 },
@@ -3003,7 +3003,7 @@ mod tests {
     /// （由 `client/tests/store_official_interop.rs` 用真 frpc 再验一遍）。
     #[test]
     fn 官方_store_代理访客与未知字段完整往返() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-r28-rich-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-r28-rich-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -3128,12 +3128,12 @@ mod tests {
         assert_eq!(vnet.visitor.plugin_destination_ip, "100.86.0.1");
         assert_eq!(vnet.visitor.bind_port, -1);
 
-        // 新增一条 NFRP 动态代理触发落盘：官方数据必须原样保留。
-        s.put_local(&proxy("nfrp-added")).unwrap();
+        // 新增一条 FrpX 动态代理触发落盘：官方数据必须原样保留。
+        s.put_local(&proxy("frpx-added")).unwrap();
 
         let raw_text = std::fs::read_to_string(&path).unwrap();
         let raw: serde_json::Value = serde_json::from_str(&raw_text).unwrap();
-        assert_eq!(raw["version"], 1, "保留 NFRP 的版本扩展字段");
+        assert_eq!(raw["version"], 1, "保留 FrpX 的版本扩展字段");
         assert_eq!(raw["futureTop"]["x"], 1, "顶层未知字段必须保留");
         assert_eq!(raw["futureTop"]["list"], serde_json::json!([1, 2, 3]));
         assert_eq!(raw["proxies"].as_array().unwrap().len(), 7);
@@ -3196,7 +3196,7 @@ mod tests {
         assert_eq!(vnet_raw["plugin"]["destinationIP"], "100.86.0.1");
         assert_eq!(vnet_raw["plugin"]["futurePlugin"], 1);
 
-        // 旧文件里有 NFRP 未建模字段 → 覆盖前已备份原始内容。
+        // 旧文件里有 FrpX 未建模字段 → 覆盖前已备份原始内容。
         let backup = dir.join("store.json.bak");
         assert!(backup.is_file(), "覆盖前必须备份无法完整识别的旧 store");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original_text);
@@ -3206,7 +3206,7 @@ mod tests {
         let s2 = Store::from_config(&c).unwrap();
         assert_eq!(s2.dynamic_names(), s.dynamic_names());
         assert_eq!(s2.visitor_names(), s.visitor_names());
-        assert!(s2.remove("nfrp-added").unwrap());
+        assert!(s2.remove("frpx-added").unwrap());
         let raw2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let find2 = |arr: &str, name: &str| -> serde_json::Value {
@@ -3237,12 +3237,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 旧 NFRP snake_case 文件仍能读；第一次改写就迁移成官方形状，未知字段
+    /// 旧 FrpX snake_case 文件仍能读；第一次改写就迁移成官方形状，未知字段
     /// 保留，改前备份；重启可读回。旧测试只验证了"读回名字"，这里锁字段。
     #[test]
-    fn 旧_nfrp_store_迁移成官方形状并备份() {
+    fn 旧_frpx_store_迁移成官方形状并备份() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-store-r28-migrate-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-store-r28-migrate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -3324,7 +3324,7 @@ mod tests {
     #[test]
     fn 损坏与未来版本_store_覆盖前备份且原地保留条目() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-store-r28-backup-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-store-r28-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3405,7 +3405,7 @@ mod tests {
     #[test]
     fn 访客_crud_与合并规则() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-store-r28-visitor-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-store-r28-visitor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -3529,7 +3529,7 @@ mod tests {
     /// 校验，不进入运行态但原样保留。
     #[test]
     fn 官方_local_addr_兼容与严格来源校验() {
-        let dir = std::env::temp_dir().join(format!("nfrp-store-r28-addr-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-store-r28-addr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -3587,12 +3587,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 同一条目被 Web API 更新时，官方未建模字段不能因为 NFRP 不认识就被
+    /// 同一条目被 Web API 更新时，官方未建模字段不能因为 FrpX 不认识就被
     /// 一次普通 PUT 抹掉；插件类型不变时 enableHTTP2 之类仍旧保留。
     #[test]
     fn 更新同一条目时保留官方未建模字段() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-store-r28-update-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-store-r28-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
@@ -3674,12 +3674,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 官方条目里 NFRP 不认识的类型：不能让它导致整份文件加载失败，也不能在
+    /// 官方条目里 FrpX 不认识的类型：不能让它导致整份文件加载失败，也不能在
     /// 一次无关改写时把它删掉；同名新条目覆盖时旧的 opaque 条目让位。
     #[test]
     fn 未知代理类型原样保留且同名覆盖时让位() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-store-r28-opaque-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-store-r28-opaque-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");

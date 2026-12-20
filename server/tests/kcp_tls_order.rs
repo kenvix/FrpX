@@ -3,11 +3,11 @@
 //!
 //! 官方 frps 对所有非 QUIC 连接（TCP / WebSocket / KCP）统一走
 //! `HandleListener` → `CheckAndEnableTLS`：KCP 流首字节为 0x16（或自定义
-//! 0x17）就升级 TLS，否则按明文处理。NFRP 的 KCP accept 曾经直接
-//! `handle_stream`，于是默认 TLS 的官方 frpc 连 KCP 时 NFRP 把 0x16 当 frp
+//! 0x17）就升级 TLS，否则按明文处理。FrpX 的 KCP accept 曾经直接
+//! `handle_stream`，于是默认 TLS 的官方 frpc 连 KCP 时 FrpX 把 0x16 当 frp
 //! 消息类型字节而失败。
 //!
-//! 本测试直接起真的 nfrp-server（KCP listener），用 `KcpStream` + common 的
+//! 本测试直接起真的 frpx-server（KCP listener），用 `KcpStream` + common 的
 //! `tls::connect_client` 按官方线序登录，覆盖：
 //!
 //! * KCP + TLS（标准 ClientHello 0x16）；
@@ -20,7 +20,7 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         self,
@@ -29,7 +29,7 @@ use nfrp_common::{
     },
     security::Credential,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 

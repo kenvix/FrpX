@@ -24,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, bail, Context, Result};
-use nfrp_common::{config::ProxyConfig, frp::stream::BoxStream, util};
+use frpx_common::{config::ProxyConfig, frp::stream::BoxStream, util};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
@@ -559,7 +559,7 @@ fn with_leftover(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
     if leftover.is_empty() {
         stream
     } else {
-        Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+        Box::pin(frpx_common::frp::stream::PrefixedStream::new(
             leftover, stream,
         ))
     }
@@ -571,7 +571,7 @@ fn with_leftover(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
 /// （官方 `unixPath = "@name"`）；Go 的 `SockaddrUnix` 会把它当作抽象名，
 /// 而 tokio 只把前导 NUL 字节当作抽象名。不转换的话 `@name` 会被当成当前
 /// 目录下名为 `@name` 的普通文件，连接必报 ENOENT —— 官方 frpc 能连上的
-/// 配置到 NFRP 就是 100% 失败。这里与 Go 保持同一判据：仅在 Linux / Android
+/// 配置到 FrpX 就是 100% 失败。这里与 Go 保持同一判据：仅在 Linux / Android
 /// 上把前导 `@` 换成前导 NUL，其余字节原样保留；普通文件系统路径以及已经
 /// 用前导 NUL 写的 tokio 形式都不动。其它 Unix 平台没有抽象命名空间，
 /// `@name` 仍按普通相对路径处理。
@@ -793,7 +793,7 @@ const TOO_MANY_HOST_RESPONSE: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request";
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    nfrp_common::frp::msg::constant_time_eq(a, b)
+    frpx_common::frp::msg::constant_time_eq(a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +802,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 mod http_proxy {
     use super::*;
-    use nfrp_common::http_relay::{
+    use frpx_common::http_relay::{
         body_length, has_no_body, is_chunked, relay_body, relay_request_body, strip_hop_by_hop,
         transfer_encoding_is_unsupported, validate_request_framing, validate_response_framing,
         wants_keep_alive, GzipDecoder, HeadParts, HttpIo,
@@ -1291,7 +1291,7 @@ mod http_proxy {
                 }
             } else if !method_is_head {
                 if gzip_decode {
-                    nfrp_common::http_relay::relay_gzip_body(
+                    frpx_common::http_relay::relay_gzip_body(
                         &mut up,
                         &mut io.stream,
                         response_is_chunked,
@@ -1636,9 +1636,9 @@ mod http_proxy {
     /// 上游做**证书校验**的 TLS（不是桥接插件的 InsecureSkipVerify 语义）。
     async fn connect_tls_upstream(host: &str, port: u16, dns_server: &str) -> Result<BoxStream> {
         let tcp = connect_upstream(host, port, dns_server).await?;
-        let cfg = nfrp_common::frp::tls::client_config_verifying("", host, "", "")
+        let cfg = frpx_common::frp::tls::client_config_verifying("", host, "", "")
             .context("构建 HTTPS 正向代理 TLS 配置失败")?;
-        let name = nfrp_common::httpc::tls_server_name(host)
+        let name = frpx_common::httpc::tls_server_name(host)
             .map_err(|e| anyhow!("HTTPS 上游主机名 {host} 不能用作 TLS 名称：{e}"))?;
         let tls = tokio_rustls::TlsConnector::from(cfg)
             .connect(name, tcp)
@@ -1894,7 +1894,7 @@ mod socks5 {
 
 pub(crate) mod static_file {
     use super::*;
-    use nfrp_common::http_relay::{
+    use frpx_common::http_relay::{
         body_length, is_chunked, relay_request_body, validate_request_framing, wants_keep_alive,
         HeadParts, HttpIo,
     };
@@ -2065,7 +2065,7 @@ pub(crate) mod static_file {
             None => (target.as_str(), ""),
         };
         // Go 的 `req.URL.Path` 是 percent-decoded 的；`%2e%2e` 同样参与清理。
-        let decoded = nfrp_common::http1::percent_decode_path(raw_path);
+        let decoded = frpx_common::http1::percent_decode_path(raw_path);
         let decoded = if decoded.is_empty() {
             "/".to_string()
         } else {
@@ -2097,8 +2097,8 @@ pub(crate) mod static_file {
         // 的请求不触发认证（官方实测是 404 / 405，而不是 401）。
         if !user.is_empty() || !passwd.is_empty() {
             let expected = format!("{user}:{passwd}");
-            let ok = nfrp_common::http1::basic_auth(req.authorization)
-                .is_some_and(|v| nfrp_common::http1::constant_time_eq(&v, &expected));
+            let ok = frpx_common::http1::basic_auth(req.authorization)
+                .is_some_and(|v| frpx_common::http1::constant_time_eq(&v, &expected));
             if !ok {
                 return unauthorized();
             }
@@ -3030,7 +3030,7 @@ mod tests {
                 .as_nanos();
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "nfrp-plugin-{label}-{}-{unique}-{seq}",
+                "frpx-plugin-{label}-{}-{unique}-{seq}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&path).expect("创建插件测试临时目录");
@@ -3090,14 +3090,14 @@ mod tests {
         assert!(r.is_err(), "拼错的插件名必须报错");
     }
 
-    /// 两张表必须锁在一起：`nfrp_common::config::SUPPORTED_PLUGIN_TYPES` 是
+    /// 两张表必须锁在一起：`frpx_common::config::SUPPORTED_PLUGIN_TYPES` 是
     /// 解析阶段放行用的清单，这里的 `match` 才是真正能跑的实现。
     ///
     /// 只加一边 = 要么 `verify` 继续放行跑不起来的插件（假绿灯），
     /// 要么实现了的插件在解析阶段就被拦掉。这个测试让两者不可能各自漂移。
     #[test]
     fn 公共层的支持清单与这里的实现必须一一对应() {
-        for kind in nfrp_common::config::SUPPORTED_PLUGIN_TYPES {
+        for kind in frpx_common::config::SUPPORTED_PLUGIN_TYPES {
             let mut p = proxy(kind);
             p.plugin_local_path = "/tmp/x".into();
             let r = Plugin::from_proxy(&p);
@@ -3122,7 +3122,7 @@ mod tests {
     /// 不能和"根本不认得"混为一谈。
     #[test]
     fn 公共层登记与这里的识别范围必须一致() {
-        for kind in nfrp_common::config::OFFICIAL_PLUGIN_TYPES {
+        for kind in frpx_common::config::OFFICIAL_PLUGIN_TYPES {
             let mut p = proxy(kind);
             p.plugin_local_path = "/tmp/x".into();
             let recognized = match Plugin::from_proxy(&p) {
@@ -3131,10 +3131,10 @@ mod tests {
                 Some(Err(e)) => !format!("{e:#}").contains("未知插件"),
             };
             assert_eq!(
-                nfrp_common::config::plugin_type_supported(kind),
+                frpx_common::config::plugin_type_supported(kind),
                 recognized,
                 "{kind}：公共层 supported={} 但本 crate recognized={recognized}，两边对不上",
-                nfrp_common::config::plugin_type_supported(kind)
+                frpx_common::config::plugin_type_supported(kind)
             );
         }
     }
@@ -3647,7 +3647,7 @@ mod tests {
     }
 
     fn gunzip(bytes: &[u8]) -> Vec<u8> {
-        let mut d = nfrp_common::http_relay::GzipDecoder::new();
+        let mut d = frpx_common::http_relay::GzipDecoder::new();
         let mut out = Vec::new();
         let mut more = d.feed(bytes, &mut out).expect("gzip feed");
         while more {
@@ -4159,7 +4159,7 @@ crtPath = ""
 keyPath = ""
 enableHTTP2 = false
 "#;
-        let cfg = nfrp_common::config::parse_client_toml(raw).expect("官方 plugin 表应能解析");
+        let cfg = frpx_common::config::parse_client_toml(raw).expect("官方 plugin 表应能解析");
         assert_eq!(cfg.proxies.len(), 1);
         assert_eq!(cfg.proxies[0].plugin, "https2http");
         assert_eq!(
@@ -4178,7 +4178,7 @@ enableHTTP2 = false
 
         // 省略 enableHTTP2：None + 官方默认 true -> ALPN 同时提供 h2 与 http/1.1。
         let raw_default = raw.replace("enableHTTP2 = false\n", "");
-        let cfg = nfrp_common::config::parse_client_toml(&raw_default).unwrap();
+        let cfg = frpx_common::config::parse_client_toml(&raw_default).unwrap();
         assert_eq!(cfg.proxies[0].plugin_enable_http2, None);
         let Plugin::Bridge(on) = Plugin::from_proxy(&cfg.proxies[0]).unwrap().unwrap() else {
             panic!("应构造 Bridge 插件");
@@ -4191,7 +4191,7 @@ enableHTTP2 = false
 
         // 显式 true 也应被保留。
         let raw_true = raw.replace("enableHTTP2 = false", "enableHTTP2 = true");
-        let cfg = nfrp_common::config::parse_client_toml(&raw_true).unwrap();
+        let cfg = frpx_common::config::parse_client_toml(&raw_true).unwrap();
         assert_eq!(cfg.proxies[0].plugin_enable_http2, Some(true));
     }
 
@@ -4376,9 +4376,9 @@ enableHTTP2 = false
             .map(str::to_string)
             .collect();
         let req =
-            nfrp_common::http_relay::HeadParts::parse(&lines).expect("上游收到的请求头应合法");
+            frpx_common::http_relay::HeadParts::parse(&lines).expect("上游收到的请求头应合法");
 
-        if nfrp_common::http_relay::is_chunked(&req) {
+        if frpx_common::http_relay::is_chunked(&req) {
             loop {
                 let body = &raw[head_end..];
                 if body == &b"0\r\n\r\n"[..] || body.ends_with(b"\r\n0\r\n\r\n") {
@@ -4395,7 +4395,7 @@ enableHTTP2 = false
                 );
                 raw.extend_from_slice(&buf[..n]);
             }
-        } else if let Some(cl) = nfrp_common::http_relay::body_length(&req) {
+        } else if let Some(cl) = frpx_common::http_relay::body_length(&req) {
             while raw.len() < head_end + cl {
                 let n = tokio::time::timeout(IO_GUARD, conn.read(&mut buf))
                     .await
@@ -4465,8 +4465,8 @@ enableHTTP2 = false
             .map(str::to_string)
             .collect();
         let resp =
-            nfrp_common::http_relay::HeadParts::parse(&lines).expect("访客收到的响应头应合法");
-        let body_len = nfrp_common::http_relay::body_length(&resp).unwrap_or(0);
+            frpx_common::http_relay::HeadParts::parse(&lines).expect("访客收到的响应头应合法");
+        let body_len = frpx_common::http_relay::body_length(&resp).unwrap_or(0);
         while raw.len() < head_end + body_len {
             let n = tokio::time::timeout(IO_GUARD, s.read(&mut buf))
                 .await
@@ -5226,7 +5226,7 @@ enableHTTP2 = false
     /// Proxy-* 摘掉，(c) Connection 点名的 framing 头不能连带丢失。
     #[test]
     fn 非_connect_请求头改写保留框定头并剥逐跳头() {
-        use nfrp_common::http_relay::HeadParts;
+        use frpx_common::http_relay::HeadParts;
 
         let lines: Vec<String> = [
             "POST http://example.com:8080/submit?x=1 HTTP/1.1",
@@ -5497,7 +5497,7 @@ enableHTTP2 = false
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = base.join(format!("nfrp-uds-{}-{unique}", std::process::id()));
+        let dir = base.join(format!("frpx-uds-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -5566,19 +5566,19 @@ enableHTTP2 = false
             assert_eq!(got.as_os_str().as_bytes(), expected);
         }
 
-        let got = unix_socket_target(Path::new("@nfrp-abstract"));
+        let got = unix_socket_target(Path::new("@frpx-abstract"));
         if cfg!(any(target_os = "linux", target_os = "android")) {
             assert!(
                 matches!(got, Cow::Owned(_)),
                 "@name 在 Linux 上要转成 NUL 形式"
             );
-            assert_eq!(got.as_os_str().as_bytes(), b"\0nfrp-abstract");
+            assert_eq!(got.as_os_str().as_bytes(), b"\0frpx-abstract");
         } else {
             assert!(
                 matches!(got, Cow::Borrowed(_)),
                 "非 Linux 的 Unix 没有抽象命名空间，@name 仍是普通路径"
             );
-            assert_eq!(got.as_os_str().as_bytes(), b"@nfrp-abstract");
+            assert_eq!(got.as_os_str().as_bytes(), b"@frpx-abstract");
         }
     }
 
@@ -5599,7 +5599,7 @@ enableHTTP2 = false
             .unwrap_or_default()
             .as_nanos();
         // 抽象套接字没有文件系统条目：名字要短（sun_path 上限 108 字节）且唯一。
-        let name = format!("nfrp-abs-{}-{unique}", std::process::id());
+        let name = format!("frpx-abs-{}-{unique}", std::process::id());
         let listener = UnixListener::bind(format!("\0{name}")).unwrap();
 
         let (got_tx, got_rx) = tokio::sync::oneshot::channel();
@@ -5660,7 +5660,7 @@ enableHTTP2 = false
 
     /// Unix：配置了 `proxyProtocolVersion` 时必须先把 PROXY 头写进**本地上游**
     /// （Unix 套接字），再转发 leftover / 业务数据 —— 官方
-    /// `UnixDomainSocketPlugin.Handle` 的行为（此前 NFRP 完全没写）。
+    /// `UnixDomainSocketPlugin.Handle` 的行为（此前 FrpX 完全没写）。
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_domain_socket_plugin_writes_proxy_header_before_leftover() {
@@ -5677,14 +5677,14 @@ enableHTTP2 = false
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = base.join(format!("nfrp-uds-proxy-{}-{unique}", std::process::id()));
+        let dir = base.join(format!("frpx-uds-proxy-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.sock");
         let listener = UnixListener::bind(&path).unwrap();
 
         let src: SocketAddr = "203.0.113.7:4321".parse().unwrap();
         let dst: SocketAddr = "127.0.0.1:18080".parse().unwrap();
-        let header = nfrp_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
+        let header = frpx_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
         let expected_header = header.clone();
         let expected_len = expected_header.len();
         let payload = b"pingpong"; // leftover `ping` + 用户数据 `pong`
@@ -5738,7 +5738,7 @@ enableHTTP2 = false
             &payload[..],
             "PROXY 头之后必须是 leftover + 业务数据"
         );
-        let (decoded, n) = nfrp_common::proxy_protocol::decode_v2(&got).unwrap();
+        let (decoded, n) = frpx_common::proxy_protocol::decode_v2(&got).unwrap();
         assert_eq!(n, expected_len);
         assert_eq!(decoded.src(), Some(src));
         assert_eq!(decoded.dst(), Some(dst));
@@ -5780,7 +5780,7 @@ enableHTTP2 = false
             .unwrap_or_default()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("nfrp-uds-win-{}-{unique}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-uds-win-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.sock");
 
@@ -5793,7 +5793,7 @@ enableHTTP2 = false
 
         let src: SocketAddr = "203.0.113.7:4321".parse().unwrap();
         let dst: SocketAddr = "127.0.0.1:18080".parse().unwrap();
-        let header = nfrp_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
+        let header = frpx_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
         let expected_header = header.clone();
         let payload = b"pingpong"; // leftover `ping` + 用户数据 `pong`
 
@@ -5853,7 +5853,7 @@ enableHTTP2 = false
             &payload[..],
             "PROXY 头之后必须是 leftover + 业务数据"
         );
-        let (decoded, n) = nfrp_common::proxy_protocol::decode_v2(&got).unwrap();
+        let (decoded, n) = frpx_common::proxy_protocol::decode_v2(&got).unwrap();
         assert_eq!(n, expected_header.len());
         assert_eq!(decoded.src(), Some(src));
         assert_eq!(decoded.dst(), Some(dst));
@@ -5907,7 +5907,7 @@ enableHTTP2 = false
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-plugin-tls-cache-{}-{unique}",
+            "frpx-plugin-tls-cache-{}-{unique}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6091,7 +6091,7 @@ enableHTTP2 = false
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-plugin-tls-reload-same-stamp-{}-{unique}",
+            "frpx-plugin-tls-reload-same-stamp-{}-{unique}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6177,7 +6177,7 @@ enableHTTP2 = false
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-plugin-tls-reload-invalid-{}-{unique}",
+            "frpx-plugin-tls-reload-invalid-{}-{unique}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

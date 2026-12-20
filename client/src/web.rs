@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nfrp_common::{
+use frpx_common::{
     config::{ClientConfig, HttpHeader, ProxyConfig, VisitorConfig},
     frp::{
         conn::FrpConn,
@@ -377,7 +377,7 @@ impl Hub {
         //
         // `is_remote = false`：调用方是**本机用户**（面板就长在本机上），
         // 他本来就有权指定 `pluginLocalPath` 这些本机资源字段。
-        nfrp_common::config::validate_remote_proxy(&p, false)
+        frpx_common::config::validate_remote_proxy(&p, false)
             .map_err(|e| format!("代理配置未通过校验：{e}"))?;
         if self.proxies.get(&p.name).is_some() {
             return Err(format!("已存在同名代理 [{}]", p.name));
@@ -481,7 +481,7 @@ async fn run_with_limits(
         // 真正的拒绝发生在 `main.rs` 里 **bind 之前** —— 只有那里 bail 才是
         // "拒绝启动"。这里只记一条日志，否则会出现"日志说拒绝了、端口却开着"
         // 这种比不检查更误导的状态。
-        if nfrp_common::util::is_loopback_addr(&hub.cfg.web_server.addr) {
+        if frpx_common::util::is_loopback_addr(&hub.cfg.web_server.addr) {
             debug!("管理界面只监听回环地址，未配置凭据（本机可用）");
         } else {
             warn!(
@@ -552,7 +552,7 @@ async fn run_with_limits(
 /// 回环判定统一走 `common::util` —— 原先这里有第二份实现，口径还不一样
 /// （本地版认 `localhost`，common 版不认）。两份实现迟早漂移，删掉这份。
 #[cfg(test)]
-use nfrp_common::util::is_loopback_addr;
+use frpx_common::util::is_loopback_addr;
 
 /// 一次管理界面请求的处理结果（不涉及 socket）。
 ///
@@ -646,7 +646,7 @@ impl Decision {
 /// 3. pprof（官方 webServer pprof 注册在根路由上：**免鉴权**、任何方法）
 /// 4. Basic Auth 失败 → 401
 /// 5. 静态资源 / `/` 重定向 / favicon（官方同在后端鉴权之后）
-/// 6. 写操作：浏览器来源必须带 `X-Nfrp-Client: 1` 且同源；无浏览器元数据的
+/// 6. 写操作：浏览器来源必须带 `X-Frpx-Client: 1` 且同源；无浏览器元数据的
 ///    CLI / 官方 SDK 只靠 Basic Auth，不强制自定义头；`GET /api/reload` 同样
 ///    要求来源可信
 /// 7. 其余交给 [`route`]
@@ -664,7 +664,7 @@ async fn decide_cancellable(
     req: &http1::Request,
     peer: SocketAddr,
     binding: PanelBinding,
-    pprof_cancel: Option<nfrp_common::pprof_http::PprofCancel>,
+    pprof_cancel: Option<frpx_common::pprof_http::PprofCancel>,
 ) -> Decision {
     let path = req.path.as_str();
     let method = req.method.as_str();
@@ -728,10 +728,10 @@ async fn decide_cancellable(
     //
     // 写操作的来源策略与 frps 面板（`dashboard::csrf_check`）一致：
     // * 带 `Origin` / `Referer` / `Sec-Fetch-Site` 任一浏览器元数据 → 必须同源，
-    //   且必须带 `X-Nfrp-Client: 1`（自定义头触发 CORS 预检；本界面不回应
+    //   且必须带 `X-Frpx-Client: 1`（自定义头触发 CORS 预检；本界面不回应
     //   预检，跨站表单/盲打因此过不去）；
     // * 一个浏览器元数据都没有（官方 `frpc stop` / `reload` / `status` SDK、
-    //   curl、nfrp-client）→ 不强制自定义头，只靠 Basic Auth；
+    //   curl、frpx-client）→ 不强制自定义头，只靠 Basic Auth；
     // * 显式带了这个头但取值不是 1（含重复/逗号合并列表）→ 403。
     //
     // `GET /api/reload` 有副作用（重读配置、可能重建会话），不是普通读接口：
@@ -759,14 +759,14 @@ async fn decide_cancellable(
 /// 任意方法都可进 handler；只有 `webServer.pprofEnable = true` 时才注册。
 /// 关闭时这些路径直接 404（同样在鉴权之前），不会再落到别的路由。
 /// 具体响应（profile / cmdline / symbol / trace / 6 个命名 profile / 未知名字）
-/// 统一走 [`nfrp_common::pprof_http`]，与 frps 面板和 `metricsServer` 共享一份
+/// 统一走 [`frpx_common::pprof_http`]，与 frps 面板和 `metricsServer` 共享一份
 /// 路由矩阵，避免客户端/服务端两份实现漂移。
 async fn pprof_decision(
     hub: &Arc<Hub>,
     req: &http1::Request,
-    cancel: Option<nfrp_common::pprof_http::PprofCancel>,
+    cancel: Option<frpx_common::pprof_http::PprofCancel>,
 ) -> Option<Decision> {
-    use nfrp_common::pprof_http::{self, PprofScope};
+    use frpx_common::pprof_http::{self, PprofScope};
     if !pprof_http::owns_path(PprofScope::WebServer, req.path.as_str()) {
         return None;
     }
@@ -872,12 +872,12 @@ where
     };
     // pprof 的长等待（profile/trace/delta）要感知客户端断开：raw TCP/TLS 上
     // 同时监听 EOF，断开就取消等待并回 499，避免 128 个连接被匿名 pprof 睡死。
-    let d = if nfrp_common::pprof_http::owns_path(
-        nfrp_common::pprof_http::PprofScope::WebServer,
+    let d = if frpx_common::pprof_http::owns_path(
+        frpx_common::pprof_http::PprofScope::WebServer,
         req.path.as_str(),
     ) {
         use tokio::io::AsyncReadExt;
-        let cancel = nfrp_common::pprof_http::PprofCancel::new();
+        let cancel = frpx_common::pprof_http::PprofCancel::new();
         let mut fut = Box::pin(decide_cancellable(
             &hub,
             &req,
@@ -925,7 +925,7 @@ where
 ///
 /// 名字里带 `X-` 且非标准 ⇒ 浏览器把它当**非简单请求**，跨站时会先发
 /// OPTIONS 预检；本界面不回应预检，所以跨站写请求到不了这里。
-pub const CSRF_HEADER: &str = "x-nfrp-client";
+pub const CSRF_HEADER: &str = "x-frpx-client";
 
 /// 会产生副作用的 HTTP 方法。
 fn is_write_method(method: &str) -> bool {
@@ -951,7 +951,7 @@ fn origin_is_local(origin: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    host.eq_ignore_ascii_case("localhost") || nfrp_common::util::is_loopback_addr(host)
+    host.eq_ignore_ascii_case("localhost") || frpx_common::util::is_loopback_addr(host)
 }
 
 /// 有副作用的 GET：`GET /api/reload` 会重读配置并可能重建会话。
@@ -965,7 +965,7 @@ fn is_state_changing_get(method: &str, path: &str) -> bool {
 /// `same-origin` / `none`。这样跨站 fetch、顶层导航、图片等（可能不带
 /// `Origin`，但会带 `Sec-Fetch-Site` / `Referer`）都触发不了 reload。
 ///
-/// 完全不带这些浏览器元数据头的请求（`nfrp-client reload`、官方 SDK / curl）
+/// 完全不带这些浏览器元数据头的请求（`frpx-client reload`、官方 SDK / curl）
 /// 仍然放行，保持与官方 CLI 兼容。
 fn reload_source_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
     let host = match unique_request_host(req) {
@@ -1016,10 +1016,10 @@ fn reload_source_check(req: &http1::Request, scheme: &str) -> Result<(), String>
 /// * `Sec-Fetch-Site` 任意令牌为 `cross-site` → 拒绝（逐逗号令牌检查，兼容
 ///   HTTP.sys 把重复头合并成 `same-origin, cross-site` 的形态）；
 /// * 只要出现了任一浏览器元数据（`Origin` / `Referer` / `Sec-Fetch-Site`），
-///   就必须带自定义头 `X-Nfrp-Client: 1`：自定义头会让跨站 fetch 触发 CORS
+///   就必须带自定义头 `X-Frpx-Client: 1`：自定义头会让跨站 fetch 触发 CORS
 ///   预检，而本界面不回应预检，跨站表单又设不了这个头，于是盲打被挡住；
-/// * 一个浏览器元数据都没有（官方 `frpc stop/reload` SDK、curl、nfrp-client）
-///   → 不强制自定义头，只靠 Basic Auth —— 官方 SDK 不带 `X-Nfrp-Client`；
+/// * 一个浏览器元数据都没有（官方 `frpc stop/reload` SDK、curl、frpx-client）
+///   → 不强制自定义头，只靠 Basic Auth —— 官方 SDK 不带 `X-Frpx-Client`；
 /// * 显式带了这个头时按逗号列表逐令牌校验，全部必须是 `1`。
 fn write_source_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
     let host = match unique_request_host(req) {
@@ -1113,7 +1113,7 @@ fn host_is_loopback(host_header: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
-            .is_ok_and(nfrp_common::util::is_loopback_ip)
+            .is_ok_and(frpx_common::util::is_loopback_ip)
 }
 
 /// 监听器实际绑定的地址是否回环（含 IPv4-mapped IPv6，如 `::ffff:127.0.0.1`）。
@@ -1124,8 +1124,8 @@ fn host_is_loopback(host_header: &str) -> bool {
 /// （DNS rebinding 防线）会被整个跳过。
 fn listener_loopback_only(local: Option<SocketAddr>, configured_addr: &str) -> bool {
     match local {
-        Some(a) => nfrp_common::util::is_loopback_ip(a.ip()),
-        None => nfrp_common::util::is_loopback_addr(configured_addr),
+        Some(a) => frpx_common::util::is_loopback_ip(a.ip()),
+        None => frpx_common::util::is_loopback_addr(configured_addr),
     }
 }
 
@@ -1312,10 +1312,10 @@ async fn route(
     req: &http1::Request,
 ) -> (u16, &'static str, String) {
     match (method, path) {
-        // 官方形状（`{proxyType: [ProxyStatusResp]}`）是默认；NFRP 自己的
-        // 富状态信封用 `?format=nfrp` / `?envelope=nfrp` 显式选回。
+        // 官方形状（`{proxyType: [ProxyStatusResp]}`）是默认；FrpX 自己的
+        // 富状态信封用 `?format=frpx` / `?envelope=frpx` 显式选回。
         ("GET", "/api/status") => {
-            if wants_nfrp_status(&req.query) {
+            if wants_frpx_status(&req.query) {
                 (200, CT_JSON, status_json(hub))
             } else {
                 (200, CT_JSON, official_status_json(hub))
@@ -1327,7 +1327,7 @@ async fn route(
         // 成功响应与官方一致：`/api/reload`、`PUT /api/config` 都是 200 空 body。
         // 鉴权 / CSRF 走 `decide()` 的统一闸门：GET /api/reload 除 Basic Auth 外
         // 还校验 Origin / Referer / Sec-Fetch-Site（无浏览器头的 CLI 仍兼容）；
-        // PUT /api/config 是写操作：浏览器来源强制 `X-Nfrp-Client: 1`，官方 SDK
+        // PUT /api/config 是写操作：浏览器来源强制 `X-Frpx-Client: 1`，官方 SDK
         // 这种无浏览器元数据的 Basic 请求不强制自定义头。
         ("GET", "/api/reload") => {
             let strict = crate::reload::parse_strict_config(&req.query);
@@ -1389,9 +1389,9 @@ async fn route(
         }
         // ---- 官方 `[store]` 管理接口（`/api/store/*`）----
         //
-        // 官方只有在配置了 store source 时才注册这些路由。NFRP 的 `[store] path`
+        // 官方只有在配置了 store source 时才注册这些路由。FrpX 的 `[store] path`
         // 是另一套落盘格式（`store.rs`），这里把它当作 store source：
-        // `GET` 列表 / 详情 / `POST` / `PUT` / `DELETE` 代理都映射到 NFRP 的
+        // `GET` 列表 / 详情 / `POST` / `PUT` / `DELETE` 代理都映射到 FrpX 的
         // store + 运行中代理表（写操作会真正注册 / 注销并通过 `[store]` 落盘）。
         // store 未启用时按官方 `ErrStoreDisabled` 口径回 404。
         ("GET", "/api/store/proxies") => store_list_proxies(hub),
@@ -1865,7 +1865,7 @@ fn err_body(code: &str, message: &str) -> String {
 
 /// 官方 client admin API 的 `GeneralResponse` 形状：`{"Code":<status>,"Msg":"..."}`。
 /// 仅用于 round 24 新增的官方兼容路由（`/api/reload`、`/api/config`、
-/// `/api/proxy/{name}/config`）；NFRP 原生路由仍用 [`err_body`] 的小写 envelope。
+/// `/api/proxy/{name}/config`）；FrpX 原生路由仍用 [`err_body`] 的小写 envelope。
 fn official_error_body(code: u16, message: &str) -> String {
     serde_json::json!({ "Code": code, "Msg": message }).to_string()
 }
@@ -1965,13 +1965,13 @@ fn visitor_definition_json(v: &VisitorConfig) -> serde_json::Value {
     Value::Object(out)
 }
 
-/// 官方 `VisitorDefinition` JSON → NFRP [`VisitorConfig`]（`POST/PUT
+/// 官方 `VisitorDefinition` JSON → FrpX [`VisitorConfig`]（`POST/PUT
 /// /api/store/visitors` 的请求体）。
 ///
 /// 形状与 [`visitor_definition_json`] 对称：`{name, type, <type>:{...}}`。
 /// 校验口径对齐官方 `validateVisitorBaseConfig` / `validateXTCPVisitorConfig`
 /// （name / serverName / bindPort 必填，bindPort 允许负数，xtcp protocol 只认
-/// kcp / quic）以及 NFRP 的 `virtual_net` destinationIP 前置校验。
+/// kcp / quic）以及 FrpX 的 `virtual_net` destinationIP 前置校验。
 fn visitor_config_from_definition(
     payload: &serde_json::Value,
     name_override: Option<&str>,
@@ -1990,10 +1990,10 @@ fn visitor_config_from_definition(
     if visitor_type.is_empty() {
         return Err("visitor type is required".to_string());
     }
-    if !nfrp_common::config::SUPPORTED_VISITOR_TYPES.contains(&visitor_type.as_str()) {
+    if !frpx_common::config::SUPPORTED_VISITOR_TYPES.contains(&visitor_type.as_str()) {
         return Err(format!(
             "unsupported visitor type: {visitor_type} (supported: {})",
-            nfrp_common::config::SUPPORTED_VISITOR_TYPES.join(" / ")
+            frpx_common::config::SUPPORTED_VISITOR_TYPES.join(" / ")
         ));
     }
     let block = payload
@@ -2033,11 +2033,11 @@ fn visitor_config_from_definition(
     if let Some(plugin) = block.get("plugin").filter(|p| !p.is_null()) {
         v.plugin = json_ustr(plugin, "type");
         v.plugin_destination_ip = json_ustr(plugin, "destinationIP");
-        if !v.plugin.is_empty() && !nfrp_common::config::visitor_plugin_type_supported(&v.plugin) {
+        if !v.plugin.is_empty() && !frpx_common::config::visitor_plugin_type_supported(&v.plugin) {
             return Err(format!(
                 "unknown visitor plugin type: {} (supported: {})",
                 v.plugin,
-                nfrp_common::config::SUPPORTED_VISITOR_PLUGIN_TYPES.join(" / ")
+                frpx_common::config::SUPPORTED_VISITOR_PLUGIN_TYPES.join(" / ")
             ));
         }
     }
@@ -2186,12 +2186,12 @@ fn store_get_proxy(hub: &Hub, name: &str) -> (u16, &'static str, String) {
 
 /// 没有控制会话时把一个 store 代理落到本地表 + 持久化文件。
 ///
-/// 官方 store API 走 reload，不要求控制连接；NFRP 的 `Hub::add` 要等主循环发
+/// 官方 store API 走 reload，不要求控制连接；FrpX 的 `Hub::add` 要等主循环发
 /// `NewProxy`，断线时必然失败。这里按同样的校验口径落本地表 / 写 store，下次
 /// 会话建立时会像其它动态代理一样注册。`Err((status, msg))` 中的 `msg` 已带
 /// 官方 `invalid argument:` / `apply config failed:` 前缀。
 fn offline_add_store_proxy(hub: &Hub, p: &ProxyConfig) -> Result<(), (u16, String)> {
-    nfrp_common::config::validate_remote_proxy(p, false)
+    frpx_common::config::validate_remote_proxy(p, false)
         .map_err(|e| (400, format!("invalid argument: {e}")))?;
     hub.store
         .put_local(p)
@@ -2205,7 +2205,7 @@ fn offline_add_store_proxy(hub: &Hub, p: &ProxyConfig) -> Result<(), (u16, Strin
     Ok(())
 }
 
-/// 官方 `POST /api/store/proxies`：解析 ProxyDefinition → NFRP ProxyConfig →
+/// 官方 `POST /api/store/proxies`：解析 ProxyDefinition → FrpX ProxyConfig →
 /// 走既有 `Hub::add`（注册 NewProxy + 落盘 `[store]`）。
 async fn store_create_proxy(hub: &Arc<Hub>, body: &str) -> (u16, &'static str, String) {
     if !hub.store.is_enabled() {
@@ -2263,7 +2263,7 @@ async fn store_create_proxy(hub: &Arc<Hub>, body: &str) -> (u16, &'static str, S
             ),
         },
         Err(e) => {
-            // 官方 store API 在断线时也能生效；NFRP 的 `Hub::add` 需要控制会话，
+            // 官方 store API 在断线时也能生效；FrpX 的 `Hub::add` 需要控制会话，
             // 没有会话时退回到「落本地表 + store」。
             if hub.session.borrow().is_none() {
                 if let Err((status, msg)) = offline_add_store_proxy(hub, &p) {
@@ -2336,7 +2336,7 @@ async fn store_update_proxy(hub: &Arc<Hub>, name: &str, body: &str) -> (u16, &'s
     // `hub.add`，否则会先把配置代理从运行表摘掉并换成 store 版本。
     if hub.proxies.origin_of(name) == Some(ProxyOrigin::Config) {
         // 这里绕过了 `Hub::add` / `offline_add_store_proxy`，校验不能一起绕过。
-        if let Err(e) = nfrp_common::config::validate_remote_proxy(&p, false) {
+        if let Err(e) = frpx_common::config::validate_remote_proxy(&p, false) {
             return (
                 400,
                 CT_JSON,
@@ -2718,7 +2718,7 @@ async fn store_delete_visitor(hub: &Arc<Hub>, name: &str) -> (u16, &'static str,
     (200, CT_JSON, String::new())
 }
 
-// ---- 官方 ProxyDefinition JSON → NFRP ProxyConfig ----
+// ---- 官方 ProxyDefinition JSON → FrpX ProxyConfig ----
 
 fn json_ustr(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
@@ -2754,7 +2754,7 @@ fn json_string_map(v: &serde_json::Value, key: &str) -> HashMap<String, String> 
 }
 
 /// 把官方 `ProxyDefinition`（`{name,type,<type>:{...官方 camelCase...}}`）转成
-/// NFRP 的 `ProxyConfig`。
+/// FrpX 的 `ProxyConfig`。
 ///
 /// `expected_name` 非空时对应官方 `Validate(name, isUpdate=true)`：URL 里的
 /// 名字必须与 body 一致。只做结构映射；类型 / 插件 / tcpmux 的必填约束交给
@@ -3036,7 +3036,7 @@ fn status_local_addr(p: &ProxyConfig) -> String {
     }
 }
 
-/// 官方 `/api/status` 的 `(status, err)` 字段，映射自 NFRP 的注册结果与健康状态：
+/// 官方 `/api/status` 的 `(status, err)` 字段，映射自 FrpX 的注册结果与健康状态：
 ///
 /// | 条件 | 官方 Phase | err |
 /// |---|---|---|
@@ -3059,7 +3059,7 @@ fn official_status_fields(hub: &Hub, p: &ProxyConfig, reg: Option<&RegState>) ->
 }
 
 /// 官方只在 `Err == ""` 或 `Phase == running` 时输出 `remote_addr`；
-/// 对 tcp/udp 还要把 wire 上的 `:port` 补上 `serverAddr`（NFRP 在注册回执
+/// 对 tcp/udp 还要把 wire 上的 `:port` 补上 `serverAddr`（FrpX 在注册回执
 /// 落账时已用 [`crate::session::display_remote_addr`] 补好）。
 fn official_remote_addr(status: &str, err: &str, reg: Option<&RegState>) -> String {
     if err.is_empty() || status == "running" {
@@ -3101,7 +3101,7 @@ fn official_proxy_json(
 ///
 /// 官方 frpc 0.72.1 的 SDK（`GetAllProxyStatus`）直接把响应 unmarshal 成
 /// `map[string][]ProxyStatusResp`，所以不能再包 `{"data": ...}`。
-/// NFRP 自己的富状态保留在 `GET /api/status?format=nfrp`（以及 `/api/proxies`）。
+/// FrpX 自己的富状态保留在 `GET /api/status?format=frpx`（以及 `/api/proxies`）。
 fn official_status_json(hub: &Arc<Hub>) -> String {
     let store_names: HashSet<String> = hub.store.dynamic_names().into_iter().collect();
     let mut grouped: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
@@ -3133,12 +3133,12 @@ fn official_status_json(hub: &Arc<Hub>) -> String {
     serde_json::to_string(&grouped).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// `NFRP` 自有的富状态信封是否被显式请求（`?format=nfrp` / `?envelope=nfrp`）。
+/// `FrpX` 自有的富状态信封是否被显式请求（`?format=frpx` / `?envelope=frpx`）。
 /// 与 frps v2 API 的协商参数同名；`native` / `v2` 也认。
-fn wants_nfrp_status(query: &str) -> bool {
+fn wants_frpx_status(query: &str) -> bool {
     let params = http1::parse_query(query);
     let is_native = |v: &str| {
-        v.eq_ignore_ascii_case("nfrp")
+        v.eq_ignore_ascii_case("frpx")
             || v.eq_ignore_ascii_case("native")
             || v.eq_ignore_ascii_case("v2")
     };
@@ -3168,7 +3168,7 @@ fn proxy_json(hub: &Hub, p: &ProxyConfig) -> serde_json::Value {
         // 服务端回应"（注册中 / 控制连接刚断），面板据此区分三种状态。
         "registered": reg.as_ref().map(|r| r.registered).unwrap_or(false),
         "register_error": status_error,
-        // ---- 以下字段与官方 `/api/status` 的 ProxyStatusResp 对齐（NFRP 附加）----
+        // ---- 以下字段与官方 `/api/status` 的 ProxyStatusResp 对齐（FrpX 附加）----
         "status": status,
         "err": err,
         "plugin": p.plugin,
@@ -3224,7 +3224,7 @@ fn html_page() -> String {
   <section>
     <h2>接口</h2>
     <div class="empty">
-      <code>GET /api/status</code> 官方状态（<code>?format=nfrp</code> NFRP 富状态）·
+      <code>GET /api/status</code> 官方状态（<code>?format=frpx</code> FrpX 富状态）·
       <code>GET /api/proxies</code> 代理表 ·
       <code>POST /api/proxies/add</code> 新增（body 是代理的 JSON）·
       <code>POST /api/proxies/remove</code> 移除（body 是代理名）
@@ -3241,7 +3241,7 @@ function card(k, v) {
   return '<div class="card"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>';
 }
 function refresh() {
-  fetch('/api/status?format=nfrp').then(function (r) { return r.json(); }).then(function (res) {
+  fetch('/api/status?format=frpx').then(function (r) { return r.json(); }).then(function (res) {
     var d = res.data || {};
     document.getElementById('cards').innerHTML =
       card('连接状态', d.connected ? '已连接' : '未连接') +
@@ -3482,7 +3482,7 @@ fn serve_asset_decoded(hub: &Hub, decoded: &str) -> Decision {
         }
     }
     if assets_dir.is_empty() {
-        // 未配 assetsDir：内嵌的 NFRP 页面仍在 `/static/`；其它静态路径 404。
+        // 未配 assetsDir：内嵌的 FrpX 页面仍在 `/static/`；其它静态路径 404。
         if comps.is_empty() && is_dir_url {
             return Decision::text(200, CT_HTML, html_page());
         }
@@ -3567,7 +3567,7 @@ async fn asset_decision(hub: &Arc<Hub>, method: &str, path: &str) -> Option<Deci
 mod tests {
     use super::*;
 
-    use nfrp_common::frp::msg::NewProxyResp;
+    use frpx_common::frp::msg::NewProxyResp;
 
     /// 与 `session::tests::TEST_WAIT` 同口径：等假服务端事件 / 任务收尾的
     /// 测试自检上限（不是生产死线）。`cargo test --workspace` 并行满载时
@@ -3578,8 +3578,8 @@ mod tests {
     fn frp_pair() -> (FrpConn, FrpConn) {
         let (a, b) = tokio::io::duplex(64 * 1024);
         (
-            FrpConn::new(Box::pin(a), nfrp_common::frp::WireVersion::V1),
-            FrpConn::new(Box::pin(b), nfrp_common::frp::WireVersion::V1),
+            FrpConn::new(Box::pin(a), frpx_common::frp::WireVersion::V1),
+            FrpConn::new(Box::pin(b), frpx_common::frp::WireVersion::V1),
         )
     }
 
@@ -3932,7 +3932,7 @@ mod tests {
             "GET /api/proxies HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
             "GET /api/healthz HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
             "POST /api/proxies/add HTTP/1.1\r\nHost: evil.example:7400\r\n\
-             X-Nfrp-Client: 1\r\nContent-Length: 2\r\n\r\n{}",
+             X-Frpx-Client: 1\r\nContent-Length: 2\r\n\r\n{}",
         ] {
             let resp = decide_over_raw(hub.clone(), raw).await;
             assert!(
@@ -4114,7 +4114,7 @@ mod tests {
                 "http"
             )
             .is_ok(),
-            "nfrp-client reload / 官方 SDK 不带 Origin，必须继续可用"
+            "frpx-client reload / 官方 SDK 不带 Origin，必须继续可用"
         );
         assert!(check(
             "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
@@ -4162,7 +4162,7 @@ mod tests {
         let resp = decide_over_raw(
             hub,
             "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
-             Origin: http://evil.com\r\nX-Nfrp-Client: 1\r\n\
+             Origin: http://evil.com\r\nX-Frpx-Client: 1\r\n\
              Content-Length: 2\r\n\r\n{}",
         )
         .await;
@@ -4193,12 +4193,12 @@ mod tests {
                 resp.starts_with("HTTP/1.1 403"),
                 "浏览器来源缺防伪头必须 403：{raw} -> {resp}"
             );
-            assert!(resp.contains("x-nfrp-client"), "错误里要点名该头：{resp}");
+            assert!(resp.contains("x-frpx-client"), "错误里要点名该头：{resp}");
         }
     }
 
     /// 官方 frpc 0.72.1 的 SDK（`status` / `reload` / `stop`）只带 Basic Auth，
-    /// 不带 `X-Nfrp-Client`，也没有 Origin/Referer/Sec-Fetch-Site：
+    /// 不带 `X-Frpx-Client`，也没有 Origin/Referer/Sec-Fetch-Site：
     /// 与 frps 面板同口径，这类非浏览器写请求必须放行（否则官方 `frpc stop`
     /// 永远 403）。
     #[tokio::test]
@@ -4244,9 +4244,9 @@ mod tests {
         // 同源浏览器带合法的自定义头照常放行；重复头 / HTTP.sys 合并的
         // `1, 1` 也接受（逐个令牌校验）。
         for csrf in [
-            "X-Nfrp-Client: 1\r\n",
-            "X-Nfrp-Client: 1\r\nX-Nfrp-Client: 1\r\n",
-            "X-Nfrp-Client: 1, 1\r\n",
+            "X-Frpx-Client: 1\r\n",
+            "X-Frpx-Client: 1\r\nX-Frpx-Client: 1\r\n",
+            "X-Frpx-Client: 1, 1\r\n",
         ] {
             let resp = decide_over_raw(
                 hub.clone(),
@@ -4268,7 +4268,7 @@ mod tests {
             &format!(
                 "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
                  Authorization: Basic {cred}\r\nOrigin: http://localhost\r\n\
-                 X-Nfrp-Client: 0\r\nContent-Length: 2\r\n\r\n{{}}"
+                 X-Frpx-Client: 0\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
         )
         .await;
@@ -4284,7 +4284,7 @@ mod tests {
         let resp = decide_over_raw(
             hub,
             "POST /api/stop HTTP/1.1\r\nHost: localhost\r\n\
-             Sec-Fetch-Site: same-origin, cross-site\r\nX-Nfrp-Client: 1\r\n\
+             Sec-Fetch-Site: same-origin, cross-site\r\nX-Frpx-Client: 1\r\n\
              Content-Length: 0\r\n\r\n",
         )
         .await;
@@ -4299,7 +4299,7 @@ mod tests {
         let resp = decide_over_raw(
             hub,
             "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
-             X-Nfrp-Client: 1\r\nContent-Length: 2\r\n\r\n{}",
+             X-Frpx-Client: 1\r\nContent-Length: 2\r\n\r\n{}",
         )
         .await;
         assert!(
@@ -4405,8 +4405,8 @@ mod tests {
         assert_eq!(body_of(&r), serde_json::json!({}));
     }
 
-    /// NFRP 富状态仍通过 `?format=nfrp`（与 frps v2 API 同名的协商参数）可用；
-    /// `/api/proxies` 这个额外路由保持 NFRP 形状不变。
+    /// FrpX 富状态仍通过 `?format=frpx`（与 frps v2 API 同名的协商参数）可用；
+    /// `/api/proxies` 这个额外路由保持 FrpX 形状不变。
     #[tokio::test]
     async fn 状态接口给出连接与代理() {
         let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
@@ -4414,7 +4414,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         assert_eq!(r.0, 200);
@@ -4424,8 +4424,8 @@ mod tests {
         assert_eq!(v["data"]["proxies"][0]["remote_port"], 7000);
         assert_eq!(v["data"]["store"]["enabled"], false);
         assert_eq!(v["data"]["features"]["websocket"], false);
-        // `envelope=nfrp` / `native` / `v2` 也是同一开关。
-        for q in ["envelope=nfrp", "format=native", "format=v2"] {
+        // `envelope=frpx` / `native` / `v2` 也是同一开关。
+        for q in ["envelope=frpx", "format=native", "format=v2"] {
             let r = route(
                 &hub,
                 "GET",
@@ -4435,7 +4435,7 @@ mod tests {
             .await;
             assert_eq!(body_of(&r)["data"]["proxies"][0]["name"], "web", "{q}");
         }
-        // `/api/proxies` 是 NFRP 扩展路由，保持原形状。
+        // `/api/proxies` 是 FrpX 扩展路由，保持原形状。
         let r = route(
             &hub,
             "GET",
@@ -4475,7 +4475,7 @@ mod tests {
     }
 
     /// 官方 `webServer` 布局：`/` 301 到 `/static/`，页面在 `/static/`（未配
-    /// assetsDir 时回内嵌 NFRP 页面）；页面里的 fetch 必须是站内绝对路径，
+    /// assetsDir 时回内嵌 FrpX 页面）；页面里的 fetch 必须是站内绝对路径，
     /// 否则在 `/static/` 下会解析成 `/static/api/status`。
     #[tokio::test]
     async fn 根路径重定向到_static_并给_html_页面() {
@@ -4495,9 +4495,9 @@ mod tests {
         let page = decide_over_raw(hub, "GET /static/ HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
         assert!(page.contains("text/html"), "{page}");
-        assert!(page.to_lowercase().contains("nfrp"), "页面里要有标题");
+        assert!(page.to_lowercase().contains("frpx"), "页面里要有标题");
         assert!(
-            page.contains("/api/status?format=nfrp"),
+            page.contains("/api/status?format=frpx"),
             "页面要真的去拉状态接口"
         );
     }
@@ -4506,7 +4506,7 @@ mod tests {
     /// `/static/` → index；穿越 / 符号链接不能泄露目录外文件；静态路由只认 GET。
     #[tokio::test]
     async fn assets_dir_按官方布局服务并挡住穿越() {
-        let root = std::env::temp_dir().join(format!("nfrp-web-assets-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("frpx-web-assets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let assets = root.join("assets");
         std::fs::create_dir_all(assets.join("sub")).unwrap();
@@ -4901,7 +4901,7 @@ mod tests {
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(
-            resp.contains("nfrp-client") || resp.contains("nfrp"),
+            resp.contains("frpx-client") || resp.contains("frpx"),
             "{resp}"
         );
 
@@ -4966,7 +4966,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -4982,7 +4982,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -5005,7 +5005,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -5020,7 +5020,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -5034,7 +5034,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -5049,7 +5049,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -5065,7 +5065,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -5508,24 +5508,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::field_reassign_with_default)]
     async fn round17_web_add_eats_health_resp_then_current_generation_error_is_ignored() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::FrameKind;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::FrameKind;
 
         crate::tests::install_test_nlink();
         async fn accept_control(listener: &tokio::net::TcpListener, run_id: &str) -> FrpConn {
-            use nfrp_common::frp::conn::ServerAccept;
-            use nfrp_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
+            use frpx_common::frp::conn::ServerAccept;
+            use frpx_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
             let (stream, _) = listener.accept().await.expect("accept");
-            let accepted = nfrp_common::frp::conn::server_handshake_authz_ext(
+            let accepted = frpx_common::frp::conn::server_handshake_authz_ext(
                 Box::pin(stream),
-                &nfrp_common::security::AuthProvider::Token(String::new()),
+                &frpx_common::security::AuthProvider::Token(String::new()),
                 run_id,
-                |_| Ok(nfrp_common::security::Role::unrestricted()),
+                |_| Ok(frpx_common::security::Role::unrestricted()),
                 0,
                 None,
                 None,
-                Some(nfrp_common::nlink::compiled_caps().bits()),
+                Some(frpx_common::nlink::compiled_caps().bits()),
             )
             .await
             .expect("handshake");
@@ -5945,9 +5945,9 @@ mod tests {
     #[allow(clippy::field_reassign_with_default)]
     async fn round19_web_add_overlapped_by_failed_panel_replace_restores_and_persists_web_config() {
         use crate::store::StoreOrigin;
-        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+        use frpx_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
-        let dir = std::env::temp_dir().join(format!("nfrp-web-r19-overlap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-web-r19-overlap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("store.json");
         let mut cfg = ClientConfig::default();
@@ -6136,13 +6136,13 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round20_web_add_v1_rejects_oversize_new_proxy_without_dropping_control_link() {
-        use nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH;
+        use frpx_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH;
         const LIMIT: usize = LARGE_UDP_MAX_MSG_LENGTH as usize;
 
         fn v1_large_pair() -> (FrpConn, FrpConn) {
             let (a, b) = tokio::io::duplex(256 * 1024);
-            let mut a = FrpConn::new(Box::pin(a), nfrp_common::frp::WireVersion::V1);
-            let mut b = FrpConn::new(Box::pin(b), nfrp_common::frp::WireVersion::V1);
+            let mut a = FrpConn::new(Box::pin(a), frpx_common::frp::WireVersion::V1);
+            let mut b = FrpConn::new(Box::pin(b), frpx_common::frp::WireVersion::V1);
             a.set_v1_max_msg_len(LARGE_UDP_MAX_MSG_LENGTH);
             b.set_v1_max_msg_len(LARGE_UDP_MAX_MSG_LENGTH);
             (a, b)
@@ -6317,7 +6317,7 @@ mod tests {
         );
 
         // 控制连接仍然健在：后续消息照常到达。
-        conn.send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping {
+        conn.send_msg(&FrpMessage::Ping(frpx_common::frp::msg::Ping {
             ..Default::default()
         }))
         .await
@@ -6339,18 +6339,18 @@ mod tests {
         listener: &tokio::net::TcpListener,
         run_id: &str,
     ) -> FrpConn {
-        use nfrp_common::frp::conn::ServerAccept;
-        use nfrp_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
+        use frpx_common::frp::conn::ServerAccept;
+        use frpx_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
         let (stream, _) = listener.accept().await.expect("accept");
-        let accepted = nfrp_common::frp::conn::server_handshake_authz_ext(
+        let accepted = frpx_common::frp::conn::server_handshake_authz_ext(
             Box::pin(stream),
-            &nfrp_common::security::AuthProvider::Token(String::new()),
+            &frpx_common::security::AuthProvider::Token(String::new()),
             run_id,
-            |_| Ok(nfrp_common::security::Role::unrestricted()),
+            |_| Ok(frpx_common::security::Role::unrestricted()),
             0,
             None,
             None,
-            Some(nfrp_common::nlink::compiled_caps().bits()),
+            Some(frpx_common::nlink::compiled_caps().bits()),
         )
         .await
         .expect("handshake");
@@ -6378,7 +6378,7 @@ mod tests {
             hub,
             "GET",
             "/api/status",
-            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=frpx HTTP/1.1\r\n\r\n"),
         )
         .await;
         assert_eq!(r.0, 200, "GET /api/status 应成功");
@@ -6413,9 +6413,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round21_panel_add_after_registration_is_registered_in_web_status() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
-        use nfrp_common::nlink::frame::FrameKind;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+        use frpx_common::nlink::frame::FrameKind;
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6564,9 +6564,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn round21_panel_add_during_registration_window_is_registered_in_web_status() {
-        use nfrp_common::frp::conn::ConnEvent;
-        use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
-        use nfrp_common::nlink::frame::FrameKind;
+        use frpx_common::frp::conn::ConnEvent;
+        use frpx_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
+        use frpx_common::nlink::frame::FrameKind;
 
         crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6868,7 +6868,7 @@ mod tests {
         // CL=5 但 body 是一整段 JSON：旧实现会把整段交给 JSON 解析器并执行。
         client
             .write_all(
-                b"POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\nX-Nfrp-Client: 1\r\n\
+                b"POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\nX-Frpx-Client: 1\r\n\
                   Content-Length: 5\r\n\r\n{\"name\":\"p\",\"type\":\"tcp\",\"local_addr\":\"127.0.0.1:1\"}",
             )
             .await
@@ -7015,7 +7015,7 @@ mod tests {
         let (addr, task) = spawn_web_once(hub).await;
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"GET /api/status?format=nfrp HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/status?format=frpx HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         // 先等响应写出（旧实现此时已经 close）；再发 1 个未声明的尾随字节，
@@ -7044,7 +7044,7 @@ mod tests {
         let (addr, task) = spawn_web_once(hub).await;
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"GET /api/status?format=nfrp HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/status?format=frpx HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         // 第二条请求在首个 2xx 响应写出之后（+20ms）才到，旧实现下会被 RST
@@ -7136,11 +7136,11 @@ mod tests {
         assert!(v.get("stcp").is_none());
     }
 
-    /// Round 28：store visitor 的官方 `VisitorDefinition` 必须能反解成 NFRP
+    /// Round 28：store visitor 的官方 `VisitorDefinition` 必须能反解成 FrpX
     /// `VisitorConfig`（`POST/PUT /api/store/visitors` 请求体），并被同一套
     /// 必填 / xtcp protocol / virtual_net destinationIP 校验约束。
     #[test]
-    fn 官方_visitor_definition_可转回_nfrp_配置() {
+    fn 官方_visitor_definition_可转回_frpx_配置() {
         let base = VisitorConfig {
             name: "vis1".into(),
             visitor_type: "stcp".into(),
@@ -7209,7 +7209,7 @@ mod tests {
     }
 
     #[test]
-    fn 官方_proxy_definition_可转回_nfrp_配置() {
+    fn 官方_proxy_definition_可转回_frpx_配置() {
         let tcp = proxy("demo");
         let def = crate::reload::proxy_definition_json(&tcp);
         let back = proxy_config_from_definition(&def, Some("demo")).expect("tcp 反解");
@@ -7280,7 +7280,7 @@ mod tests {
         plugin.plugin_local_path = "/srv/www".into();
         plugin.plugin_strip_prefix = "/assets".into();
         let def = crate::reload::proxy_definition_json(&plugin);
-        // NFRP 的 static_file 要求 local_addr 为空 + plugin；反解后插件字段保留。
+        // FrpX 的 static_file 要求 local_addr 为空 + plugin；反解后插件字段保留。
         let back = proxy_config_from_definition(&def, Some("static")).expect("plugin 反解");
         assert_eq!(back.plugin, "static_file");
         assert_eq!(back.plugin_local_path, "/srv/www");
@@ -7365,7 +7365,7 @@ mod tests {
     #[tokio::test]
     async fn 官方_store_读写持久化代理() {
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-web-r24-store-{}-{}",
+            "frpx-web-r24-store-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7374,7 +7374,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = ClientConfig {
-            store: nfrp_common::config::StoreConfig {
+            store: frpx_common::config::StoreConfig {
                 path: dir.join("store.json").display().to_string(),
             },
             ..Default::default()
@@ -7565,7 +7565,7 @@ mod tests {
     #[tokio::test]
     async fn 官方_store_socks5_凭证往返保留() {
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-web-r25-store-socks5-{}-{}",
+            "frpx-web-r25-store-socks5-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7574,7 +7574,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = ClientConfig {
-            store: nfrp_common::config::StoreConfig {
+            store: frpx_common::config::StoreConfig {
                 path: dir.join("store.json").display().to_string(),
             },
             ..Default::default()
@@ -7742,7 +7742,7 @@ mod tests {
     #[tokio::test]
     async fn 官方_store_删除只作用于_store_且配置优先() {
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-web-r25-store-delete-{}-{}",
+            "frpx-web-r25-store-delete-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7754,7 +7754,7 @@ mod tests {
             user: "alice".into(),
             tcp_mux: false,
             tls_enable: false,
-            store: nfrp_common::config::StoreConfig {
+            store: frpx_common::config::StoreConfig {
                 path: dir.join("store.json").display().to_string(),
             },
             ..Default::default()

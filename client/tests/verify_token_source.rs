@@ -1,4 +1,4 @@
-//! Round 22 finding 2：`nfrp-client verify` 不能跳过 `auth.tokenSource`
+//! Round 22 finding 2：`frpx-client verify` 不能跳过 `auth.tokenSource`
 //! 的形状校验与 `TokenSourceExec` 安全门（官方 `frpc verify` 语义）。
 //!
 //! 这里启动**真实二进制**，覆盖 clap 的 flag 位置（`verify --allow-unsafe …`）、
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// 工作区里真实构建出来的客户端二进制（Cargo 保证 build 先于测试）。
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 const BASE: &str = "serverAddr = \"127.0.0.1\"\nserverPort = 7000\n";
 
@@ -24,7 +24,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-verify-token-source-{tag}-{}-{nanos}",
+            "frpx-verify-token-source-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -52,7 +52,7 @@ fn output_text(out: &Output) -> String {
     )
 }
 
-/// `nfrp-client verify <extra...> -c <cfg>`。
+/// `frpx-client verify <extra...> -c <cfg>`。
 fn verify(config: &Path, extra: &[&str]) -> Output {
     Command::new(BIN)
         .arg("verify")
@@ -60,10 +60,10 @@ fn verify(config: &Path, extra: &[&str]) -> Output {
         .arg("-c")
         .arg(config)
         .output()
-        .expect("运行 nfrp-client verify")
+        .expect("运行 frpx-client verify")
 }
 
-/// `nfrp-client <prefix...> verify -c <cfg>`（老写法 / 启动器可能把 flag 放前面）。
+/// `frpx-client <prefix...> verify -c <cfg>`（老写法 / 启动器可能把 flag 放前面）。
 fn verify_with_prefix(config: &Path, prefix: &[&str]) -> Output {
     Command::new(BIN)
         .args(prefix)
@@ -71,7 +71,7 @@ fn verify_with_prefix(config: &Path, prefix: &[&str]) -> Output {
         .arg("-c")
         .arg(config)
         .output()
-        .expect("运行 nfrp-client verify")
+        .expect("运行 frpx-client verify")
 }
 
 fn assert_verify_rejects(out: &Output, label: &str) -> String {
@@ -142,7 +142,7 @@ fn verify_rejects_invalid_token_source_shapes_like_startup() {
             .arg("-c")
             .arg(&cfg)
             .output()
-            .expect("运行 nfrp-client -c");
+            .expect("运行 frpx-client -c");
         assert!(
             !started.status.success(),
             "{tag}: 启动也应拒绝该配置\n{}",
@@ -158,7 +158,7 @@ fn verify_exec_token_source_requires_allow_unsafe_in_official_flag_positions() {
     let dir = TempDir::new("exec-gate");
     let cfg = dir.write(
         "exec.toml",
-        "[auth.tokenSource]\ntype = \"exec\"\n[auth.tokenSource.exec]\ncommand = \"C:/nfrp-no-such-token-source-command.exe\"\n",
+        "[auth.tokenSource]\ntype = \"exec\"\n[auth.tokenSource.exec]\ncommand = \"C:/frpx-no-such-token-source-command.exe\"\n",
     );
 
     // 没有 flag：rc1 + 明确指出缺 TokenSourceExec 与怎么补 flag。
@@ -205,7 +205,7 @@ fn verify_exec_token_source_requires_allow_unsafe_in_official_flag_positions() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("运行 nfrp-client -c");
+        .expect("运行 frpx-client -c");
     let started_text = output_text(&started);
     assert!(
         !started.status.success(),
@@ -235,7 +235,7 @@ fn verify_token_source_is_shape_only_without_resolving() {
     // exec 命令不存在：若 verify 偷偷 resolve 会失败，rc0 证明它没有执行。
     let exec_cfg = dir.write(
         "exec-missing.toml",
-        "[auth.tokenSource]\ntype = \"exec\"\n[auth.tokenSource.exec]\ncommand = \"C:/nfrp-no-such-token-source-command.exe\"\n",
+        "[auth.tokenSource]\ntype = \"exec\"\n[auth.tokenSource.exec]\ncommand = \"C:/frpx-no-such-token-source-command.exe\"\n",
     );
     assert_verify_accepts(
         &verify(&exec_cfg, &["--allow-unsafe", "TokenSourceExec"]),
@@ -257,7 +257,7 @@ fn verify_validates_oidc_token_source_like_official() {
          [auth.oidc.tokenSource]\n\
          type = \"file\"\n\
          [auth.oidc.tokenSource.file]\n\
-         path = \"C:/nfrp-no-such-oidc-token-file.txt\"\n",
+         path = \"C:/frpx-no-such-oidc-token-file.txt\"\n",
     );
     assert_verify_accepts(&verify(&file_cfg, &[]), "oidc file tokenSource");
 
@@ -268,7 +268,7 @@ fn verify_validates_oidc_token_source_like_official() {
          [auth.oidc.tokenSource]\n\
          type = \"exec\"\n\
          [auth.oidc.tokenSource.exec]\n\
-         command = \"C:/nfrp-no-such-oidc-token-command.exe\"\n",
+         command = \"C:/frpx-no-such-oidc-token-command.exe\"\n",
     );
     let text = assert_verify_rejects(&verify(&exec_cfg, &[]), "oidc exec without flag");
     assert!(text.contains("TokenSourceExec"), "{text}");

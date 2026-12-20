@@ -1,4 +1,4 @@
-//! 客户端配置热重载（`nfrp-client reload` / 本地管理界面 `/api/reload`）。
+//! 客户端配置热重载（`frpx-client reload` / 本地管理界面 `/api/reload`）。
 //!
 //! 对应官方 frp v0.72.1 的 `frpc reload` 与本地 admin API。官方语义（README
 //! "Hot-Reloading frpc configuration"）：读取客户端启动时用的配置文件，让
@@ -34,7 +34,7 @@
 //! * 官方 `strictConfig` 查询参数真正生效：`false` 时按 `--strict-config=false`
 //!   的语义忽略未知字段（TOML / JSON / YAML 都走同一个 `load_client_config`）；
 //! * 代理集合变化会让控制会话断开并立即重连（官方是选择性重启变化的代理，
-//!   未变代理不中断）。NFRP 的控制会话状态机没有 "control handoff"，整段重建
+//!   未变代理不中断）。FrpX 的控制会话状态机没有 "control handoff"，整段重建
 //!   是当前架构下最不容易出半新半旧状态的做法；
 //! * 每次成功 reload（包括代理 / visitor 完全没变、`is_noop()` 的情形）都会
 //!   强制重读所有入站 TLS 桥接插件（`https2http` / `https2https` / `tls2raw`）
@@ -54,8 +54,8 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::config::{ClientConfig, ProxyConfig, VisitorConfig};
-use nfrp_common::VirtualNetConfig;
+use frpx_common::config::{ClientConfig, ProxyConfig, VisitorConfig};
+use frpx_common::VirtualNetConfig;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -387,7 +387,7 @@ fn percent_decode(s: &str) -> String {
 
 /// 从 `local_addr`（`host:port` / `[v6]:port`）拆出 `(localIP, localPort)`。
 ///
-/// 官方 `ProxyBaseConfig.Complete()` 把空 `localIP` 补成 `127.0.0.1`；NFRP 内部
+/// 官方 `ProxyBaseConfig.Complete()` 把空 `localIP` 补成 `127.0.0.1`；FrpX 内部
 /// 只存合并后的 `local_addr`，所以 `/api/proxy/{name}/config` 要还原回官方字段。
 /// 解析不出端口时 `localPort = 0`（官方 omitempty 会省略），主机保持原串。
 fn split_local_addr(addr: &str) -> (String, u16) {
@@ -513,7 +513,7 @@ fn plugin_definition_json(p: &ProxyConfig) -> serde_json::Value {
 ///
 /// 字段集合按官方 v0.72.1 `ProxyBaseConfig` / 各类型 JSON tag 映射（含默认值：
 /// `localIP` 默认 `127.0.0.1`、`bandwidthLimitMode` 默认 `client`、`plugin: null`、
-/// `healthCheck` 无检查时 `{"type":"","intervalSeconds":0}`）。NFRP 没有的字段
+/// `healthCheck` 无检查时 `{"type":"","intervalSeconds":0}`）。FrpX 没有的字段
 /// （例如 http 的 requestHeaders/responseHeaders、xtcp visitor 调优）不输出。
 /// 这是 `GET /api/proxy/{name}/config` 的响应体。
 pub fn proxy_definition_json(p: &ProxyConfig) -> serde_json::Value {
@@ -574,7 +574,7 @@ pub fn proxy_definition_json(p: &ProxyConfig) -> serde_json::Value {
     base.insert("loadBalancer".into(), Value::Object(lb));
 
     // 无健康检查时官方输出 `{"type":"","intervalSeconds":0}`（零值字段的
-    // omitempty 行为）；启用时按 NFRP 生效值映射。
+    // omitempty 行为）；启用时按 FrpX 生效值映射。
     let health = if p.health_check_type.trim().is_empty() {
         json!({ "type": "", "intervalSeconds": 0 })
     } else {
@@ -935,7 +935,7 @@ fn load_and_validate(
     virtual_net_runtime_enabled: bool,
     strict: bool,
 ) -> Result<ClientConfig, ReloadError> {
-    let new_cfg = nfrp_common::config::load_client_config(path, strict).map_err(|e| {
+    let new_cfg = frpx_common::config::load_client_config(path, strict).map_err(|e| {
         ReloadError::invalid_argument(format!("重载配置 {} 失败：{e:#}", path.display()))
     })?;
 
@@ -1476,7 +1476,7 @@ mod tests {
     #[test]
     fn effective_visitors_with_store_merges_store_and_config_wins() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-reload-store-visitors-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-reload-store-visitors-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = ClientConfig::default();
@@ -1661,7 +1661,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("nfrp-reload-cert-{}-{unique}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-reload-cert-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let crt = dir.join("crt.pem");
         let key = dir.join("key.pem");
@@ -1764,7 +1764,7 @@ mod tests {
         let _admin_guard = ADMIN_TEST_LOCK.lock().await;
         let _reset_admin = ResetAdmin;
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-reload-test-{}-{}",
+            "frpx-reload-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1908,7 +1908,7 @@ mod tests {
         let _admin_guard = ADMIN_TEST_LOCK.lock().await;
         let _reset_admin = ResetAdmin;
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-reload-vnet-test-{}-{}",
+            "frpx-reload-vnet-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1929,7 +1929,7 @@ mod tests {
         };
         std::fs::write(&path, config("100.86.1.1/24", 1400)).unwrap();
         let startup = Arc::new(
-            nfrp_common::config::load_client_config(&path, true).expect("启动配置应可加载"),
+            frpx_common::config::load_client_config(&path, true).expect("启动配置应可加载"),
         );
 
         let (handle, _rx) = channel();

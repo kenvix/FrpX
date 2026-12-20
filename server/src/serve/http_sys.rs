@@ -37,8 +37,8 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::config::ServerConfig;
-use nfrp_common::http_relay::{self, HeadParts};
+use frpx_common::config::ServerConfig;
+use frpx_common::http_relay::{self, HeadParts};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
@@ -217,7 +217,7 @@ impl HandlerPool {
         drop(inner);
         let worker_state = state.clone();
         let spawned = std::thread::Builder::new()
-            .name("nfrp-http-sys-pool".to_string())
+            .name("frpx-http-sys-pool".to_string())
             .stack_size(HANDLER_THREAD_STACK)
             .spawn(move || handler_worker(worker_state));
         if let Err(e) = spawned {
@@ -1013,7 +1013,7 @@ fn make_dispatch(
 #[derive(Clone)]
 enum AdminKind {
     Dashboard(crate::dashboard::DashboardAuth),
-    Metrics(Option<nfrp_common::metrics_http::MetricsHandler>),
+    Metrics(Option<frpx_common::metrics_http::MetricsHandler>),
 }
 
 /// 尝试把纯 HTTP 的 `webServer` 监听交给 HTTP.sys。
@@ -1044,7 +1044,7 @@ pub(crate) fn start_dashboard(
 pub(crate) fn start_metrics(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
-    handler: Option<nfrp_common::metrics_http::MetricsHandler>,
+    handler: Option<frpx_common::metrics_http::MetricsHandler>,
     host: &str,
     port: u16,
     bind_port: u16,
@@ -1087,7 +1087,7 @@ fn start_admin(
     let loopback_only = admin_loopback_only(host);
     let max_conns = match &kind {
         AdminKind::Dashboard(_) => crate::dashboard::MAX_DASHBOARD_CONNS,
-        AdminKind::Metrics(_) => nfrp_common::metrics_http::MAX_METRICS_CONNS,
+        AdminKind::Metrics(_) => frpx_common::metrics_http::MAX_METRICS_CONNS,
     };
     let gate = Arc::new(Semaphore::new(max_conns));
     let inflight = Inflight::new(max_conns);
@@ -1308,7 +1308,7 @@ async fn handle_admin_request(
             .await
         }
         AdminKind::Metrics(handler) => {
-            nfrp_common::metrics_http::handle_connection(
+            frpx_common::metrics_http::handle_connection(
                 visitor.clone(),
                 Arc::new(cfg.metrics_server.clone()),
                 handler,
@@ -1685,7 +1685,7 @@ async fn handle_request(
     let mut is_http_upgrade = is_get && upgrade_target == http_upgrade_path;
     if is_ws && is_http_upgrade {
         // 与 raw 主端口同一口径：同路径时按 Upgrade 令牌消歧。
-        use nfrp_common::http_upgrade::UpgradeKind;
+        use frpx_common::http_upgrade::UpgradeKind;
         match UpgradeKind::from_token(req.header("upgrade").unwrap_or("")) {
             Some(UpgradeKind::Frp) => {
                 is_ws = false;
@@ -1723,7 +1723,7 @@ async fn handle_request(
     if is_ws {
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            nfrp_common::ws::accept(visitor.clone()),
+            frpx_common::ws::accept(visitor.clone()),
         )
         .await;
         match result {
@@ -1765,7 +1765,7 @@ async fn handle_request(
     if is_http_upgrade {
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            nfrp_common::http_upgrade::accept_with_config(visitor.clone(), &cfg.http_upgrade),
+            frpx_common::http_upgrade::accept_with_config(visitor.clone(), &cfg.http_upgrade),
         )
         .await;
         match result {
@@ -2027,7 +2027,7 @@ impl VisitorState {
         let chunk_body = self.chunk_body;
         let mut fixed_remaining = self.fixed_body_len;
         let spawned = std::thread::Builder::new()
-            .name("nfrp-http-sys-body".to_string())
+            .name("frpx-http-sys-body".to_string())
             .stack_size(BODY_THREAD_STACK)
             .spawn(move || {
                 let mut buf = vec![0u8; BODY_READ_CHUNK];

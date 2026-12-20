@@ -110,7 +110,7 @@ pub const TYPE_NLINK: u8 = crate::nlink::V1_TYPE_BYTE;
 /// 超过它的**入站**消息会被直接判为 `ErrMaxMsgLength`。
 pub const DEFAULT_MAX_MSG_LENGTH: i64 = 10240;
 
-/// 协商 `NfrpCaps.udp_large` 之后 v1 单条消息的长度上限。
+/// 协商 `FrpxCaps.udp_large` 之后 v1 单条消息的长度上限。
 ///
 /// 取二进制 UDP 报文体的最坏合法长度（见
 /// [`crate::frp::msg::MAX_UDP_BINARY_BODY_SIZE`]）：`flags(1) + 两个
@@ -119,7 +119,7 @@ pub const DEFAULT_MAX_MSG_LENGTH: i64 = 10240;
 /// 同时这个上限仍然远小于 `conn::MAX_BUFFER`（8 MiB），不会放大内存攻击面。
 ///
 /// **只有 v1 需要它**（v2 的帧负载上限是 `wire::MAX_FRAME_PAYLOAD` 64 KiB），
-/// 且只有服务端在 `LoginResp._nfrp` 里回显 `udp_large` 的会话才启用；
+/// 且只有服务端在 `LoginResp._frpx` 里回显 `udp_large` 的会话才启用；
 /// 官方 v1 对端 / 旧版 FrpX 对端仍是 10,240。
 pub const LARGE_UDP_MAX_MSG_LENGTH: i64 = crate::frp::msg::MAX_UDP_BINARY_BODY_SIZE as i64;
 
@@ -225,7 +225,7 @@ pub fn take_msg(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
 
 /// 同 [`take_msg`]，但把消息体长度上限参数化。
 ///
-/// 官方 v1 的 `readMsg` 用硬编码的 10,240；NFRP 在双方协商 `udp_large` 后
+/// 官方 v1 的 `readMsg` 用硬编码的 10,240；FrpX 在双方协商 `udp_large` 后
 /// 用 [`LARGE_UDP_MAX_MSG_LENGTH`]（66,060）接收 UDP 大帧。其余行为与
 /// `take_msg` 完全一致：未知类型 / 负长度 / 超过 `max_len` 报错，数据不足
 /// 返回 `Ok(None)`；长度恰好等于 `max_len` 放行（官方判据是 `>` 而不是 `>=`）。

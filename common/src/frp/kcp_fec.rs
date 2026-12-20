@@ -26,7 +26,7 @@
 //!   间隔超过 500ms 时会跳过校验分片并空出 3 个 seqid——解码器通过
 //!   `seqid / 13` 分组，天然支持这种空洞。
 //! * 与 kcp-go 一样，解码器也接受**不带 FEC 头**的裸 KCP 报文（`data[4..6]`
-//!   不是 0xf1/0xf2/0xf3 时原样放行）；这既兼容老 NFRP 数据报，也与官方
+//!   不是 0xf1/0xf2/0xf3 时原样放行）；这既兼容老 FrpX 数据报，也与官方
 //!   `UDPSession.kcpInput` 的 `default` 分支一致。
 //!
 //! 这里只做 FEC 编解码本身；KCP 状态机与 UDP 收发仍由 [`super::kcp`] 负责。
@@ -50,7 +50,7 @@ pub const FEC_HEADER_SIZE_PLUS2: usize = FEC_HEADER_SIZE + 2;
 pub const TYPE_DATA: u16 = 0x00f1;
 /// 校验分片的类型标记。
 pub const TYPE_PARITY: u16 = 0x00f2;
-/// 带外（不可靠）分片的类型标记；NFRP 不发送 OOB，只在识别后忽略。
+/// 带外（不可靠）分片的类型标记；FrpX 不发送 OOB，只在识别后忽略。
 pub const TYPE_OOB: u16 = 0x00f3;
 
 /// 最多同时保留多少个分组；更老的会在 `discardShards` 里被清掉。
@@ -400,7 +400,7 @@ impl FecDecoder {
                 );
             }
             TYPE_OOB => {
-                // NFRP 不发送 OOB；保持忽略即可（官方对端目前也不会发）。
+                // FrpX 不发送 OOB；保持忽略即可（官方对端目前也不会发）。
             }
             _ => {
                 decoded.payload = FecPayload::Raw(datagram);

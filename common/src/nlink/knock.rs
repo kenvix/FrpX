@@ -30,7 +30,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 /// 敲门序列的魔术字（9 字节）。
-pub const KNOCK_MAGIC: &[u8] = b"NFRPKNOCK";
+pub const KNOCK_MAGIC: &[u8] = b"FRPXKNOCK";
 
 /// 序列总长：magic(9) + ts(8) + mac(16)。
 pub const KNOCK_LEN: usize = KNOCK_MAGIC.len() + 8 + 16;

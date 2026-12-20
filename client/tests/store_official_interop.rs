@@ -1,19 +1,19 @@
-//! Round 28：NFRP 与**官方 frpc v0.72.1** 的 `[store] path` 文件双向互操作。
+//! Round 28：FrpX 与**官方 frpc v0.72.1** 的 `[store] path` 文件双向互操作。
 //!
 //! 这是真进程 / 真 socket 的端到端回归，覆盖单元测试无法证明的部分：
 //!
 //! 1. 官方 frpc 通过管理 API 写出的 store（camelCase `proxies` + `visitors`）
-//!    被 NFRP 客户端读入并真正注册运行（官方写入的 tcp 代理能从公网端口回显）；
-//! 2. NFRP 在同一个 store 上增删（改写成官方形状）后，按官方 `TypedProxyConfig` /
-//!    `TypedVisitorConfig` 解码仍能加载：重启官方 frpc 后 `off-tcp`、`nfrp-added`
+//!    被 FrpX 客户端读入并真正注册运行（官方写入的 tcp 代理能从公网端口回显）；
+//! 2. FrpX 在同一个 store 上增删（改写成官方形状）后，按官方 `TypedProxyConfig` /
+//!    `TypedVisitorConfig` 解码仍能加载：重启官方 frpc 后 `off-tcp`、`frpx-added`
 //!    与两个 visitor 的 `proxy added` / `visitor added` 日志都在，且两条 tcp 隧道
 //!    依然可用；
-//! 3. 官方 frpc `/api/reload` 与 NFRP `/api/store/visitors` 写后即时 reload 都不丢
+//! 3. 官方 frpc `/api/reload` 与 FrpX `/api/store/visitors` 写后即时 reload 都不丢
 //!    store 里的官方访问者；
 //! 4. 官方 v0.72.1 的 `localIP` + `localPort`（不是 `localAddr`）才是磁盘格式。
 //!
-//! 需要官方二进制：环境变量 `NFRP_OFFICIAL_DIR`（含 frpc/frps）、`NFRP_OFFICIAL_FRPC`
-//! + `NFRP_OFFICIAL_FRPS`，或仓库 `tmp/interop-cache/official-0.72.1/`。
+//! 需要官方二进制：环境变量 `FRPX_OFFICIAL_DIR`（含 frpc/frps）、`FRPX_OFFICIAL_FRPC`
+//! + `FRPX_OFFICIAL_FRPS`，或仓库 `tmp/interop-cache/official-0.72.1/`。
 //!
 //! 没装官方二进制时打印 skip 并直接返回（与 `official_frps_ws_origin.rs` 一致）。
 
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,15 +46,15 @@ fn find_exe(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// 找官方 frpc / frps v0.72.1。返回 `(frpc, frps)`；缺任何一个都返回 `None`。
 fn official_bins() -> Option<(PathBuf, PathBuf)> {
-    if let Some(dir) = std::env::var_os("NFRP_OFFICIAL_DIR") {
+    if let Some(dir) = std::env::var_os("FRPX_OFFICIAL_DIR") {
         let dir = PathBuf::from(dir);
         if let (Some(frpc), Some(frps)) = (find_exe(&dir, "frpc"), find_exe(&dir, "frps")) {
             return Some((frpc, frps));
         }
     }
     if let (Some(frpc), Some(frps)) = (
-        std::env::var_os("NFRP_OFFICIAL_FRPC"),
-        std::env::var_os("NFRP_OFFICIAL_FRPS"),
+        std::env::var_os("FRPX_OFFICIAL_FRPC"),
+        std::env::var_os("FRPX_OFFICIAL_FRPS"),
     ) {
         let (frpc, frps) = (PathBuf::from(frpc), PathBuf::from(frps));
         if frpc.is_file() && frps.is_file() {
@@ -74,7 +74,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-store-interop-{tag}-{}-{nanos}",
+        "frpx-store-interop-{tag}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("创建临时目录");
@@ -336,7 +336,7 @@ fn write_official_client_cfg(
     .expect("写官方 frpc 配置");
 }
 
-fn write_nfrp_client_cfg(
+fn write_frpx_client_cfg(
     path: &Path,
     server_port: u16,
     admin_port: u16,
@@ -364,7 +364,7 @@ fn write_nfrp_client_cfg(
              enable = false\n"
         ),
     )
-    .expect("写 NFRP 客户端配置");
+    .expect("写 FrpX 客户端配置");
 }
 
 fn store_value(path: &Path) -> serde_json::Value {
@@ -377,12 +377,12 @@ fn array_has_name(value: &serde_json::Value, array: &str, name: &str) -> bool {
         .is_some_and(|items| items.iter().any(|item| item["name"] == name))
 }
 
-/// NFRP ↔ 官方 frpc v0.72.1 的 `[store] path` 往返 + 官方 reload/restart。
+/// FrpX ↔ 官方 frpc v0.72.1 的 `[store] path` 往返 + 官方 reload/restart。
 #[test]
 fn official_frpc_store_roundtrip_reload_and_restart() {
     let Some((frpc_bin, frps_bin)) = official_bins() else {
         eprintln!(
-            "skip: 找不到官方 frpc/frps v0.72.1（设 NFRP_OFFICIAL_DIR 或 \
+            "skip: 找不到官方 frpc/frps v0.72.1（设 FRPX_OFFICIAL_DIR 或 \
              放到 tmp/interop-cache/official-0.72.1/）"
         );
         return;
@@ -398,12 +398,12 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
 
     let official_admin_1 = closed_port();
     let official_admin_2 = closed_port();
-    let nfrp_admin = closed_port();
+    let frpx_admin = closed_port();
     let remote_off = closed_port();
-    let remote_nfrp = closed_port();
+    let remote_frpx = closed_port();
     let remote_plugin = closed_port();
     let visitor_bind_off = closed_port();
-    let visitor_bind_nfrp = closed_port();
+    let visitor_bind_frpx = closed_port();
 
     // ---- 1. 官方 frps + frpc 启动，并通过官方 store API 写入 proxy + visitor ----
     write_official_server_cfg(&frps_cfg, server_port, token);
@@ -474,7 +474,7 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
         Duration::from_secs(10)
     ));
     assert!(
-        wait_echo(remote_off, b"official-before-nfrp", Duration::from_secs(10)),
+        wait_echo(remote_off, b"official-before-frpx", Duration::from_secs(10)),
         "官方 frpc 自己建的隧道应可用"
     );
 
@@ -490,115 +490,115 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
     assert_eq!(off_raw["localIP"], "127.0.0.1");
     assert_eq!(off_raw["localPort"], echo_port as u64);
 
-    // 停官方 frpc（保留 frps；NFRP 接下来登录同一个官方 frps）。
+    // 停官方 frpc（保留 frps；FrpX 接下来登录同一个官方 frps）。
     frpc_1.stop();
     assert!(
         wait_until(|| !echo_once(remote_off, b""), Duration::from_secs(5)),
         "停掉官方 frpc 后 remote_off 应不再可用"
     );
 
-    // ---- 2. NFRP 读官方 store：代理真正恢复并注册到官方 frps，访客任务也启动 ----
-    let nfrp_cfg = dir.join("nfrp.toml");
-    let nfrp_out = dir.join("nfrp.out.log");
-    let nfrp_err = dir.join("nfrp.err.log");
-    write_nfrp_client_cfg(&nfrp_cfg, server_port, nfrp_admin, token, &store);
-    let mut nfrp = KillOnDrop::spawn(&PathBuf::from(CLIENT_BIN), &nfrp_cfg, &nfrp_out, &nfrp_err);
+    // ---- 2. FrpX 读官方 store：代理真正恢复并注册到官方 frps，访客任务也启动 ----
+    let frpx_cfg = dir.join("frpx.toml");
+    let frpx_out = dir.join("frpx.out.log");
+    let frpx_err = dir.join("frpx.err.log");
+    write_frpx_client_cfg(&frpx_cfg, server_port, frpx_admin, token, &store);
+    let mut frpx = KillOnDrop::spawn(&PathBuf::from(CLIENT_BIN), &frpx_cfg, &frpx_out, &frpx_err);
 
     assert!(
-        wait_for_log(&nfrp_out, "登录成功", Duration::from_secs(20))
-            || wait_for_log(&nfrp_err, "登录成功", Duration::from_secs(5)),
-        "NFRP 客户端未登录官方 frps：\n{}\n{}",
-        read_lossy(&nfrp_out),
-        read_lossy(&nfrp_err)
+        wait_for_log(&frpx_out, "登录成功", Duration::from_secs(20))
+            || wait_for_log(&frpx_err, "登录成功", Duration::from_secs(5)),
+        "FrpX 客户端未登录官方 frps：\n{}\n{}",
+        read_lossy(&frpx_out),
+        read_lossy(&frpx_err)
     );
-    assert!(wait_admin(nfrp_admin, Duration::from_secs(15)));
+    assert!(wait_admin(frpx_admin, Duration::from_secs(15)));
     assert!(
         wait_for_log(
-            &nfrp_out,
+            &frpx_out,
             "从 store 恢复了动态添加的代理",
             Duration::from_secs(10)
         ),
-        "NFRP 应报告从官方 store 恢复代理：\n{}",
-        read_lossy(&nfrp_out)
+        "FrpX 应报告从官方 store 恢复代理：\n{}",
+        read_lossy(&frpx_out)
     );
     assert!(
-        wait_echo(remote_off, b"nfrp-loaded-official", Duration::from_secs(20)),
-        "NFRP 恢复官方 store 的 off-tcp 后应能经官方 frps 回显：\n{}\n{}",
-        read_lossy(&nfrp_out),
-        read_lossy(&nfrp_err)
+        wait_echo(remote_off, b"frpx-loaded-official", Duration::from_secs(20)),
+        "FrpX 恢复官方 store 的 off-tcp 后应能经官方 frps 回显：\n{}\n{}",
+        read_lossy(&frpx_out),
+        read_lossy(&frpx_err)
     );
     assert!(
         wait_for_tcp(visitor_bind_off, Duration::from_secs(15)),
-        "NFRP 应把官方 store 的 off-visitor 恢复成真实 visitor 监听端口（store + main 合并 + reload 生效）"
+        "FrpX 应把官方 store 的 off-visitor 恢复成真实 visitor 监听端口（store + main 合并 + reload 生效）"
     );
 
-    let (code, body) = http_json(nfrp_admin, "GET", "/api/store/proxies", None);
+    let (code, body) = http_json(frpx_admin, "GET", "/api/store/proxies", None);
     assert_eq!(
         code, 200,
-        "NFRP /api/store/proxies 应列出官方 store 的代理: {body}"
+        "FrpX /api/store/proxies 应列出官方 store 的代理: {body}"
     );
     assert!(
         body["proxies"]
             .as_array()
             .is_some_and(|a| a.iter().any(|p| p["name"] == "off-tcp")),
-        "NFRP store 代理列表缺 off-tcp: {body}"
+        "FrpX store 代理列表缺 off-tcp: {body}"
     );
-    let (code, body) = http_json(nfrp_admin, "GET", "/api/store/visitors", None);
+    let (code, body) = http_json(frpx_admin, "GET", "/api/store/visitors", None);
     assert_eq!(
         code, 200,
-        "NFRP /api/store/visitors 应列出官方 store 的访客: {body}"
+        "FrpX /api/store/visitors 应列出官方 store 的访客: {body}"
     );
     assert!(
         body["visitors"]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v["name"] == "off-visitor")),
-        "NFRP store visitor 列表缺 off-visitor: {body}"
+        "FrpX store visitor 列表缺 off-visitor: {body}"
     );
 
-    // ---- 3. NFRP 增改 store（官方形状）：新增 tcp 代理 + 新增 visitor ----
-    let nfrp_proxy = serde_json::json!({
-        "name": "nfrp-added",
+    // ---- 3. FrpX 增改 store（官方形状）：新增 tcp 代理 + 新增 visitor ----
+    let frpx_proxy = serde_json::json!({
+        "name": "frpx-added",
         "type": "tcp",
-        "tcp": { "localIP": "127.0.0.1", "localPort": echo_port, "remotePort": remote_nfrp }
+        "tcp": { "localIP": "127.0.0.1", "localPort": echo_port, "remotePort": remote_frpx }
     })
     .to_string();
-    let (code, body) = http_json(nfrp_admin, "POST", "/api/store/proxies", Some(&nfrp_proxy));
-    assert_eq!(code, 200, "NFRP 新增 store proxy 失败: {body}");
+    let (code, body) = http_json(frpx_admin, "POST", "/api/store/proxies", Some(&frpx_proxy));
+    assert_eq!(code, 200, "FrpX 新增 store proxy 失败: {body}");
     assert!(
-        wait_echo(remote_nfrp, b"nfrp-added-echo", Duration::from_secs(20)),
-        "NFRP 新增的 nfrp-added 应立即可用：\n{}\n{}",
-        read_lossy(&nfrp_out),
-        read_lossy(&nfrp_err)
+        wait_echo(remote_frpx, b"frpx-added-echo", Duration::from_secs(20)),
+        "FrpX 新增的 frpx-added 应立即可用：\n{}\n{}",
+        read_lossy(&frpx_out),
+        read_lossy(&frpx_err)
     );
 
-    let nfrp_visitor = serde_json::json!({
-        "name": "nfrp-visitor",
+    let frpx_visitor = serde_json::json!({
+        "name": "frpx-visitor",
         "type": "stcp",
         "stcp": {
             "serverName": "off-tcp",
-            "secretKey": "sk-nfrp",
+            "secretKey": "sk-frpx",
             "bindAddr": "127.0.0.1",
-            "bindPort": visitor_bind_nfrp
+            "bindPort": visitor_bind_frpx
         }
     })
     .to_string();
     let (code, body) = http_json(
-        nfrp_admin,
+        frpx_admin,
         "POST",
         "/api/store/visitors",
-        Some(&nfrp_visitor),
+        Some(&frpx_visitor),
     );
-    assert_eq!(code, 200, "NFRP 新增 store visitor 失败: {body}");
+    assert_eq!(code, 200, "FrpX 新增 store visitor 失败: {body}");
     assert!(
-        wait_for_tcp(visitor_bind_nfrp, Duration::from_secs(15)),
-        "NFRP 新增的 store visitor 应经即时 reload 立即监听本地端口"
+        wait_for_tcp(visitor_bind_frpx, Duration::from_secs(15)),
+        "FrpX 新增的 store visitor 应经即时 reload 立即监听本地端口"
     );
 
-    // NFRP 创建一个带官方 `https2http`/`static_file` 插件形状的代理：官方 frpc
-    // 重启后必须能按 `TypedClientPluginOptions` 解码（NFRP 写的 plugin 对象是 camelCase）。
+    // FrpX 创建一个带官方 `https2http`/`static_file` 插件形状的代理：官方 frpc
+    // 重启后必须能按 `TypedClientPluginOptions` 解码（FrpX 写的 plugin 对象是 camelCase）。
     let plugin_local = dir.to_string_lossy().replace('\\', "/");
-    let nfrp_plugin = serde_json::json!({
-        "name": "nfrp-plugin",
+    let frpx_plugin = serde_json::json!({
+        "name": "frpx-plugin",
         "type": "tcp",
         "tcp": {
             "remotePort": remote_plugin,
@@ -606,73 +606,73 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
         }
     })
     .to_string();
-    let (code, body) = http_json(nfrp_admin, "POST", "/api/store/proxies", Some(&nfrp_plugin));
-    assert_eq!(code, 200, "NFRP 新增 store 插件代理失败: {body}");
+    let (code, body) = http_json(frpx_admin, "POST", "/api/store/proxies", Some(&frpx_plugin));
+    assert_eq!(code, 200, "FrpX 新增 store 插件代理失败: {body}");
 
     // 磁盘上必须是官方 v0.72.1 的形状，且原有官方数据没丢。
-    let nfrp_written = store_value(&store);
-    assert_eq!(nfrp_written["version"], 1, "NFRP 版本扩展字段");
-    for name in ["off-tcp", "nfrp-added", "nfrp-plugin"] {
+    let frpx_written = store_value(&store);
+    assert_eq!(frpx_written["version"], 1, "FrpX 版本扩展字段");
+    for name in ["off-tcp", "frpx-added", "frpx-plugin"] {
         assert!(
-            array_has_name(&nfrp_written, "proxies", name),
-            "NFRP 写回后缺代理 {name}: {nfrp_written}"
+            array_has_name(&frpx_written, "proxies", name),
+            "FrpX 写回后缺代理 {name}: {frpx_written}"
         );
     }
-    for name in ["off-visitor", "nfrp-visitor"] {
+    for name in ["off-visitor", "frpx-visitor"] {
         assert!(
-            array_has_name(&nfrp_written, "visitors", name),
-            "NFRP 写回后缺访客 {name}: {nfrp_written}"
+            array_has_name(&frpx_written, "visitors", name),
+            "FrpX 写回后缺访客 {name}: {frpx_written}"
         );
     }
-    let nfrp_added_raw = nfrp_written["proxies"]
+    let frpx_added_raw = frpx_written["proxies"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["name"] == "nfrp-added")
+        .find(|p| p["name"] == "frpx-added")
         .unwrap();
-    assert_eq!(nfrp_added_raw["type"], "tcp");
-    assert_eq!(nfrp_added_raw["localIP"], "127.0.0.1");
-    assert_eq!(nfrp_added_raw["localPort"], echo_port as u64);
-    assert_eq!(nfrp_added_raw["remotePort"], remote_nfrp as u64);
-    assert!(nfrp_added_raw.get("local_addr").is_none());
-    assert!(nfrp_added_raw.get("remote_port").is_none());
-    assert_eq!(nfrp_added_raw["origin"], "local");
-    let nfrp_plugin_raw = nfrp_written["proxies"]
+    assert_eq!(frpx_added_raw["type"], "tcp");
+    assert_eq!(frpx_added_raw["localIP"], "127.0.0.1");
+    assert_eq!(frpx_added_raw["localPort"], echo_port as u64);
+    assert_eq!(frpx_added_raw["remotePort"], remote_frpx as u64);
+    assert!(frpx_added_raw.get("local_addr").is_none());
+    assert!(frpx_added_raw.get("remote_port").is_none());
+    assert_eq!(frpx_added_raw["origin"], "local");
+    let frpx_plugin_raw = frpx_written["proxies"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["name"] == "nfrp-plugin")
+        .find(|p| p["name"] == "frpx-plugin")
         .unwrap();
-    assert_eq!(nfrp_plugin_raw["plugin"]["type"], "static_file");
-    assert_eq!(nfrp_plugin_raw["plugin"]["localPath"], plugin_local);
-    let off_nfrp_raw = nfrp_written["proxies"]
+    assert_eq!(frpx_plugin_raw["plugin"]["type"], "static_file");
+    assert_eq!(frpx_plugin_raw["plugin"]["localPath"], plugin_local);
+    let off_frpx_raw = frpx_written["proxies"]
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["name"] == "off-tcp")
         .unwrap();
-    assert_eq!(off_nfrp_raw["localIP"], "127.0.0.1");
-    assert_eq!(off_nfrp_raw["localPort"], echo_port as u64);
-    assert_eq!(off_nfrp_raw["remotePort"], remote_off as u64);
+    assert_eq!(off_frpx_raw["localIP"], "127.0.0.1");
+    assert_eq!(off_frpx_raw["localPort"], echo_port as u64);
+    assert_eq!(off_frpx_raw["remotePort"], remote_off as u64);
 
-    // 再测一次 NFRP `/api/reload`：store 里的官方访客 / 代理不能被 reload 停掉。
-    let (code, body) = http_json(nfrp_admin, "GET", "/api/reload", None);
+    // 再测一次 FrpX `/api/reload`：store 里的官方访客 / 代理不能被 reload 停掉。
+    let (code, body) = http_json(frpx_admin, "GET", "/api/reload", None);
     assert!(
         code == 200 || code == 204 || code == 400,
-        "NFRP /api/reload 响应异常: {code} {body}"
+        "FrpX /api/reload 响应异常: {code} {body}"
     );
     assert!(
         wait_for_tcp(visitor_bind_off, Duration::from_secs(10)),
-        "NFRP reload 后 store 里的 off-visitor 仍应监听"
+        "FrpX reload 后 store 里的 off-visitor 仍应监听"
     );
 
-    nfrp.stop();
+    frpx.stop();
     assert!(
-        wait_until(|| !echo_once(remote_nfrp, b""), Duration::from_secs(5)),
-        "停掉 NFRP 后 nfrp-added 应不再可用"
+        wait_until(|| !echo_once(remote_frpx, b""), Duration::from_secs(5)),
+        "停掉 FrpX 后 frpx-added 应不再可用"
     );
 
-    // ---- 4. 官方 frpc 重新读取 NFRP 写出的 store（重启 + 官方 reload）----
+    // ---- 4. 官方 frpc 重新读取 FrpX 写出的 store（重启 + 官方 reload）----
     let frpc_cfg_2 = dir.join("frpc-2.toml");
     let frpc_out_2 = dir.join("frpc-2.out.log");
     let frpc_err_2 = dir.join("frpc-2.err.log");
@@ -695,37 +695,37 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
             &["proxy added:", "off-tcp"],
             Duration::from_secs(15)
         ),
-        "官方 frpc 重启后没加载被 NFRP 改写过的 off-tcp：\n{}\n{}",
+        "官方 frpc 重启后没加载被 FrpX 改写过的 off-tcp：\n{}\n{}",
         read_lossy(&frpc_out_2),
         read_lossy(&frpc_err_2)
     );
     assert!(
         wait_for_all_logs(
             &frpc_out_2,
-            &["proxy added:", "nfrp-added"],
+            &["proxy added:", "frpx-added"],
             Duration::from_secs(15)
         ),
-        "官方 frpc 读不了 NFRP 创建的 nfrp-added（NFRP 写出的 store 必须官方兼容）：\n{}\n{}",
+        "官方 frpc 读不了 FrpX 创建的 frpx-added（FrpX 写出的 store 必须官方兼容）：\n{}\n{}",
         read_lossy(&frpc_out_2),
         read_lossy(&frpc_err_2)
     );
     assert!(
         wait_for_all_logs(
             &frpc_out_2,
-            &["proxy added:", "nfrp-plugin"],
+            &["proxy added:", "frpx-plugin"],
             Duration::from_secs(15)
         ),
-        "官方 frpc 读不了 NFRP 创建的插件代理 nfrp-plugin：\n{}\n{}",
+        "官方 frpc 读不了 FrpX 创建的插件代理 frpx-plugin：\n{}\n{}",
         read_lossy(&frpc_out_2),
         read_lossy(&frpc_err_2)
     );
     assert!(
         wait_for_log(
             &frpc_out_2,
-            "[nfrp-plugin] start proxy success",
+            "[frpx-plugin] start proxy success",
             Duration::from_secs(15)
         ),
-        "nfrp-plugin 未在官方 frpc 上启动成功：\n{}",
+        "frpx-plugin 未在官方 frpc 上启动成功：\n{}",
         read_lossy(&frpc_out_2)
     );
     assert!(
@@ -741,31 +741,31 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
     assert!(
         wait_for_all_logs(
             &frpc_out_2,
-            &["visitor added:", "nfrp-visitor"],
+            &["visitor added:", "frpx-visitor"],
             Duration::from_secs(15)
         ),
-        "官方 frpc 读不了 NFRP 创建的 nfrp-visitor：\n{}\n{}",
+        "官方 frpc 读不了 FrpX 创建的 frpx-visitor：\n{}\n{}",
         read_lossy(&frpc_out_2),
         read_lossy(&frpc_err_2)
     );
     assert!(
         wait_echo(
             remote_off,
-            b"official-after-nfrp-off",
+            b"official-after-frpx-off",
             Duration::from_secs(10)
         ),
         "官方 frpc 重启后 off-tcp 应仍可回显"
     );
     assert!(
         wait_echo(
-            remote_nfrp,
-            b"official-after-nfrp-added",
+            remote_frpx,
+            b"official-after-frpx-added",
             Duration::from_secs(10)
         ),
-        "官方 frpc 重启后 nfrp-added 应可回显"
+        "官方 frpc 重启后 frpx-added 应可回显"
     );
 
-    // 官方 /api/reload 后仍保留 visitors（NFRP 写入的 origin/version 扩展不影响协议）。
+    // 官方 /api/reload 后仍保留 visitors（FrpX 写入的 origin/version 扩展不影响协议）。
     assert!(wait_admin(official_admin_2, Duration::from_secs(15)));
     let (code, text) = raw_http(official_admin_2, "GET", "/api/reload", None);
     assert_eq!(code, 200, "官方 reload 失败: {text}");
@@ -776,12 +776,12 @@ fn official_frpc_store_roundtrip_reload_and_restart() {
     );
     assert!(
         wait_for_tcp(visitor_bind_off, Duration::from_secs(10))
-            && wait_for_tcp(visitor_bind_nfrp, Duration::from_secs(10)),
+            && wait_for_tcp(visitor_bind_frpx, Duration::from_secs(10)),
         "官方 reload 后两个 visitor 仍应监听"
     );
     let after_reload = store_value(&store);
-    assert!(array_has_name(&after_reload, "proxies", "nfrp-added"));
-    assert!(array_has_name(&after_reload, "visitors", "nfrp-visitor"));
+    assert!(array_has_name(&after_reload, "proxies", "frpx-added"));
+    assert!(array_has_name(&after_reload, "visitors", "frpx-visitor"));
 
     // 收尾：显式停掉进程再删目录（Drop 也会兜底 kill）。
     frpc_2.stop();

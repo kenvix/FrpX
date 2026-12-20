@@ -19,8 +19,8 @@ use crate::{
     vhost::{VhostKind, VhostReclaimProbe, VhostTable},
     visitor::VisitorTable,
 };
-use nfrp_common::nlink::session::ConnectionId;
-use nfrp_common::plugin::PluginManager;
+use frpx_common::nlink::session::ConnectionId;
+use frpx_common::plugin::PluginManager;
 use tracing::{debug, warn};
 
 /// 由配置折算出来的服务端资源上限（`0` 表示不限）。
@@ -371,7 +371,7 @@ pub struct ClientRecord {
     /// 0 = 尚未断开。
     pub disconnected_at: i64,
     pub online: bool,
-    /// 最近一次会话的 run_id：离线后仍保留，供 NFRP 既有按 run_id 查找兜底。
+    /// 最近一次会话的 run_id：离线后仍保留，供 FrpX 既有按 run_id 查找兜底。
     pub last_run_id: String,
     /// 当前在线会话的身份（弱引用）；离线后仍保留最后一次会话的弱引用。
     /// 同 run_id 被新会话替换后，旧会话迟到的 cleanup 不能把新记录标离线。
@@ -1232,17 +1232,17 @@ impl Registry {
         if !proxy_names.is_empty() {
             let plugins = self.plugins();
             if !plugins.is_empty() {
-                let login = nfrp_common::frp::msg::Login {
+                let login = frpx_common::frp::msg::Login {
                     user: c.user.clone(),
                     metas: c.login_metas(),
                     ..Default::default()
                 };
-                let user = nfrp_common::plugin::user_info(&login, &c.run_id());
+                let user = frpx_common::plugin::user_info(&login, &c.run_id());
                 let contents: Vec<_> = proxy_names
                     .iter()
                     .filter_map(|name| {
-                        nfrp_common::plugin::content_with_user(
-                            &nfrp_common::frp::msg::CloseProxy {
+                        frpx_common::plugin::content_with_user(
+                            &frpx_common::frp::msg::CloseProxy {
                                 proxy_name: name.clone(),
                             },
                             user.clone(),
@@ -1255,7 +1255,7 @@ impl Registry {
                         handle.spawn(async move {
                             for content in contents {
                                 plugins
-                                    .notify(nfrp_common::plugin::OP_CLOSE_PROXY, content)
+                                    .notify(frpx_common::plugin::OP_CLOSE_PROXY, content)
                                     .await;
                             }
                         });
@@ -1512,10 +1512,10 @@ impl Registry {
     /// 是「整会话回收的会话数 + 路由级回收的会话数」，调用方据此重试。
     pub fn reclaim_suspended_conflicts(
         &self,
-        cfg: &nfrp_common::config::ServerConfig,
+        cfg: &frpx_common::config::ServerConfig,
         user: &str,
-        auto_ports: Option<&[nfrp_common::config::PortRange]>,
-        m: &nfrp_common::frp::msg::NewProxy,
+        auto_ports: Option<&[frpx_common::config::PortRange]>,
+        m: &frpx_common::frp::msg::NewProxy,
     ) -> usize {
         let mut reclaimed = self.sweep_suspended();
         let candidates: Vec<(ConnectionId, Arc<ClientState>)> = {
@@ -1574,7 +1574,7 @@ impl Registry {
         &self,
         client: &Arc<ClientState>,
         user: &str,
-        m: &nfrp_common::frp::msg::NewProxy,
+        m: &frpx_common::frp::msg::NewProxy,
     ) -> bool {
         let Some(table) = self.vhosts() else {
             return true;
@@ -1601,9 +1601,9 @@ impl Registry {
     fn remove_reclaimable_vhost_conflicts(
         &self,
         client: &Arc<ClientState>,
-        cfg: &nfrp_common::config::ServerConfig,
+        cfg: &frpx_common::config::ServerConfig,
         user: &str,
-        m: &nfrp_common::frp::msg::NewProxy,
+        m: &frpx_common::frp::msg::NewProxy,
     ) -> Option<usize> {
         let kind = vhost_kind_for_proxy(&m.proxy_type)?;
         let domains = vhost_reclaim_domains(cfg, m);
@@ -1629,10 +1629,10 @@ impl Registry {
     fn suspended_conflicts_with(
         &self,
         client: &Arc<ClientState>,
-        cfg: &nfrp_common::config::ServerConfig,
-        auto_ports: Option<&[nfrp_common::config::PortRange]>,
+        cfg: &frpx_common::config::ServerConfig,
+        auto_ports: Option<&[frpx_common::config::PortRange]>,
         user: &str,
-        m: &nfrp_common::frp::msg::NewProxy,
+        m: &frpx_common::frp::msg::NewProxy,
     ) -> bool {
         let conflicts = match m.proxy_type.as_str() {
             "tcp" | "udp" => {
@@ -1833,7 +1833,7 @@ impl Registry {
                     "跨租户不能共享端口"
                 } else if pg.name != group {
                     "与占用方的 group 不同"
-                } else if !nfrp_common::frp::msg::constant_time_eq(&pg.key, group_key) {
+                } else if !frpx_common::frp::msg::constant_time_eq(&pg.key, group_key) {
                     // 组名对得上但密钥不对 —— 与官方 ErrGroupAuthFailed 同义。
                     // 用常量时间比较，避免按字节泄露密钥前缀。
                     "group_key 校验失败"
@@ -1903,7 +1903,7 @@ impl Registry {
         group_key: &str,
         proxy_name: &str,
         client: Arc<ClientState>,
-        allow: Option<&[nfrp_common::config::PortRange]>,
+        allow: Option<&[frpx_common::config::PortRange]>,
         skip: &[u16],
         preferred_port: Option<u16>,
     ) -> Result<Option<(u16, PortClaim)>, String> {
@@ -1929,7 +1929,7 @@ impl Registry {
                 .copied()
                 .filter(|port| {
                     g.get(&(PortProtocol::Tcp, *port)).is_some_and(|pg| {
-                        nfrp_common::frp::msg::constant_time_eq(&pg.key, group_key)
+                        frpx_common::frp::msg::constant_time_eq(&pg.key, group_key)
                     })
                 })
                 .collect();
@@ -2073,7 +2073,7 @@ impl Registry {
     pub fn pick_free_allowed_port(
         &self,
         proto: PortProtocol,
-        allow: Option<&[nfrp_common::config::PortRange]>,
+        allow: Option<&[frpx_common::config::PortRange]>,
         skip: &[u16],
     ) -> Option<u16> {
         let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
@@ -2541,8 +2541,8 @@ fn vhost_kind_for_proxy(proxy_type: &str) -> Option<VhostKind> {
 /// 候选 `NewProxy` 在服务端会注册的规范域名（小写），与
 /// `serve::register::register_vhost` 的 `custom_domains` / `subdomain` 规则一致。
 fn vhost_reclaim_domains(
-    cfg: &nfrp_common::config::ServerConfig,
-    m: &nfrp_common::frp::msg::NewProxy,
+    cfg: &frpx_common::config::ServerConfig,
+    m: &frpx_common::frp::msg::NewProxy,
 ) -> Vec<String> {
     let mut domains: Vec<String> = m
         .custom_domains
@@ -2561,7 +2561,7 @@ fn vhost_reclaim_domains(
 }
 
 /// 候选路由在路由表里使用的路径集合（与 `register_vhost` 的默认值一致）。
-fn vhost_reclaim_locations(kind: VhostKind, m: &nfrp_common::frp::msg::NewProxy) -> Vec<String> {
+fn vhost_reclaim_locations(kind: VhostKind, m: &frpx_common::frp::msg::NewProxy) -> Vec<String> {
     match kind {
         VhostKind::TcpMux => vec![String::new()],
         _ if m.locations.is_empty() => vec!["/".to_string()],
@@ -2571,7 +2571,7 @@ fn vhost_reclaim_locations(kind: VhostKind, m: &nfrp_common::frp::msg::NewProxy)
 
 /// 由候选 `NewProxy` 的组凭据构造 vhost 回收谓词用的 probe。
 fn vhost_reclaim_probe<'a>(
-    m: &'a nfrp_common::frp::msg::NewProxy,
+    m: &'a frpx_common::frp::msg::NewProxy,
     user: &'a str,
     kind: VhostKind,
     locations: &'a [String],
@@ -2652,7 +2652,7 @@ impl std::fmt::Display for PortProtocol {
 /// 新端口不同，这里不再套用 `1024` 下限：`remotePort = 0` 的后来成员只是
 /// 复用组里已存在的真实端口（官方 `TCPGroup` 同样直接复用 `realPort`），
 /// 即使那个端口是显式配置在低端口上的。
-fn group_port_within_limits(port: u16, allow: Option<&[nfrp_common::config::PortRange]>) -> bool {
+fn group_port_within_limits(port: u16, allow: Option<&[frpx_common::config::PortRange]>) -> bool {
     match allow {
         Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
         None => true,
@@ -2661,7 +2661,7 @@ fn group_port_within_limits(port: u16, allow: Option<&[nfrp_common::config::Port
 
 /// 自动分配**新**端口时的允许范围口径：`None` 从 1024 起（避免占用特权
 /// 端口），`Some(ranges)` 必须落在 `allowPorts` 与角色 `portRange` 的交集内。
-fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>) -> bool {
+fn auto_port_allowed(port: u16, allow: Option<&[frpx_common::config::PortRange]>) -> bool {
     match allow {
         Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
         None => port >= 1024,
@@ -2676,7 +2676,7 @@ fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>
 fn pick_free_port_locked(
     g: &HashMap<(PortProtocol, u16), PortGroup>,
     proto: PortProtocol,
-    allow: Option<&[nfrp_common::config::PortRange]>,
+    allow: Option<&[frpx_common::config::PortRange]>,
     skip: &[u16],
     preferred: Option<u16>,
 ) -> Option<u16> {
@@ -2957,7 +2957,7 @@ pub struct ClientGuard {
     ///
     /// 退出时只清这一代：同 run_id 的新会话可能已经提交了新一代绑定，旧 guard
     /// 的延迟 drop 不能把它误删。
-    subject_generation: Option<nfrp_common::auth::oidc::SubjectGeneration>,
+    subject_generation: Option<frpx_common::auth::oidc::SubjectGeneration>,
 }
 
 impl ClientGuard {
@@ -2986,7 +2986,7 @@ impl ClientGuard {
     /// 记录本会话成功提交的 OIDC subject 绑定代次。
     pub fn set_subject_generation(
         &mut self,
-        generation: nfrp_common::auth::oidc::SubjectGeneration,
+        generation: frpx_common::auth::oidc::SubjectGeneration,
     ) {
         self.subject_generation = Some(generation);
     }
@@ -3060,13 +3060,13 @@ mod tests {
     ///   认证换成 `OidcUnavailable`，`forget_session` 变成空操作，测不到修复点。
     #[test]
     fn 控制连接退出必须清掉_oidc_subject_绑定() {
-        use nfrp_common::security::AuthProvider;
+        use frpx_common::security::AuthProvider;
         use std::sync::Arc;
 
         let r = Arc::new(Registry::unlimited());
 
         let verifier =
-            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+            frpx_common::auth::oidc::OidcVerifier::new(frpx_common::auth::oidc::ServerOidcConfig {
                 issuer: "https://idp.example".into(),
                 ..Default::default()
             })
@@ -3122,7 +3122,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -3317,7 +3317,7 @@ mod tests {
             "udp-b"
         );
 
-        let ranges = vec![nfrp_common::config::PortRange { start: p, end: p }];
+        let ranges = vec![frpx_common::config::PortRange { start: p, end: p }];
         assert_eq!(
             r.pick_free_allowed_port(PortProtocol::Tcp, Some(&ranges), &[]),
             None
@@ -4096,7 +4096,7 @@ mod tests {
     /// 与角色 `portRange` 被整体绕过。
     #[test]
     fn pick_free_port_distinguishes_unrestricted_from_empty_allow_list() {
-        use nfrp_common::config::PortRange;
+        use frpx_common::config::PortRange;
         let r = Registry::unlimited();
         // `None` = 两边都没限制 ⇒ 全端口
         let port = r
@@ -4439,8 +4439,8 @@ mod tests {
     /// 被踢的旧 guard 仍会清掉自己那一代。
     #[test]
     fn oidc_绑定按代次清理_旧_guard_不误删新会话_被踢仍清自己() {
-        use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
-        use nfrp_common::security::AuthProvider;
+        use frpx_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+        use frpx_common::security::AuthProvider;
 
         let r = Arc::new(Registry::unlimited());
         let verifier = OidcVerifier::new(ServerOidcConfig {
@@ -4589,7 +4589,7 @@ mod tests {
         let r = Registry::unlimited();
         let table = Arc::new(VhostTable::default());
         r.attach_vhosts(table.clone());
-        let cfg = nfrp_common::config::ServerConfig::default();
+        let cfg = frpx_common::config::ServerConfig::default();
 
         // a：占着本次要重新注册的 tcp 端口。
         let a = client_with_identity("alice", "cid-a", "run-a");
@@ -4617,7 +4617,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, b.clone());
 
-        let port_conflict = nfrp_common::frp::msg::NewProxy {
+        let port_conflict = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.pa".into(),
             proxy_type: "tcp".into(),
             remote_port: 39401,
@@ -4634,7 +4634,7 @@ mod tests {
         assert!(r.reserved_ports().contains(&39402));
 
         // 不冲突的 NewProxy 不应回收 b。
-        let unrelated = nfrp_common::frp::msg::NewProxy {
+        let unrelated = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.new".into(),
             proxy_type: "tcp".into(),
             remote_port: 39403,
@@ -4674,7 +4674,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, v.clone());
 
-        let http_other_domain = nfrp_common::frp::msg::NewProxy {
+        let http_other_domain = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.site2".into(),
             proxy_type: "http".into(),
             custom_domains: vec!["other.example".into()],
@@ -4686,7 +4686,7 @@ mod tests {
         );
         assert!(!v.is_stopped(), "不同域名不应回收暂停会话");
 
-        let http_conflict = nfrp_common::frp::msg::NewProxy {
+        let http_conflict = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.site2".into(),
             proxy_type: "http".into(),
             custom_domains: vec!["restart.example".into()],
@@ -4719,7 +4719,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, s.clone());
 
-        let stcp_conflict = nfrp_common::frp::msg::NewProxy {
+        let stcp_conflict = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.sec".into(),
             proxy_type: "stcp".into(),
             ..Default::default()
@@ -4737,7 +4737,7 @@ mod tests {
     /// 不是冲突，不能把还等着续传的 TCP 会话拆掉；反过来也一样。
     #[test]
     fn reclaim_suspended_conflicts_matches_port_protocol() {
-        use nfrp_common::config::ServerConfig;
+        use frpx_common::config::ServerConfig;
 
         let r = Registry::unlimited();
         let cfg = ServerConfig::default();
@@ -4753,7 +4753,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, tcp.clone());
 
-        let udp_same_port = nfrp_common::frp::msg::NewProxy {
+        let udp_same_port = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.udp".into(),
             proxy_type: "udp".into(),
             remote_port: 40531,
@@ -4767,11 +4767,11 @@ mod tests {
         assert!(!tcp.is_stopped());
         assert_eq!(r.suspended_count(), 1);
 
-        let ranges = vec![nfrp_common::config::PortRange {
+        let ranges = vec![frpx_common::config::PortRange {
             start: 40531,
             end: 40531,
         }];
-        let auto_udp = nfrp_common::frp::msg::NewProxy {
+        let auto_udp = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.udp-auto".into(),
             proxy_type: "udp".into(),
             remote_port: 0,
@@ -4784,7 +4784,7 @@ mod tests {
         );
         assert!(!tcp.is_stopped());
 
-        let tcp_same_port = nfrp_common::frp::msg::NewProxy {
+        let tcp_same_port = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.tcp2".into(),
             proxy_type: "tcp".into(),
             remote_port: 40531,
@@ -4811,7 +4811,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, udp.clone());
 
-        let tcp_other = nfrp_common::frp::msg::NewProxy {
+        let tcp_other = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.tcp3".into(),
             proxy_type: "tcp".into(),
             remote_port: 40532,
@@ -4823,7 +4823,7 @@ mod tests {
             "TCP 同号端口不应回收暂停中的 UDP 会话"
         );
         assert!(!udp.is_stopped());
-        let udp_conflict = nfrp_common::frp::msg::NewProxy {
+        let udp_conflict = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.udp3".into(),
             proxy_type: "udp".into(),
             remote_port: 40532,
@@ -4843,7 +4843,7 @@ mod tests {
     #[test]
     fn reclaim_suspended_conflicts_is_same_user_only() {
         let r = Registry::unlimited();
-        let cfg = nfrp_common::config::ServerConfig::default();
+        let cfg = frpx_common::config::ServerConfig::default();
 
         let victim = client_with_identity("bob", "cid-victim", "run-victim");
         insert_client(&r, &victim);
@@ -4857,7 +4857,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, victim.clone());
 
-        let conflict = nfrp_common::frp::msg::NewProxy {
+        let conflict = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.web".into(),
             proxy_type: "tcp".into(),
             remote_port: 39701,
@@ -4892,7 +4892,7 @@ mod tests {
     #[test]
     fn reclaim_suspended_conflicts_respects_vhost_group_key_and_auth_scope() {
         use crate::vhost::{VhostKind, VhostRoute};
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::frp::msg::NewProxy;
 
         const DOMAIN: &str = "x17-group.test";
 
@@ -4943,7 +4943,7 @@ mod tests {
         };
 
         let r = Registry::unlimited();
-        let cfg = nfrp_common::config::ServerConfig::default();
+        let cfg = frpx_common::config::ServerConfig::default();
         let table = Arc::new(VhostTable::default());
         r.attach_vhosts(table.clone());
 
@@ -5079,7 +5079,7 @@ mod tests {
     #[test]
     fn reclaim_suspended_conflicts_route_scopes_plain_sibling_and_preserves_group_key() {
         use crate::vhost::{VhostKind, VhostRoute};
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::frp::msg::NewProxy;
 
         const PLAIN_DOMAIN: &str = "x21-sibling-plain.test";
         const PLAIN2_DOMAIN: &str = "x21-sibling-plain2.test";
@@ -5112,7 +5112,7 @@ mod tests {
         };
 
         let r = Registry::unlimited();
-        let cfg = nfrp_common::config::ServerConfig::default();
+        let cfg = frpx_common::config::ServerConfig::default();
         let table = Arc::new(VhostTable::default());
         r.attach_vhosts(table.clone());
 
@@ -5271,13 +5271,13 @@ mod tests {
     #[test]
     fn reclaim_suspended_conflicts_requires_group_auth_for_port_sibling() {
         use crate::vhost::{VhostKind, VhostRoute};
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::frp::msg::NewProxy;
 
         const DOMAIN: &str = "x21-port-sibling-group.test";
         const PORT: u16 = 39551;
 
         let r = Registry::unlimited();
-        let cfg = nfrp_common::config::ServerConfig::default();
+        let cfg = frpx_common::config::ServerConfig::default();
         let table = Arc::new(VhostTable::default());
         r.attach_vhosts(table.clone());
 
@@ -5372,10 +5372,10 @@ mod tests {
     /// 端口的**同一 user** 暂停会话；范围外与跨 user 的都不能误回收。
     #[test]
     fn reclaim_suspended_conflicts_handles_auto_port_candidates() {
-        use nfrp_common::config::parse_port_ranges;
+        use frpx_common::config::parse_port_ranges;
 
         let r = Registry::unlimited();
-        let cfg = nfrp_common::config::ServerConfig::default();
+        let cfg = frpx_common::config::ServerConfig::default();
 
         // a: 同 user 暂停会话，占着候选范围内 39501。
         let a = client_with_identity("alice", "cid-a-auto", "run-a-auto");
@@ -5416,7 +5416,7 @@ mod tests {
         r.metrics().proxies_active.inc();
         suspend_now(&r, c.clone());
 
-        let m_auto = nfrp_common::frp::msg::NewProxy {
+        let m_auto = frpx_common::frp::msg::NewProxy {
             proxy_name: "alice.auto-new".into(),
             proxy_type: "tcp".into(),
             remote_port: 0,
@@ -5463,8 +5463,8 @@ mod tests {
 
     /// 造一个开了 NLink resume 能力的 Registry（续传令牌表可用）。
     fn resume_registry() -> (Registry, Arc<crate::nlink::NLinkRuntime>) {
-        use nfrp_common::nlink::ServerNLinkConfig;
-        let cfg = nfrp_common::config::ServerConfig {
+        use frpx_common::nlink::ServerNLinkConfig;
+        let cfg = frpx_common::config::ServerConfig {
             nlink: ServerNLinkConfig {
                 enable: true,
                 features: vec!["resume".into()],
@@ -5482,11 +5482,11 @@ mod tests {
     /// 造一个开启了 NLink 限流、但桶表使用短空闲 TTL 的 Registry。
     fn nlink_rate_registry(
         idle_ttl: Duration,
-        limits: Vec<nfrp_common::nlink::ratelimit::RateLimitRule>,
+        limits: Vec<frpx_common::nlink::ratelimit::RateLimitRule>,
     ) -> (Registry, Arc<crate::nlink::NLinkRuntime>) {
-        use nfrp_common::nlink::ratelimit::RateLimiter;
-        use nfrp_common::nlink::ServerNLinkConfig;
-        let cfg = nfrp_common::config::ServerConfig {
+        use frpx_common::nlink::ratelimit::RateLimiter;
+        use frpx_common::nlink::ServerNLinkConfig;
+        let cfg = frpx_common::config::ServerConfig {
             nlink: ServerNLinkConfig {
                 enable: true,
                 features: vec!["rate-limit".into()],
@@ -5509,8 +5509,8 @@ mod tests {
         proxy: &str,
         rate: u64,
         burst: u64,
-    ) -> nfrp_common::nlink::ratelimit::RateLimitRule {
-        nfrp_common::nlink::ratelimit::RateLimitRule {
+    ) -> frpx_common::nlink::ratelimit::RateLimitRule {
+        frpx_common::nlink::ratelimit::RateLimitRule {
             user: user.into(),
             proxy: proxy.into(),
             rate,
@@ -5518,12 +5518,12 @@ mod tests {
         }
     }
 
-    fn nlink_state_for(session: ConnectionId) -> nfrp_common::frp::conn::NLinkState {
-        use nfrp_common::nlink::{Caps, CAP_RESUME};
-        nfrp_common::frp::conn::NLinkState::new(
+    fn nlink_state_for(session: ConnectionId) -> frpx_common::frp::conn::NLinkState {
+        use frpx_common::nlink::{Caps, CAP_RESUME};
+        frpx_common::frp::conn::NLinkState::new(
             Caps(CAP_RESUME),
             session,
-            nfrp_common::nlink::session::TraceId::random(),
+            frpx_common::nlink::session::TraceId::random(),
         )
     }
 
@@ -6592,8 +6592,8 @@ mod tests {
 
     // ---- Round 20：续传接缝上的 `registered_wires` 快照 ----
 
-    fn round20_wire(name: &str, port: u16) -> nfrp_common::frp::msg::NewProxy {
-        nfrp_common::frp::msg::NewProxy {
+    fn round20_wire(name: &str, port: u16) -> frpx_common::frp::msg::NewProxy {
+        frpx_common::frp::msg::NewProxy {
             proxy_name: name.to_string(),
             proxy_type: "tcp".to_string(),
             remote_port: port,

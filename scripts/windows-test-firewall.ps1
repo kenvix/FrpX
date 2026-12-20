@@ -7,10 +7,10 @@
     Windows Defender Firewall treats every freshly rebuilt cargo test binary
     under target\debug\build\... as a new program and asks for permission.
     This wrapper creates temporary inbound allow rules for the *currently
-    existing* NFRP test/server executables, runs a command, then removes
-    every rule it created (and any stale NFRP-Temp-* rule from an interrupted run).
+    existing* FrpX test/server executables, runs a command, then removes
+    every rule it created (and any stale FrpX-Temp-* rule from an interrupted run).
 
-    Rules are named NFRP-Temp-<hash> and use -Profile Any, -Protocol Any,
+    Rules are named FrpX-Temp-<hash> and use -Profile Any, -Protocol Any,
     -Direction Inbound, -Action Allow so the firewall prompt is suppressed.
     Nothing is persisted after the run.
 
@@ -40,7 +40,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$prefix = 'NFRP-Temp-'
+$prefix = 'FrpX-Temp-'
 
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -48,23 +48,23 @@ function Test-Admin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-NfrpExecutables {
+function Get-FrpxExecutables {
     param([string]$Root, [string]$RepoRoot)
 
     $patterns = @()
     if ($Root) {
-        $patterns += (Join-Path $Root 'debug\build\nfrp-server\*\out\nfrp_server-*.exe')
-        $patterns += (Join-Path $Root 'debug\deps\nfrp_server-*.exe')
-        $patterns += (Join-Path $Root 'debug\nfrp-server.exe')
-        $patterns += (Join-Path $Root 'debug\nfrp-client.exe')
-        $patterns += (Join-Path $Root 'release\nfrp-server.exe')
-        $patterns += (Join-Path $Root 'release\nfrp-client.exe')
+        $patterns += (Join-Path $Root 'debug\build\frpx-server\*\out\frpx_server-*.exe')
+        $patterns += (Join-Path $Root 'debug\deps\frpx_server-*.exe')
+        $patterns += (Join-Path $Root 'debug\frpx-server.exe')
+        $patterns += (Join-Path $Root 'debug\frpx-client.exe')
+        $patterns += (Join-Path $Root 'release\frpx-server.exe')
+        $patterns += (Join-Path $Root 'release\frpx-client.exe')
     }
     if ($RepoRoot) {
-        $patterns += (Join-Path $RepoRoot 'target\debug\build\nfrp-server\*\out\nfrp_server-*.exe')
-        $patterns += (Join-Path $RepoRoot 'target\debug\deps\nfrp_server-*.exe')
-        $patterns += (Join-Path $RepoRoot 'target\debug\nfrp-server.exe')
-        $patterns += (Join-Path $RepoRoot 'target\release\nfrp-server.exe')
+        $patterns += (Join-Path $RepoRoot 'target\debug\build\frpx-server\*\out\frpx_server-*.exe')
+        $patterns += (Join-Path $RepoRoot 'target\debug\deps\frpx_server-*.exe')
+        $patterns += (Join-Path $RepoRoot 'target\debug\frpx-server.exe')
+        $patterns += (Join-Path $RepoRoot 'target\release\frpx-server.exe')
     }
     $seen = @{}
     foreach ($p in $patterns) {
@@ -90,19 +90,19 @@ function Remove-TempFirewallRules {
             Write-Warning "Cannot remove firewall rule $($r.DisplayName): $($_.Exception.Message)"
         }
     }
-    Write-Host "NFRP temporary firewall rules removed: $removed"
+    Write-Host "FrpX temporary firewall rules removed: $removed"
 }
 
 function Add-TempFirewallRules {
     param([string]$Root, [string]$RepoRoot)
 
     # Earlier firewall popups that the user dismissed created permanent
-    # inbound Block rules for old NFRP test/server paths (notably the stable
-    # nfrp-server.exe). Block rules override plain Allow rules on Windows, so
-    # remove those stale NFRP-specific blocks before adding temporary allows.
+    # inbound Block rules for old FrpX test/server paths (notably the stable
+    # frpx-server.exe). Block rules override plain Allow rules on Windows, so
+    # remove those stale FrpX-specific blocks before adding temporary allows.
     $staleBlocks = 0
     $filters = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
-        Where-Object { $_.Program -match '(?i)\\[^\\]*(nfrp|frp)[^\\]*\.exe$' })
+        Where-Object { $_.Program -match '(?i)\\[^\\]*(frpx|frp)[^\\]*\.exe$' })
     foreach ($find in $filters) {
         $blockRules = @(Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $find -ErrorAction SilentlyContinue |
             Where-Object { $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' })
@@ -111,15 +111,15 @@ function Add-TempFirewallRules {
                 Remove-NetFirewallRule -Name $br.Name -ErrorAction Stop
                 $staleBlocks++
             } catch {
-                Write-Warning "Cannot remove stale NFRP block rule $($br.DisplayName): $($_.Exception.Message)"
+                Write-Warning "Cannot remove stale FrpX block rule $($br.DisplayName): $($_.Exception.Message)"
             }
         }
     }
-    if ($staleBlocks -gt 0) { Write-Host "Removed stale NFRP block rules: $staleBlocks" }
+    if ($staleBlocks -gt 0) { Write-Host "Removed stale FrpX block rules: $staleBlocks" }
 
-    $exes = @(Get-NfrpExecutables -Root $Root -RepoRoot $RepoRoot)
+    $exes = @(Get-FrpxExecutables -Root $Root -RepoRoot $RepoRoot)
     if ($exes.Count -eq 0) {
-        Write-Host 'No NFRP server/test executables found; nothing to allow.'
+        Write-Host 'No FrpX server/test executables found; nothing to allow.'
         return
     }
     foreach ($exe in $exes) {
@@ -129,10 +129,10 @@ function Add-TempFirewallRules {
         if (-not $existing) {
             New-NetFirewallRule -DisplayName $name -Direction Inbound -Program $exe.FullName `
                 -Action Allow -Profile Any -Protocol Any -Enabled True `
-                -Description 'Temporary NFRP test allow rule; removed by windows-test-firewall.ps1' | Out-Null
+                -Description 'Temporary FrpX test allow rule; removed by windows-test-firewall.ps1' | Out-Null
         }
     }
-    Write-Host "NFRP temporary firewall rules active: $($exes.Count)"
+    Write-Host "FrpX temporary firewall rules active: $($exes.Count)"
 }
 
 $isTest = $Test -or $Add -or $Remove
@@ -153,7 +153,7 @@ if (-not (Test-Admin)) {
     if ($Remove) { $argList += '-Remove' }
     if ($TargetDir) { $argList += @('-TargetDir', "`"$TargetDir`"") }
     if ($CargoArgs.Count -gt 0) { $argList += @('--') + $CargoArgs }
-    Write-Host 'Elevating for temporary NFRP firewall rules...'
+    Write-Host 'Elevating for temporary FrpX firewall rules...'
     $proc = Start-Process -FilePath $exe -ArgumentList $argList -Verb RunAs -Wait -PassThru
     exit $proc.ExitCode
 }

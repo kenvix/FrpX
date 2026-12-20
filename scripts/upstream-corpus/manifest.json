@@ -1,6 +1,6 @@
 {
   "official_version": "0.72.1",
-  "comment": "上游差分语料库。expect 是官方 frp v0.72.1 的实测期望（作为 oracle 复核）；与 NFRp 主动不同的已登记差异写在 scripts/upstream-diff-whitelist.json。probe/ 下的探针来自 Round 22 审计（Round 23 固化）；Round 23 追加 token/tokenSource 互斥与 additionalScopes 回归；Round 24 追加 log level / 心跳超时与负数 / transport.protocol / httpPlugins ops / 客户端代理语义校验探针，并把 metrics-web-wildcard-loopback 拆出单独的 web 无凭据安全加固探针。",
+  "comment": "上游差分语料库。expect 是官方 frp v0.72.1 的实测期望（作为 oracle 复核）；与 FrpX 主动不同的已登记差异写在 scripts/upstream-diff-whitelist.json。probe/ 下的探针来自 Round 22 审计（Round 23 固化）；Round 23 追加 token/tokenSource 互斥与 additionalScopes 回归；Round 24 追加 log level / 心跳超时与负数 / transport.protocol / httpPlugins ops / 客户端代理语义校验探针，并把 metrics-web-wildcard-loopback 拆出单独的 web 无凭据安全加固探针。",
   "cases": [
     {
       "id": "server-minimal",
@@ -702,7 +702,7 @@
       "side": "client",
       "file": "probe/cli-invalid-log-level.toml",
       "expect": "reject",
-      "note": "Round 24：官方 validateLogConfig 只认 trace/debug/info/warn/error；NFRp 之前静默回落 info。"
+      "note": "Round 24：官方 validateLogConfig 只认 trace/debug/info/warn/error；FrpX 之前静默回落 info。"
     },
     {
       "id": "srv-invalid-log-level",
@@ -723,7 +723,7 @@
       "side": "client",
       "file": "probe/hb-timeout-only-mux.toml",
       "expect": "accept",
-      "note": "Round 24：tcpMux 默认 true 时官方 Complete 把缺省 heartbeatInterval 归为 -1，只写 timeout=10 是合法配置，不能按 NFRp 旧 30 秒默认误拒。"
+      "note": "Round 24：tcpMux 默认 true 时官方 Complete 把缺省 heartbeatInterval 归为 -1，只写 timeout=10 是合法配置，不能按 FrpX 旧 30 秒默认误拒。"
     },
     {
       "id": "hb-timeout-only-nomux",
@@ -737,7 +737,7 @@
       "side": "client",
       "file": "probe/hb-negative-disabled.toml",
       "expect": "accept",
-      "note": "Round 24：官方文档允许 heartbeatInterval/heartbeatTimeout 写负数关闭心跳；NFRp 原先把字段当 u64 误拒。"
+      "note": "Round 24：官方文档允许 heartbeatInterval/heartbeatTimeout 写负数关闭心跳；FrpX 原先把字段当 u64 误拒。"
     },
     {
       "id": "hb-zero-defaults",
@@ -751,7 +751,7 @@
       "side": "client",
       "file": "probe/trans-protocol-invalid.toml",
       "expect": "reject",
-      "note": "Round 24：官方 transport.protocol 只认 tcp/kcp/quic/websocket/wss；NFRp 之前接受任意字符串。"
+      "note": "Round 24：官方 transport.protocol 只认 tcp/kcp/quic/websocket/wss；FrpX 之前接受任意字符串。"
     },
     {
       "id": "srv-http-plugin-bad-ops",
@@ -772,7 +772,7 @@
       "side": "client",
       "file": "probe/proxy-bad-proto-version.toml",
       "expect": "reject",
-      "note": "Round 24：官方只接受空串/v1/v2 的 proxyProtocolVersion；NFRp 之前只告警不拒绝。"
+      "note": "Round 24：官方只接受空串/v1/v2 的 proxyProtocolVersion；FrpX 之前只告警不拒绝。"
     },
     {
       "id": "proxy-bad-bandwidth-mode",
@@ -800,21 +800,21 @@
       "side": "client",
       "file": "probe/proxy-localport-out-of-range.toml",
       "expect": "reject",
-      "note": "Round 24：官方 ValidatePort 检查 localPort 0..65535；NFRp 合并成 local_addr 后补查。"
+      "note": "Round 24：官方 ValidatePort 检查 localPort 0..65535；FrpX 合并成 local_addr 后补查。"
     },
     {
       "id": "proxy-bad-bandwidth-unit",
       "side": "client",
       "file": "probe/proxy-bad-bandwidth-unit.toml",
       "expect": "reject",
-      "note": "Round 24：官方解码 bandwidthLimit 时拒绝无单位值；NFRp 之前静默当不限流。"
+      "note": "Round 24：官方解码 bandwidthLimit 时拒绝无单位值；FrpX 之前静默当不限流。"
     },
     {
       "id": "srv-web-wildcard-no-creds",
       "side": "server",
       "file": "probe/srv-web-wildcard-no-creds.toml",
       "expect": "accept",
-      "note": "Round 24：官方 frps verify 只查语法，webServer 绑 0.0.0.0 且无凭据也接受；NFRp 安全加固要求凭据（已登记白名单）。"
+      "note": "Round 24：官方 frps verify 只查语法，webServer 绑 0.0.0.0 且无凭据也接受；FrpX 安全加固要求凭据（已登记白名单）。"
     }
   ]
 }

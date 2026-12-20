@@ -2615,7 +2615,7 @@ mod tests {
     /// 直接借用内部缓冲的 `relay_fixed` 对比。
     ///
     /// 运行：
-    /// `cargo test -p nfrp-common --release --lib 微基准_定长中继 -- --ignored --nocapture`
+    /// `cargo test -p frpx-common --release --lib 微基准_定长中继 -- --ignored --nocapture`
     #[test]
     #[ignore = "perf microbench：需 --release --ignored --nocapture"]
     fn 微基准_定长中继_scratch_与_take() {

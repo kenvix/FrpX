@@ -8,7 +8,7 @@ tmp/
 
 # ★ 本机专用配置，绝不能进构建上下文。
 #
-# `.cargo/config.toml` 里写着 `target-dir = "D:/cargo-target-nfrp"` —— 那是
+# `.cargo/config.toml` 里写着 `target-dir = "D:/cargo-target-frpx"` —— 那是
 # Windows 绝对路径。带进 Linux 构建容器后 cargo 会直接崩：
 #   error: failed to join paths from `$LD_LIBRARY_PATH` together
 #   Caused by: path segment contains separator `:`

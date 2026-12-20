@@ -3,11 +3,14 @@
 #
 # 用法：
 #   sh install-openwrt.sh /path/to/dist/release
-#   sh install-openwrt.sh /path/to/nfrp-linux-mipsle.tar.gz
+#   sh install-openwrt.sh /path/to/frpx-linux-mipsle.tar.gz
+#   FRPX_VARIANT=performance sh install-openwrt.sh /path/to/dist/release
+#   FRPX_VARIANT=min-size sh install-openwrt.sh /path/to/dist/release
+#   FRPX_VARIANT=min-size-oz sh install-openwrt.sh /path/to/dist/release   # 仅 MIPS/MIPSLE
 #
 # 流程：
 #   1) 读 /etc/openwrt_release 的 DISTRIB_ARCH 决定该下哪个包（认不出就退出，绝不猜）
-#   2) 用同目录的 SHA256SUMS.txt 校验包的 sha256（不匹配立即退出）
+#   2) 用同目录的 SHA256SUMS(.txt) 校验包的 sha256（不匹配立即退出）
 #   3) 解压到临时目录，装二进制到 /usr/bin、init 脚本到 /etc/init.d
 #   4) 示例配置只在目标不存在时安装，绝不覆盖用户已有配置
 #
@@ -56,17 +59,43 @@ case "$DISTRIB_ARCH" in
         ;;
 esac
 
-PKG_NAME="nfrp-$PLATFORM.tar.gz"
-# 历史兼容：v0.7.7 之前有一版试过下划线命名（nfrp-linux_arm64.tar.gz）。
-# 现在统一回连字符（nfrp-linux-arm64.tar.gz），下划线那版也认，优先连字符。
-LEGACY_NAME="nfrp-$(printf '%s' "$PLATFORM" | tr '-' '_').tar.gz"
+# 构建档位：默认保持原短名；显式传变体 tar.gz 路径时可自动识别档位。
+VARIANT=${FRPX_VARIANT:-default}
+if [ ! -d "$SRC" ] && [ -z "${FRPX_VARIANT:-}" ]; then
+    BASENAME_SRC=$(basename "$SRC")
+    case "$BASENAME_SRC" in
+        "frpx-performance-$PLATFORM.tar.gz") VARIANT=performance ;;
+        "frpx-min-size-$PLATFORM.tar.gz") VARIANT=min-size ;;
+        "frpx-min-size-oz-$PLATFORM.tar.gz") VARIANT=min-size-oz ;;
+    esac
+fi
+case "$VARIANT" in
+    default) ;;
+    performance|min-size) ;;
+    min-size-oz)
+        case "$PLATFORM" in
+            linux-mipsle|linux-mips) ;;
+            *) echo "min-size-oz 极限体积档仅支持 MIPS / MIPSLE 当前架构是 $DISTRIB_ARCH" >&2; exit 1 ;;
+        esac
+        ;;
+    *) echo "未知 FRPX_VARIANT=$VARIANT 可选 default / performance / min-size / min-size-oz" >&2; exit 2 ;;
+esac
+if [ "$VARIANT" = default ]; then
+    PKG_NAME="frpx-$PLATFORM.tar.gz"
+    # 历史兼容：v0.7.7 之前有一版试过下划线命名（frpx-linux_arm64.tar.gz）。
+    # 现在统一回连字符（frpx-linux-arm64.tar.gz），下划线那版也认，优先连字符。
+    LEGACY_NAME="frpx-$(printf '%s' "$PLATFORM" | tr '-' '_').tar.gz"
+else
+    PKG_NAME="frpx-$VARIANT-$PLATFORM.tar.gz"
+    LEGACY_NAME=""
+fi
 
 # 定位包与 SHA256SUMS.txt
 if [ -d "$SRC" ]; then
     BASE_DIR=$SRC
     if [ -f "$BASE_DIR/$PKG_NAME" ]; then
         PKG=$BASE_DIR/$PKG_NAME
-    elif [ -f "$BASE_DIR/$LEGACY_NAME" ]; then
+    elif [ -n "$LEGACY_NAME" ] && [ -f "$BASE_DIR/$LEGACY_NAME" ]; then
         PKG=$BASE_DIR/$LEGACY_NAME
         PKG_NAME=$LEGACY_NAME
     else
@@ -75,7 +104,7 @@ if [ -d "$SRC" ]; then
 else
     BASE_DIR=$(dirname "$SRC")
     BASENAME_SRC=$(basename "$SRC")
-    if [ "$BASENAME_SRC" = "$PKG_NAME" ] || [ "$BASENAME_SRC" = "$LEGACY_NAME" ]; then
+    if [ "$BASENAME_SRC" = "$PKG_NAME" ] || { [ -n "$LEGACY_NAME" ] && [ "$BASENAME_SRC" = "$LEGACY_NAME" ]; }; then
         PKG=$SRC
         PKG_NAME=$BASENAME_SRC
     else
@@ -83,13 +112,19 @@ else
         exit 1
     fi
 fi
-echo "架构 $DISTRIB_ARCH -> 发布包 $PKG_NAME"
-SUMS=$BASE_DIR/SHA256SUMS.txt
+echo "架构 $DISTRIB_ARCH -> 发布包 $PKG_NAME (档位 $VARIANT)"
+if [ -f "$BASE_DIR/SHA256SUMS.txt" ]; then
+    SUMS=$BASE_DIR/SHA256SUMS.txt
+elif [ -f "$BASE_DIR/SHA256SUMS" ]; then
+    SUMS=$BASE_DIR/SHA256SUMS
+else
+    SUMS=$BASE_DIR/SHA256SUMS.txt
+fi
 
 [ -f "$PKG" ] || { echo "找不到发布包 $PKG" >&2; exit 1; }
 [ -f "$SUMS" ] || { echo "找不到校验文件 $SUMS 拒绝安装" >&2; exit 1; }
 
-# 从 SHA256SUMS.txt 里取本包的期望值
+# 从 SHA256SUMS(.txt) 里取本包的期望值
 # 支持 "<hash>  <name>" 与 "<hash> *<name>" 两种常见格式
 EXPECTED=$(sed -n "s/^\([0-9a-fA-F]\{64\}\)[[:space:]][[:space:]]*[*]\{0,1\}$PKG_NAME\$/\1/p" "$SUMS" | head -n 1)
 [ -n "$EXPECTED" ] || { echo "$SUMS 里没有 $PKG_NAME 的校验值 拒绝安装" >&2; exit 1; }
@@ -103,7 +138,7 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
 fi
 echo "SHA256 校验通过"
 
-TMPDIR=$(mktemp -d /tmp/nfrp-install.XXXXXX) || exit 1
+TMPDIR=$(mktemp -d /tmp/frpx-install.XXXXXX) || exit 1
 trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM
 tar xzf "$PKG" -C "$TMPDIR"
 

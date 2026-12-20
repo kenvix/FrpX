@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use nfrp_common::{
+use frpx_common::{
     frp::{
         conn::{self, FrpConn},
         msg,
@@ -55,7 +55,7 @@ pub(crate) fn spawn_work_conn(
 /// （默认空值 / `client`）保持旧行为由 frpc 本地限流。
 /// [`registry::ProxyTable`] 在插入代理时用这个入口决定要不要建共享 limiter；
 /// work_conn、udp/sudp、插件与 P2P 直连都从表里取同一份。
-pub(crate) fn client_bandwidth_limit(proxy: &nfrp_common::config::ProxyConfig) -> u64 {
+pub(crate) fn client_bandwidth_limit(proxy: &frpx_common::config::ProxyConfig) -> u64 {
     throttle::client_bandwidth_limit(&proxy.bandwidth_limit, &proxy.bandwidth_limit_mode)
 }
 
@@ -84,7 +84,7 @@ fn wrap_work_stream(stream: BoxStream, eff_enc: bool, eff_comp: bool, token: &st
         return stream;
     }
     let key = eff_enc.then(|| v1::derive_key(token.as_bytes()));
-    Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+    Box::pin(frpx_common::frp::proxy_stream::ProxyStream::new(
         stream, key, eff_comp,
     ))
 }
@@ -122,7 +122,7 @@ async fn relay_work_conn(
     let work: BoxStream = if leftover.is_empty() {
         work
     } else {
-        Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+        Box::pin(frpx_common::frp::stream::PrefixedStream::new(
             leftover, work,
         ))
     };
@@ -298,7 +298,7 @@ async fn peek_nat_hole_sid(
 /// 混用时不能报错：`proxy_protocol::encode` 会按 go-proxyproto v0.15 的规则
 /// 选 `TCP6`/`AF_INET6`，并把 IPv4 那一侧写成 `::ffff:a.b.c.d`。
 async fn build_proxy_header(
-    start: &nfrp_common::frp::msg::StartWorkConn,
+    start: &frpx_common::frp::msg::StartWorkConn,
     ver: &str,
     dns_server: &str,
 ) -> Result<(SocketAddr, SocketAddr, Vec<u8>)> {
@@ -307,14 +307,14 @@ async fn build_proxy_header(
     } else {
         start.dst_addr.clone()
     };
-    let src = nfrp_common::dns::resolve_addr_with(
+    let src = frpx_common::dns::resolve_addr_with(
         dns_server,
         &format!("{}:{}", start.src_addr, start.src_port),
     )
     .await
     .with_context(|| format!("解析 PROXY 头源地址 {} 失败", start.src_addr))?;
     let dst =
-        nfrp_common::dns::resolve_addr_with(dns_server, &format!("{}:{}", dst_ip, start.dst_port))
+        frpx_common::dns::resolve_addr_with(dns_server, &format!("{}:{}", dst_ip, start.dst_port))
             .await
             .with_context(|| format!("解析 PROXY 头目的地址 {dst_ip} 失败"))?;
     let head = proxy_protocol::encode(&src, &dst, ver)
@@ -365,7 +365,7 @@ async fn work_conn_flow(
     // P2P 直连共用这一份。`server` 模式或未配置限额时是 `None`（客户端不限）。
     let limiter = proxies.bandwidth_limiter(&proxy_name);
 
-    // 数据面加密 / 压缩：客户端级 `[transport]` 开关与 NFRP 代理级开关取或。
+    // 数据面加密 / 压缩：客户端级 `[transport]` 开关与 FrpX 代理级开关取或。
     // 必须在 udp / plugin 的提前返回**之前**算好，否则这两个分支既没有限流
     // 也没有加解密。
     let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
@@ -416,10 +416,10 @@ async fn work_conn_flow(
     // SUDP（secret UDP）的数据面与普通 UDP 完全一致——都是一条专用工作连接
     // 上跑 UdpPacket 帧；差别只在它没有公网端口、访问方走 visitor 通道进来。
     if matches!(proxy.proxy_type.as_str(), "udp" | "sudp") {
-        let mut udp_stream: nfrp_common::frp::stream::BoxStream = if leftover.is_empty() {
+        let mut udp_stream: frpx_common::frp::stream::BoxStream = if leftover.is_empty() {
             work
         } else {
-            Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+            Box::pin(frpx_common::frp::stream::PrefixedStream::new(
                 leftover, work,
             ))
         };
@@ -442,7 +442,7 @@ async fn work_conn_flow(
             udp_conn,
             proxy.local_addr.clone(),
             proxy_name.to_string(),
-            nfrp_common::config::clamp_udp_packet_size(link.cfg.udp_packet_size),
+            frpx_common::config::clamp_udp_packet_size(link.cfg.udp_packet_size),
             &link.cfg.dns_server,
             // 官方 client/proxy/udp.go 与 sudp.go 都把代理的
             // `transport.proxyProtocolVersion` 交给 UDP Forwarder；普通 udp
@@ -471,7 +471,7 @@ async fn work_conn_flow(
             (Some(src), Some(head))
         } else {
             (
-                nfrp_common::dns::resolve_addr_with(
+                frpx_common::dns::resolve_addr_with(
                     &link.cfg.dns_server,
                     &format!("{}:{}", start.src_addr, start.src_port),
                 )
@@ -491,7 +491,7 @@ async fn work_conn_flow(
         let stream: BoxStream = if leftover.is_empty() {
             work
         } else {
-            Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+            Box::pin(frpx_common::frp::stream::PrefixedStream::new(
                 leftover, work,
             ))
         };
@@ -578,7 +578,7 @@ async fn work_conn_flow(
     // 包在**工作连接**这一侧（`work` = 到 frps 的那条连接），内网服务那一侧
     // （`local_stream`）保持明文 —— 与官方 `wrapWorkConn` 的包装方向一致。
     // 不配时一个字节都不多走：`wrap_work_stream` 原样返回。
-    // 官方语义：客户端级 `[transport]` 开关 + NFRP 的代理级开关，取或。
+    // 官方语义：客户端级 `[transport]` 开关 + FrpX 的代理级开关，取或。
     if eff_enc || eff_comp {
         debug!(
             proxy = %start.proxy_name,
@@ -624,7 +624,7 @@ async fn work_conn_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::frp::{
+    use frpx_common::frp::{
         msg::{NatHoleSid, StartWorkConn},
         FrpMessage, WireVersion,
     };
@@ -780,7 +780,7 @@ mod tests {
     /// NatHoleSid；首包必须直接按中继转发。
     #[tokio::test]
     async fn stun_enabled_relay_work_conn_is_not_misclassified() {
-        // nfrp 的 `spawn_bridge` 发中继 StartWorkConn 时 src_addr="0.0.0.0"。
+        // frpx 的 `spawn_bridge` 发中继 StartWorkConn 时 src_addr="0.0.0.0"。
         let relay_start = StartWorkConn {
             proxy_name: "alice.xtcp".to_string(),
             src_addr: "0.0.0.0".to_string(),
@@ -826,7 +826,7 @@ mod tests {
     /// 避免与官方 frps / Rust frps 的代理级 limiter 双重限流。
     #[test]
     fn 客户端限流只在非_server_模式生效() {
-        use nfrp_common::config::ProxyConfig;
+        use frpx_common::config::ProxyConfig;
         let one_mb = 1024 * 1024;
         let proxy = |mode: &str, limit: &str| ProxyConfig {
             bandwidth_limit: limit.to_string(),
@@ -856,7 +856,7 @@ mod tests {
     /// 代理并发 N 条连接时总速率是 N × bandwidthLimit。
     #[test]
     fn 工作连接取到的是代理级共享限流器() {
-        use nfrp_common::config::ProxyConfig;
+        use frpx_common::config::ProxyConfig;
 
         let proxies = registry::ProxyTable::from_iter([
             ProxyConfig {
@@ -888,7 +888,7 @@ mod tests {
     /// （udp / sudp / plugin / p2p 分支都靠它）。
     #[tokio::test]
     async fn 套上共享限流器后读写真的被限速() {
-        use nfrp_common::config::ProxyConfig;
+        use frpx_common::config::ProxyConfig;
 
         let proxies = registry::ProxyTable::from_iter([ProxyConfig {
             name: "slow".into(),
@@ -981,7 +981,7 @@ mod tests {
         server_write.write_all(&frame).await.unwrap();
         if eff_enc || eff_comp {
             let key = eff_enc.then(|| v1::derive_key(TOKEN.as_bytes()));
-            let mut proxy = nfrp_common::frp::proxy_stream::ProxyStream::new(
+            let mut proxy = frpx_common::frp::proxy_stream::ProxyStream::new(
                 WriteOnly(server_write),
                 key,
                 eff_comp,
@@ -1011,7 +1011,7 @@ mod tests {
             Box::pin(client_io),
             WireVersion::V1,
             "run-bw-leftover",
-            &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+            &frpx_common::security::Credential::Token(TOKEN.to_string()),
             0,
             None,
             v1::DEFAULT_MAX_MSG_LENGTH,
@@ -1154,7 +1154,7 @@ mod tests {
         let token = "control-auth-token";
         for compress in [false, true] {
             let (a, b) = tokio::io::duplex(64 * 1024);
-            let mut peer = nfrp_common::frp::proxy_stream::ProxyStream::new(
+            let mut peer = frpx_common::frp::proxy_stream::ProxyStream::new(
                 a,
                 Some(v1::derive_key(token.as_bytes())),
                 compress,
@@ -1195,7 +1195,7 @@ mod tests {
     /// v1 必须是 `TCP6 ... ::ffff:127.0.0.1`，v2 必须是 `AF_INET6` + 映射地址。
     #[tokio::test]
     async fn proxy_header_supports_ipv6_src_with_empty_dst() {
-        let start = nfrp_common::frp::msg::StartWorkConn {
+        let start = frpx_common::frp::msg::StartWorkConn {
             proxy_name: "alice.tcp".into(),
             src_addr: "2001:db8::1".into(),
             src_port: 1234,
@@ -1235,7 +1235,7 @@ mod tests {
 
         // 双栈监听上的 IPv4 客户端（`::ffff:`）与 IPv4 dst 同族：go-proxyproto
         // 视其为 IPv4，编成 TCP4 / AF_INET。
-        let mapped = nfrp_common::frp::msg::StartWorkConn {
+        let mapped = frpx_common::frp::msg::StartWorkConn {
             proxy_name: "alice.tcp".into(),
             src_addr: "::ffff:192.0.2.10".into(),
             src_port: 45678,
@@ -1308,7 +1308,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_header_hosts_use_dns_server() {
         let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
-        let start = nfrp_common::frp::msg::StartWorkConn {
+        let start = frpx_common::frp::msg::StartWorkConn {
             proxy_name: "alice.tcp".into(),
             src_addr: "src-only.invalid".into(),
             src_port: 1234,
@@ -1331,7 +1331,7 @@ mod tests {
     /// 必须原样落到 UDP 工作连接上，65,507 B 载荷才能完整收发。
     #[tokio::test]
     async fn udp_work_conn_inherits_v1_udp_large_cap() {
-        let cfg = Arc::new(nfrp_common::config::ClientConfig {
+        let cfg = Arc::new(frpx_common::config::ClientConfig {
             tcp_mux: false,
             ..Default::default()
         });
@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(conn.v1_max_msg_len(), v1::LARGE_UDP_MAX_MSG_LENGTH);
 
         // 未协商时的默认值也要传播：false 不能把已开的开关留着。
-        let cfg2 = Arc::new(nfrp_common::config::ClientConfig {
+        let cfg2 = Arc::new(frpx_common::config::ClientConfig {
             tcp_mux: false,
             ..Default::default()
         });

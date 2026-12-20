@@ -20,9 +20,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use nfrp_common::config::ServerConfig;
-use nfrp_server::dashboard::DashboardAuth;
-use nfrp_server::reload::apply_dynamic;
+use frpx_common::config::ServerConfig;
+use frpx_server::dashboard::DashboardAuth;
+use frpx_server::reload::apply_dynamic;
 
 const CLI_TOKEN: &str = "s3cret-cli-token";
 const FILE_TOKEN: &str = "s3cret-file-token";
@@ -36,7 +36,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-reload-cli-token-it-{tag}-{}-{nanos}",
+            "frpx-reload-cli-token-it-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -216,10 +216,10 @@ fn real_auth_changes_with_cli_token_still_report() {
 
     // ② 新增 tokenSource → auth。
     let mut with_source = raw.clone();
-    with_source.auth.token_source = Some(nfrp_common::security::ValueSource {
+    with_source.auth.token_source = Some(frpx_common::security::ValueSource {
         kind: "file".into(),
-        file: Some(nfrp_common::security::FileSource {
-            path: "/tmp/nfrp-cli-token".into(),
+        file: Some(frpx_common::security::FileSource {
+            path: "/tmp/frpx-cli-token".into(),
         }),
         exec: None,
     });
@@ -231,7 +231,7 @@ fn real_auth_changes_with_cli_token_still_report() {
 
     // ③ auth.method 真变 → auth。
     let mut oidc = raw.clone();
-    oidc.auth.method = nfrp_common::security::AuthMethod::Oidc;
+    oidc.auth.method = frpx_common::security::AuthMethod::Oidc;
     assert_eq!(
         apply_dynamic(&live, &oidc, None, &auth).fields,
         vec!["auth"],

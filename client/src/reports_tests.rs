@@ -55,7 +55,7 @@ async fn windows_local_named_pipe_reports_and_tracks_connections() {
             let mut pipe = ClientOptions::new().open(path)?;
             let mut challenge = [0u8; 32];
             pipe.read_exact(&mut challenge).await?;
-            let request_mac = nfrp_common::report_auth::sign(key, &[&challenge, line.as_bytes()]);
+            let request_mac = frpx_common::report_auth::sign(key, &[&challenge, line.as_bytes()]);
             pipe.write_all(&request_mac).await?;
             pipe.write_all(line.as_bytes()).await?;
             pipe.flush().await?;
@@ -65,7 +65,7 @@ async fn windows_local_named_pipe_reports_and_tracks_connections() {
             let mut reply = String::new();
             BufReader::new(pipe).read_line(&mut reply).await?;
             let expected =
-                nfrp_common::report_auth::sign(key, &[&challenge, &request_mac, reply.as_bytes()]);
+                frpx_common::report_auth::sign(key, &[&challenge, &request_mac, reply.as_bytes()]);
             assert_eq!(reply_mac, expected);
             Ok(reply)
         })

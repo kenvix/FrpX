@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use nfrp_common::{frp::stream::PrefixedStream, throttle};
+use frpx_common::{frp::stream::PrefixedStream, throttle};
 
 use crate::{
     limits::Permit,
@@ -44,18 +44,18 @@ use crate::{
 /// `leftover` 是握手期间已经从工作连接读到、属于业务数据的字节，这里挂成
 /// **读方向前缀**：开了加密时它是一段密文，必须经过解密才能交给下游。
 pub(super) fn wrap_work_stream(
-    stream: nfrp_common::frp::stream::BoxStream,
+    stream: frpx_common::frp::stream::BoxStream,
     leftover: Vec<u8>,
     flags: (bool, bool),
     token: &str,
     bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
-) -> nfrp_common::frp::stream::BoxStream {
+) -> frpx_common::frp::stream::BoxStream {
     let (enc, comp) = flags;
-    let inner: nfrp_common::frp::stream::BoxStream = if !enc && !comp {
+    let inner: frpx_common::frp::stream::BoxStream = if !enc && !comp {
         Box::pin(PrefixedStream::new(leftover, stream))
     } else {
-        let key = enc.then(|| nfrp_common::frp::v1::derive_key(token.as_bytes()));
-        Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+        let key = enc.then(|| frpx_common::frp::v1::derive_key(token.as_bytes()));
+        Box::pin(frpx_common::frp::proxy_stream::ProxyStream::new(
             PrefixedStream::new(leftover, stream),
             key,
             comp,
@@ -243,8 +243,8 @@ mod tests {
     /// 的不一致 —— 这正是线上「隧道建立了、页面空白/超时」的成因。
     #[tokio::test]
     async fn vhost_工作连接必须按加密压缩标志包装() {
-        use nfrp_common::frp::proxy_stream::ProxyStream;
-        use nfrp_common::frp::v1::derive_key;
+        use frpx_common::frp::proxy_stream::ProxyStream;
+        use frpx_common::frp::v1::derive_key;
         use tokio::io::AsyncReadExt;
 
         let (server_side, client_side) = tokio::io::duplex(64 * 1024);

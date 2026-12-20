@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use nfrp_server::httpsys_ffi::{HttpSysDispatch, HttpSysQueue};
+use frpx_server::httpsys_ffi::{HttpSysDispatch, HttpSysQueue};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 

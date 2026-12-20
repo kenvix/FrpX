@@ -1,10 +1,10 @@
 //! Round 28 QUIC TLS 审计：官方 `client/connector.go` 在 `tls.enable = false`
 //! 时对 QUIC 走 `NewClientTLSConfig("", "", "", sn)`（InsecureSkipVerify、无客户端
 //! 证书），**忽略** `trustedCaFile` / `useSystemCa` / `certFile` / `keyFile`。
-//! NFRP 的 `client_tls_config_from_options` 过去不看 `enable`，会尝试读取
+//! FrpX 的 `client_tls_config_from_options` 过去不看 `enable`，会尝试读取
 //! 这些文件并校验证书（与官方行为相反）。
 
-use nfrp_common::frp::tls::{self, ClientTlsOptions};
+use frpx_common::frp::tls::{self, ClientTlsOptions};
 
 #[test]
 fn disabled_tls_ignores_ca_and_identity_for_quic_like_official() {

@@ -6,7 +6,7 @@
 //! `toml::to_string` → 重新解析，断言关键字段稳定（不断言 token 等动态值）。
 
 use libfuzzer_sys::fuzz_target;
-use nfrp_common::config::{parse_client, parse_client_toml, parse_server, parse_server_toml};
+use frpx_common::config::{parse_client, parse_client_toml, parse_server, parse_server_toml};
 use std::sync::Once;
 
 static BASELINE: Once = Once::new();

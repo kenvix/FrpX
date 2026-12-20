@@ -1,4 +1,4 @@
-//! 端到端集成测试：进程内起一个**真的** nfrp-server，
+//! 端到端集成测试：进程内起一个**真的** frpx-server，
 //! 再用一个"最小 frp 客户端"按 frp v2 线协议连上来，验证转发是真通的。
 //!
 //! 为什么要这一层：单元测试再全也只能证明"每个零件符合预期"，
@@ -14,8 +14,8 @@ use std::{
 };
 
 #[cfg(feature = "kcp")]
-use nfrp_common::frp::{kcp::KcpStream, stream::BoxStream};
-use nfrp_common::{
+use frpx_common::frp::{kcp::KcpStream, stream::BoxStream};
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
@@ -24,7 +24,7 @@ use nfrp_common::{
     },
     util,
 };
-use nfrp_server::{registry::PortProtocol, serve_on, Registry};
+use frpx_server::{registry::PortProtocol, serve_on, Registry};
 #[cfg(feature = "kcp")]
 use tokio::net::UdpSocket;
 use tokio::{
@@ -80,7 +80,7 @@ async fn start_server_with_registry(cfg: ServerConfig) -> (u16, Arc<Registry>) {
     // 手动装到 Registry 上，保证走的是与生产入口相同的插件闸。
     if !cfg.http_plugins.is_empty() {
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&cfg.http_plugins)
+            frpx_common::plugin::PluginManager::from_config(&cfg.http_plugins)
                 .expect("测试 HTTP 插件配置非法"),
         ));
     }
@@ -291,7 +291,7 @@ async fn login_with(port: u16, token: &str, user: &str, wire: WireVersion) -> (F
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         Box::pin(stream),
         wire,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "e2e-client",
         user,
         &empty_metas(),
@@ -317,14 +317,14 @@ async fn login_declaring_work_conn_cred(port: u16, token: &str, user: &str) -> (
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("连接服务端");
-    let caps = nfrp_common::frp::msg::NfrpCaps {
+    let caps = frpx_common::frp::msg::FrpxCaps {
         work_conn_cred: true,
         ..Default::default()
     };
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         Box::pin(stream),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "e2e-client-cred",
         user,
         &empty_metas(),
@@ -480,15 +480,15 @@ async fn login_quic(
     user: &str,
 ) -> (quinn::Endpoint, quinn::Connection, FrpConn, String) {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let (endpoint, conn) = nfrp_common::frp::quic::connect(&addr, None)
+    let (endpoint, conn) = frpx_common::frp::quic::connect(&addr, None)
         .await
         .expect("QUIC 连接");
     let (send, recv) = conn.open_bi().await.expect("开控制流");
-    let stream = Box::pin(nfrp_common::frp::quic::QuicStream::new(send, recv));
+    let stream = Box::pin(frpx_common::frp::quic::QuicStream::new(send, recv));
     let (frp, run_id, _, _caps) = conn::client_handshake(
         stream,
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "e2e-quic",
         user,
         &empty_metas(),
@@ -510,7 +510,7 @@ async fn serve_work_conn_quic(
     let (send, recv) = conn.open_bi().await?;
     let ts = util::now_unix_secs() as i64;
     let (mut work, leftover, _start) = conn::client_work_conn(
-        Box::pin(nfrp_common::frp::quic::QuicStream::new(send, recv)),
+        Box::pin(frpx_common::frp::quic::QuicStream::new(send, recv)),
         WireVersion::V2,
         run_id,
         TOKEN,
@@ -573,7 +573,7 @@ async fn wrong_token_is_rejected_at_handshake() {
     let r = conn::client_handshake(
         Box::pin(stream),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token("wrong-token".into()),
+        &frpx_common::security::Credential::Token("wrong-token".into()),
         "x",
         "",
         &empty_metas(),
@@ -587,13 +587,13 @@ async fn wrong_token_is_rejected_at_handshake() {
 /// 用 WebSocket 传输（`GET {path}` 升级后跑 frp v2 线协议）完成一次真实登录。
 async fn ws_login(port: u16, token: &str, path: &str) -> anyhow::Result<String> {
     let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-    let ws = nfrp_common::ws::connect(stream, "127.0.0.1", path, &[])
+    let ws = frpx_common::ws::connect(stream, "127.0.0.1", path, &[])
         .await
         .map_err(|e| anyhow::anyhow!("WebSocket 握手失败（{path}）：{e}"))?;
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         Box::pin(ws),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "e2e-ws-client",
         "ws-user",
         &empty_metas(),
@@ -620,7 +620,7 @@ async fn websocket_control_login_supports_default_and_custom_paths() {
             vhost_http_port: http_mux_on_main_port.then_some(port),
             // 走 WebSocket 控制连接时不叠加 yamux，直接验 frp 握手。
             tcp_mux: false,
-            websocket: nfrp_common::ws::WebSocketConfig {
+            websocket: frpx_common::ws::WebSocketConfig {
                 path: configured_path.into(),
                 ..Default::default()
             },
@@ -641,7 +641,7 @@ async fn websocket_control_login_supports_default_and_custom_paths() {
         (
             "默认路径（服务端 websocket.path 留空）",
             "",
-            nfrp_common::ws::FRP_WS_PATH,
+            frpx_common::ws::FRP_WS_PATH,
             false,
         ),
         ("自定义路径 /custom", "/custom", "/custom", false),
@@ -660,7 +660,7 @@ async fn websocket_control_login_supports_default_and_custom_paths() {
         (
             "默认路径 + 主端口 HTTP vhost mux",
             "",
-            nfrp_common::ws::FRP_WS_PATH,
+            frpx_common::ws::FRP_WS_PATH,
             true,
         ),
     ];
@@ -713,7 +713,7 @@ async fn custom_websocket_path_keeps_http_vhost_routes_working_on_shared_bind_po
         let mut cfg = base_cfg();
         cfg.bind_port = Some(shared);
         cfg.vhost_http_port = Some(shared);
-        cfg.websocket = nfrp_common::ws::WebSocketConfig {
+        cfg.websocket = frpx_common::ws::WebSocketConfig {
             path: ws_path.into(),
             ..Default::default()
         };
@@ -795,7 +795,7 @@ async fn out_of_state_messages_do_not_kill_control_session() {
     .expect("发送乱序 NewWorkConn");
 
     conn.send_msg(&FrpMessage::NewVisitorConn(
-        nfrp_common::frp::msg::NewVisitorConn {
+        frpx_common::frp::msg::NewVisitorConn {
             run_id: "not-this-session".into(),
             proxy_name: "missing".into(),
             ..Default::default()
@@ -1036,7 +1036,7 @@ async fn serve_sudp_work_conn(
     // 服务端回完 StartWorkConn 就紧接着把 visitor 的第一帧发过来了，所以
     // leftover 通常**不为空** —— 必须塞回读缓冲，否则第一个业务报文被吞。
     work.push_leftover(leftover, false);
-    // 编码必须跟服务端给 provider 这条连接设的一致：NFRP 的 v2 握手双方都会
+    // 编码必须跟服务端给 provider 这条连接设的一致：FrpX 的 v2 握手双方都会
     // 选中 `binary-v1`（`new_client_hello` 声明了它，ServerHello 也回显它），
     // v1 没有 codec 协商、保持 JSON。旧用例写死 false（注释误以为协商结果是
     // JSON）；严格 codec 校验后必须按实际协商值设置。
@@ -1167,11 +1167,11 @@ async fn sudp_visitor_is_rejected_by_new_user_conn_plugin() {
     .await;
 
     let mut cfg = base_cfg();
-    cfg.http_plugins = vec![nfrp_common::config::HttpPluginConfig {
+    cfg.http_plugins = vec![frpx_common::config::HttpPluginConfig {
         name: "visitor-gate".into(),
         addr: plugin_addr.to_string(),
         path: "/handler".into(),
-        ops: vec![nfrp_common::plugin::OP_NEW_USER_CONN.into()],
+        ops: vec![frpx_common::plugin::OP_NEW_USER_CONN.into()],
         tls_verify: false,
     }];
     let (port, registry) = start_server_with_registry(cfg).await;
@@ -1306,7 +1306,7 @@ async fn login_kcp(kaddr: SocketAddr, token: &str, user: &str) -> (FrpConn, Stri
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         kcp_stream(kaddr).await,
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "e2e-kcp-client",
         user,
         &empty_metas(),
@@ -2250,7 +2250,7 @@ async fn tcpmux_proxy_auth_returns_407_before_ok() {
 /// 参与组身份，认证门不能随轮询选中哪条成员路由而变化。
 ///
 /// 官方 `TCPMuxGroup` 要求组内成员 username/password 完全相同，不一致的
-/// 第二个成员注册失败（`group params invalid`）。修复前 NFRP 把认证字段排除
+/// 第二个成员注册失败（`group params invalid`）。修复前 FrpX 把认证字段排除
 /// 在组身份之外，成员可以带着不同（甚至空）凭据加入同一组；`handle_tcpmux`
 /// 只校验轮询选中成员的凭据，于是匿名 / 错密码的 CONNECT 有一半概率落到
 /// 无认证成员上并拿到 200（审计实测 6/12）。
@@ -2820,7 +2820,7 @@ async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
         )
     };
     let resp =
-        support::dashboard_request(panel, &login_request("X-Nfrp-Csrf: 1\r\n", bad_body)).await;
+        support::dashboard_request(panel, &login_request("X-Frpx-Csrf: 1\r\n", bad_body)).await;
     assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
     let resp = support::dashboard_request(panel, &login_request("", good_body)).await;
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
@@ -2835,7 +2835,7 @@ async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
     };
     let resp = support::dashboard_request(panel, &logout("")).await;
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
-    let resp = support::dashboard_request(panel, &logout("X-Nfrp-Csrf: 1\r\n")).await;
+    let resp = support::dashboard_request(panel, &logout("X-Frpx-Csrf: 1\r\n")).await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert_eq!(http_status(panel, "/api/status", Some(&cookie)).await, 401);
 }
@@ -2885,7 +2885,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
 
     let post = |cookie: &str, headers: &str, body: &str| -> Vec<u8> {
         format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\nCookie: {cookie}\r\nX-Nfrp-Csrf: 1\r\n{headers}\r\n{body}"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\nCookie: {cookie}\r\nX-Frpx-Csrf: 1\r\n{headers}\r\n{body}"
         )
         .into_bytes()
     };
@@ -2980,7 +2980,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
 
 /// Round 23 finding #1：在真实面板监听器（有效会话 Cookie）上，跨站
 /// `enctype=text/plain` 表单 POST 不得再踢掉客户端；面板同源 fetch 带的
-/// `Origin` + `X-Nfrp-Csrf: 1` 仍必须照常工作。v1 与 v2 都验证。
+/// `Origin` + `X-Frpx-Csrf: 1` 仍必须照常工作。v1 与 v2 都验证。
 #[tokio::test]
 async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
     let dport = free_port();
@@ -3035,7 +3035,7 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
     // 面板自己的 fetch：同源 Origin + 自定义 CSRF 头 + JSON。
     let panel_post = |path: &str, run_id: &str, csrf: bool| -> Vec<u8> {
         let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"panel-fetch\"}}");
-        let csrf_line = if csrf { "X-Nfrp-Csrf: 1\r\n" } else { "" };
+        let csrf_line = if csrf { "X-Frpx-Csrf: 1\r\n" } else { "" };
         format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
              Cookie: {cookie}\r\nOrigin: {same_origin}\r\n\
@@ -3152,7 +3152,7 @@ async fn dashboard_session_writes_and_merged_csrf_headers() {
     }
 
     // ① 官方 v1 写接口 `DELETE /api/proxies?status=offline`：无浏览器元数据、
-    //    无 `X-Nfrp-Csrf`，带会话 Cookie → 200。
+    //    无 `X-Frpx-Csrf`，带会话 Cookie → 200。
     let resp = raw_http(
         panel,
         format!(
@@ -3237,7 +3237,7 @@ async fn dashboard_session_writes_and_merged_csrf_headers() {
         format!(
             "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
              Cookie: {cookie}\r\nOrigin: {origin}\r\n\
-             Sec-Fetch-Site: same-origin, cross-site\r\nX-Nfrp-Csrf: 1\r\n\
+             Sec-Fetch-Site: same-origin, cross-site\r\nX-Frpx-Csrf: 1\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
             body.len()
@@ -3253,8 +3253,8 @@ async fn dashboard_session_writes_and_merged_csrf_headers() {
 
     // ⑥ 重复 CSRF 头（raw 两个 `1`；HTTP.sys 合并成 `1, 1`）都接受。
     for (i, csrf_headers) in [
-        "X-Nfrp-Csrf: 1\r\nX-Nfrp-Csrf: 1\r\n",
-        "X-Nfrp-Csrf: 1, 1\r\n",
+        "X-Frpx-Csrf: 1\r\nX-Frpx-Csrf: 1\r\n",
+        "X-Frpx-Csrf: 1, 1\r\n",
     ]
     .into_iter()
     .enumerate()
@@ -3344,7 +3344,7 @@ async fn dashboard_loopback_rejects_dns_rebinding_host() {
     }
 
     let kick = |host: &str, origin: &str, body: &str, csrf: bool| -> Vec<u8> {
-        let csrf_line = if csrf { "X-Nfrp-Csrf: 1\r\n" } else { "" };
+        let csrf_line = if csrf { "X-Frpx-Csrf: 1\r\n" } else { "" };
         format!(
             "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
              {csrf_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -3391,7 +3391,7 @@ async fn dashboard_loopback_rejects_dns_rebinding_host() {
         "rebinding GET /api/healthz 必须 403：{resp}"
     );
 
-    // ② DNS rebinding 写：旧实现 Host/Origin 自洽 + X-Nfrp-Csrf 即可踢人。
+    // ② DNS rebinding 写：旧实现 Host/Origin 自洽 + X-Frpx-Csrf 即可踢人。
     let resp = raw_http(panel, &kick(&evil_host, &evil_origin, &body, true)).await;
     assert!(
         resp.starts_with("HTTP/1.1 403"),
@@ -3482,7 +3482,7 @@ async fn dashboard_loopback_rejects_dns_rebinding_host() {
 /// 反向代理 / 自定义域名（Host 与 Origin 同源）保持原有可用性。
 #[tokio::test]
 async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
-    use nfrp_common::config::WebServerConfig;
+    use frpx_common::config::WebServerConfig;
 
     let dport = free_port();
     let cfg = ServerConfig {
@@ -3540,7 +3540,7 @@ async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
     let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"nonloopback\"}}");
     let req = format!(
         "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\
-         Origin: {origin}\r\nX-Nfrp-Csrf: 1\r\nContent-Type: application/json\r\n\
+         Origin: {origin}\r\nX-Frpx-Csrf: 1\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
@@ -3563,7 +3563,7 @@ async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
 // 所以下面除了自环，还靠 `conn.rs` 里那条"盯着线上字节解密"的测试兜底。
 
 /// 完成一次 frp **v1** 登录并声明 `udp_large`（默认 `privateCaps = true` 的
-/// NFRP 客户端在 v1 下协商的就是这个能力位），返回按 66,060 上限工作的控制连接。
+/// FrpX 客户端在 v1 下协商的就是这个能力位），返回按 66,060 上限工作的控制连接。
 async fn login_v1_udp_large(port: u16, user: &str) -> (FrpConn, String) {
     login_v1_udp_large_with(port, user, true).await
 }
@@ -3578,7 +3578,7 @@ async fn login_v1_udp_large_with(port: u16, user: &str, udp_binary: bool) -> (Fr
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("连接服务端");
-    let caps = nfrp_common::frp::msg::NfrpCaps {
+    let caps = frpx_common::frp::msg::FrpxCaps {
         udp_binary,
         udp_large: true,
         ..Default::default()
@@ -3586,7 +3586,7 @@ async fn login_v1_udp_large_with(port: u16, user: &str, udp_binary: bool) -> (Fr
     let (conn, run_id, negotiated_binary, accepted) = conn::client_handshake(
         Box::pin(stream),
         WireVersion::V1,
-        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        &frpx_common::security::Credential::Token(TOKEN.to_string()),
         "e2e-client-v1-udp-large",
         user,
         &empty_metas(),
@@ -3627,7 +3627,7 @@ async fn serve_work_conn_v1_large(
         Box::pin(stream),
         WireVersion::V1,
         run_id,
-        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        &frpx_common::security::Credential::Token(TOKEN.to_string()),
         ts,
         None,
         v1::LARGE_UDP_MAX_MSG_LENGTH,
@@ -3666,7 +3666,7 @@ async fn serve_sudp_work_conn_v1_large(port: u16, run_id: &str) -> anyhow::Resul
         Box::pin(stream),
         WireVersion::V1,
         run_id,
-        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        &frpx_common::security::Credential::Token(TOKEN.to_string()),
         ts,
         None,
         v1::LARGE_UDP_MAX_MSG_LENGTH,
@@ -3751,7 +3751,7 @@ async fn tcp_proxy_roundtrip_over_wire_v1() {
 
 /// 同一个端口上 v1 与 v2 客户端必须能**共存**。
 ///
-/// 官方 frps 就是靠魔术字自动分流（`wire.CheckMagic`），nfrp-server 同理。
+/// 官方 frps 就是靠魔术字自动分流（`wire.CheckMagic`），frpx-server 同理。
 /// 这条测试的价值：证明"接到一个 frp 服务端上，不用问它支持哪一版"。
 #[tokio::test]
 async fn wire_v1_and_v2_coexist_on_one_port() {
@@ -4147,12 +4147,12 @@ async fn raw_work_conn_error(port: u16, wire: WireVersion, run_id: &str) -> Resu
             req.extend_from_slice(body.as_bytes());
         }
         WireVersion::V2 => {
-            req.extend_from_slice(nfrp_common::frp::wire::MAGIC_V2);
+            req.extend_from_slice(frpx_common::frp::wire::MAGIC_V2);
             let mut payload = Vec::new();
-            payload.extend_from_slice(&nfrp_common::frp::msg::TYPE_NEW_WORK_CONN.to_be_bytes());
+            payload.extend_from_slice(&frpx_common::frp::msg::TYPE_NEW_WORK_CONN.to_be_bytes());
             payload.extend_from_slice(body.as_bytes());
-            req.extend_from_slice(&nfrp_common::frp::wire::encode_frame(
-                nfrp_common::frp::wire::FRAME_MESSAGE,
+            req.extend_from_slice(&frpx_common::frp::wire::encode_frame(
+                frpx_common::frp::wire::FRAME_MESSAGE,
                 &payload,
             ));
         }
@@ -4195,7 +4195,7 @@ async fn raw_work_conn_error(port: u16, wire: WireVersion, run_id: &str) -> Resu
             let mut head = [0u8; 8];
             read_exact_timeout(&mut s, &mut head).await?;
             let frame_type = u16::from_be_bytes([head[0], head[1]]);
-            if frame_type != nfrp_common::frp::wire::FRAME_MESSAGE {
+            if frame_type != frpx_common::frp::wire::FRAME_MESSAGE {
                 return Err(format!("期望 FRAME_MESSAGE 帧，收到帧类型 {frame_type}"));
             }
             let n = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
@@ -4208,7 +4208,7 @@ async fn raw_work_conn_error(port: u16, wire: WireVersion, run_id: &str) -> Resu
                 return Err("StartWorkConn 帧负载过短".into());
             }
             let type_id = u16::from_be_bytes([payload[0], payload[1]]);
-            if type_id != nfrp_common::frp::msg::TYPE_START_WORK_CONN {
+            if type_id != frpx_common::frp::msg::TYPE_START_WORK_CONN {
                 return Err(format!("期望 StartWorkConn(8)，收到 type_id {type_id}"));
             }
             let v: serde_json::Value =
@@ -4288,7 +4288,7 @@ async fn work_conn_with_valid_credential_is_accepted() {
     assert_eq!(resp.error, "", "注册应成功");
 
     let ts = util::now_unix_secs() as i64;
-    let key = nfrp_common::frp::msg::auth_key(TOKEN, ts);
+    let key = frpx_common::frp::msg::auth_key(TOKEN, ts);
     let r = try_work_conn(port, &run_id, &key, ts).await;
     assert!(
         r.is_ok(),
@@ -4369,9 +4369,9 @@ async fn work_conn_with_forged_credential_is_rejected() {
         "0".to_string(),
         "deadbeef".to_string(),
         // 正确的算法、错误的 token
-        nfrp_common::frp::msg::auth_key("wrong-token", ts),
+        frpx_common::frp::msg::auth_key("wrong-token", ts),
         // 正确的 token、错误的 timestamp ⇒ 派生出的 key 也不同
-        nfrp_common::frp::msg::auth_key(TOKEN, ts - 3600),
+        frpx_common::frp::msg::auth_key(TOKEN, ts - 3600),
     ];
     for bad in forged {
         let r = try_work_conn(port, &run_id, &bad, ts).await;
@@ -4397,18 +4397,18 @@ async fn login_with_raw_ts(port: u16, token: &str, ts: i64) -> Result<String, St
     // Round 8：v2 控制连接必须先走 ClientHello / ServerHello 协商，服务端才会
     // 接受 Login（否则回 `missing v2 crypto negotiation`）。这里只为拿 LoginResp
     // 做时间戳断言，不继续升级到 AEAD 帧流。
-    let hello = nfrp_common::frp::wire::new_client_hello("tcp", false, false);
+    let hello = frpx_common::frp::wire::new_client_hello("tcp", false, false);
     let hello_payload = serde_json::to_vec(&hello).map_err(|e| e.to_string())?;
-    lc.write_frame(nfrp_common::frp::wire::FRAME_CLIENT_HELLO, &hello_payload)
+    lc.write_frame(frpx_common::frp::wire::FRAME_CLIENT_HELLO, &hello_payload)
         .await
         .map_err(|e| e.to_string())?;
-    lc.send_msg(&FrpMessage::Login(nfrp_common::frp::msg::Login {
+    lc.send_msg(&FrpMessage::Login(frpx_common::frp::msg::Login {
         version: "0.71.0".into(),
         hostname: "e2e".into(),
         os: "test".into(),
         arch: "test".into(),
         user: "ts-user".into(),
-        privilege_key: nfrp_common::frp::msg::auth_key(token, ts),
+        privilege_key: frpx_common::frp::msg::auth_key(token, ts),
         timestamp: ts,
         client_id: "e2e-ts".into(),
         ..Default::default()
@@ -4421,15 +4421,15 @@ async fn login_with_raw_ts(port: u16, token: &str, ts: i64) -> Result<String, St
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "服务端在 ServerHello 之前断开".to_string())?;
-    if ft != nfrp_common::frp::wire::FRAME_SERVER_HELLO {
+    if ft != frpx_common::frp::wire::FRAME_SERVER_HELLO {
         return Err(format!("期望 ServerHello 帧，实际帧类型 {ft}"));
     }
-    let server_hello: nfrp_common::frp::wire::ServerHello =
+    let server_hello: frpx_common::frp::wire::ServerHello =
         serde_json::from_slice(&sh_payload).map_err(|e| e.to_string())?;
     if !server_hello.error.is_empty() {
         return Err(format!("ServerHello 返回错误: {}", server_hello.error));
     }
-    nfrp_common::frp::wire::validate_server_hello(&hello, &server_hello)
+    frpx_common::frp::wire::validate_server_hello(&hello, &server_hello)
         .map_err(|e| e.to_string())?;
 
     match lc.recv_msg().await {
@@ -4562,7 +4562,7 @@ impl PsfPhase {
 /// 含服务端→客户端方向的那些（`LoginResp` / `Pong` / `StartWorkConn` …）：
 /// 客户端发它们就是**协议方向违例**，正是要测的输入。
 fn psf_messages() -> Vec<(&'static str, FrpMessage)> {
-    use nfrp_common::frp::msg as m;
+    use frpx_common::frp::msg as m;
     vec![
         ("Login", FrpMessage::Login(m::Login::default())),
         ("LoginResp", FrpMessage::LoginResp(m::LoginResp::default())),
@@ -4746,7 +4746,7 @@ async fn psf_全状态机枚举_不崩不挂不泄漏() {
                     // 超时：还没判死刑。可能这条消息本身不产生响应（如 CloseProxy），
                     // 那就看"能不能再写进去" —— 写得进说明连接仍然存活。
                     if sent {
-                        let probe = FrpMessage::Ping(nfrp_common::frp::msg::Ping::default());
+                        let probe = FrpMessage::Ping(frpx_common::frp::msg::Ping::default());
                         assert!(
                             conn.send_msg(&probe).await.is_ok(),
                             "[{ctx}] 连接既不响应也不关闭，还能探测到挂死状态"
@@ -4779,10 +4779,10 @@ async fn psf_全状态机枚举_不崩不挂不泄漏() {
 
 /// Round 24：官方 frps v0.72.1 的 `frp_server_*` 业务指标必须同时在
 /// `webServer /metrics`（`enablePrometheus = true`）与 `metricsServer /metrics`
-/// 上以官方名称 / 标签 / 值暴露，同时保留旧的 `nfrp_*` 聚合指标。
+/// 上以官方名称 / 标签 / 值暴露，同时保留旧的 `frpx_*` 聚合指标。
 ///
 /// 用真实 tcp 转发验证：`proxy_counts*` 来自在线代理表，`traffic_*` 与
-/// `connection_counts` 来自实际转发（负载字节与聚合 `nfrp_bytes_*` 一致）。
+/// `connection_counts` 来自实际转发（负载字节与聚合 `frpx_bytes_*` 一致）。
 #[tokio::test]
 async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -4870,9 +4870,9 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
     };
     assert!(body.contains("frp_server_client_counts 1\n"), "{body}");
     // 旧指标必须仍在（向后兼容）。
-    assert!(body.contains("nfrp_clients_active 1\n"), "{body}");
-    assert!(body.contains("nfrp_proxies_active 1\n"), "{body}");
-    assert!(body.contains("# TYPE nfrp_conns_active gauge\n"), "{body}");
+    assert!(body.contains("frpx_clients_active 1\n"), "{body}");
+    assert!(body.contains("frpx_proxies_active 1\n"), "{body}");
+    assert!(body.contains("# TYPE frpx_conns_active gauge\n"), "{body}");
 
     let payload = b"hello-prom-metrics";
     assert_eq!(
@@ -4928,15 +4928,15 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
         assert!(body.contains(&traffic_in), "{which}:\n{body}");
         assert!(body.contains(&traffic_out), "{which}:\n{body}");
         assert!(
-            body.contains(&format!("nfrp_bytes_up_total {len}\n")),
+            body.contains(&format!("frpx_bytes_up_total {len}\n")),
             "{which}:\n{body}"
         );
         assert!(
-            body.contains(&format!("nfrp_bytes_down_total {len}\n")),
+            body.contains(&format!("frpx_bytes_down_total {len}\n")),
             "{which}:\n{body}"
         );
         // 官方 `traffic_in/out` 与旧 `bytes_up/down` 同口径且包含旧聚合名称。
-        assert!(body.contains("nfrp_uptime_seconds "), "{which}:\n{body}");
+        assert!(body.contains("frpx_uptime_seconds "), "{which}:\n{body}");
 
         // Round 25：两条 `/metrics` 路径都必须附带官方默认 registry 的
         // Go / process / promhttp 自监控族（Rust 近似），HELP/TYPE 对齐
@@ -4957,8 +4957,8 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
             );
         }
         assert!(
-            body.contains("go_info{version=\"rust-nfrp-"),
-            "{which} 缺 go_info 的 Rust/NFRP 版本 label：\n{body}"
+            body.contains("go_info{version=\"rust-frpx-"),
+            "{which} 缺 go_info 的 Rust/FrpX 版本 label：\n{body}"
         );
         assert!(
             body.contains("promhttp_metric_handler_requests_total{code=\"503\"} 0\n"),
@@ -4993,7 +4993,7 @@ async fn http_vhost_websocket_upgrade_relays_frames_end_to_end() {
         tokio::spawn(async move {
             while let Ok((stream, _)) = l.accept().await {
                 tokio::spawn(async move {
-                    let mut ws = match nfrp_common::ws::accept(stream).await {
+                    let mut ws = match frpx_common::ws::accept(stream).await {
                         Ok(ws) => ws,
                         Err(e) => {
                             eprintln!("测试 WS 后端握手失败：{e}");
@@ -5073,14 +5073,14 @@ async fn http_vhost_websocket_upgrade_relays_frames_end_to_end() {
     );
     drop(raw);
 
-    // (2) 真 WebSocket 客户端：握手 + 多帧（含 4 KiB）经 NFRP 转发到内网
+    // (2) 真 WebSocket 客户端：握手 + 多帧（含 4 KiB）经 FrpX 转发到内网
     // WebSocket 服务端并原样回显。
     let stream = TcpStream::connect(("127.0.0.1", vhost_port))
         .await
         .expect("连接 vhost 端口");
     let mut ws = tokio::time::timeout(
         Duration::from_secs(5),
-        nfrp_common::ws::connect(stream, "ws.example.com", "/ws", &[]),
+        frpx_common::ws::connect(stream, "ws.example.com", "/ws", &[]),
     )
     .await
     .expect("经 vhost 的 WebSocket 握手超时")
@@ -5763,7 +5763,7 @@ async fn ws_work_conn(
     path: &str,
 ) -> anyhow::Result<()> {
     let stream = TcpStream::connect(("127.0.0.1", hs_port)).await?;
-    let ws = nfrp_common::ws::connect(stream, "127.0.0.1", path, &[])
+    let ws = frpx_common::ws::connect(stream, "127.0.0.1", path, &[])
         .await
         .map_err(|e| anyhow::anyhow!("WS 工作连接握手失败：{e}"))?;
     let ts = util::now_unix_secs() as i64;
@@ -5805,10 +5805,10 @@ async fn http_upgrade_work_conn(
     hs_port: u16,
     run_id: &str,
     local: SocketAddr,
-    upgrade_cfg: nfrp_common::http_upgrade::HttpUpgradeConfig,
+    upgrade_cfg: frpx_common::http_upgrade::HttpUpgradeConfig,
 ) -> anyhow::Result<()> {
     let stream = TcpStream::connect(("127.0.0.1", hs_port)).await?;
-    let upgraded = nfrp_common::http_upgrade::connect(stream, "127.0.0.1", &upgrade_cfg, &[])
+    let upgraded = frpx_common::http_upgrade::connect(stream, "127.0.0.1", &upgrade_cfg, &[])
         .await
         .map_err(|e| anyhow::anyhow!("HTTP Upgrade 工作连接握手失败：{e}"))?;
     let ts = util::now_unix_secs() as i64;
@@ -5828,7 +5828,7 @@ fn spawn_http_upgrade_work_provider(
     hs_port: u16,
     run_id: String,
     local: SocketAddr,
-    upgrade_cfg: nfrp_common::http_upgrade::HttpUpgradeConfig,
+    upgrade_cfg: frpx_common::http_upgrade::HttpUpgradeConfig,
 ) {
     tokio::spawn(async move {
         while let Ok(Some(msg)) = conn.recv_msg().await {
@@ -5852,7 +5852,7 @@ fn spawn_http_upgrade_work_provider(
 #[tokio::test]
 async fn http_sys_ws_transport_data_path_default_and_custom_path() {
     let (local, _accepts) = http_sys_echo_backend().await;
-    for path in [nfrp_common::ws::FRP_WS_PATH, "/r28-ws-custom"] {
+    for path in [frpx_common::ws::FRP_WS_PATH, "/r28-ws-custom"] {
         let hs_port = free_port();
         let main_port = free_port();
         let listener = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
@@ -5861,7 +5861,7 @@ async fn http_sys_ws_transport_data_path_default_and_custom_path() {
             bind_port: Some(main_port),
             vhost_http_port: Some(hs_port),
             tcp_mux: false,
-            websocket: nfrp_common::ws::WebSocketConfig {
+            websocket: frpx_common::ws::WebSocketConfig {
                 path: path.into(),
                 ..Default::default()
             },
@@ -5880,7 +5880,7 @@ async fn http_sys_ws_transport_data_path_default_and_custom_path() {
         let stream = TcpStream::connect(("127.0.0.1", hs_port)).await.unwrap();
         let ws = tokio::time::timeout(
             Duration::from_secs(5),
-            nfrp_common::ws::connect(stream, "127.0.0.1", path, &[]),
+            frpx_common::ws::connect(stream, "127.0.0.1", path, &[]),
         )
         .await
         .expect("WS 控制连接握手超时")
@@ -5888,7 +5888,7 @@ async fn http_sys_ws_transport_data_path_default_and_custom_path() {
         let (mut conn, run_id, _udp, _caps) = conn::client_handshake(
             Box::pin(ws),
             WireVersion::V2,
-            &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+            &frpx_common::security::Credential::Token(TOKEN.to_string()),
             "e2e-ws-data",
             "ws-user",
             &empty_metas(),
@@ -5952,7 +5952,7 @@ async fn http_sys_http_upgrade_transport_data_path() {
     let hs_port = free_port();
     let main_port = free_port();
     let listener = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
-    let server_upgrade = nfrp_common::http_upgrade::HttpUpgradeConfig {
+    let server_upgrade = frpx_common::http_upgrade::HttpUpgradeConfig {
         path: "/r28-hu".into(),
         upgrade: "frp".into(),
         ..Default::default()
@@ -5975,13 +5975,13 @@ async fn http_sys_http_upgrade_transport_data_path() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let stream = TcpStream::connect(("127.0.0.1", hs_port)).await.unwrap();
-    let upgraded = nfrp_common::http_upgrade::connect(stream, "127.0.0.1", &server_upgrade, &[])
+    let upgraded = frpx_common::http_upgrade::connect(stream, "127.0.0.1", &server_upgrade, &[])
         .await
         .expect("HTTP Upgrade 控制连接握手失败");
     let (mut conn, run_id, _udp, _caps) = conn::client_handshake(
         Box::pin(upgraded),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        &frpx_common::security::Credential::Token(TOKEN.to_string()),
         "e2e-hu-data",
         "hu-user",
         &empty_metas(),
@@ -6022,8 +6022,8 @@ async fn http_sys_http_upgrade_transport_data_path() {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-fn http_sys_cfg_with_prefix(prefix: &str) -> nfrp_common::config::HttpSysConfig {
-    nfrp_common::config::HttpSysConfig {
+fn http_sys_cfg_with_prefix(prefix: &str) -> frpx_common::config::HttpSysConfig {
+    frpx_common::config::HttpSysConfig {
         enable: true,
         http_url_prefixes: vec![prefix.to_string()],
         https_url_prefixes: Vec::new(),
@@ -6269,7 +6269,7 @@ async fn http_sys_offload_websocket_transport_custom_path() {
         bind_addr: "127.0.0.1".into(),
         bind_port: Some(main_port),
         tcp_mux: false,
-        websocket: nfrp_common::ws::WebSocketConfig {
+        websocket: frpx_common::ws::WebSocketConfig {
             path: "/hs-ws".into(),
             ..Default::default()
         },
@@ -6295,16 +6295,16 @@ async fn http_sys_offload_websocket_transport_custom_path() {
 async fn http_upgrade_login(
     hs_port: u16,
     token: &str,
-    upgrade_cfg: &nfrp_common::http_upgrade::HttpUpgradeConfig,
+    upgrade_cfg: &frpx_common::http_upgrade::HttpUpgradeConfig,
 ) -> anyhow::Result<String> {
     let stream = TcpStream::connect(("127.0.0.1", hs_port)).await?;
-    let upgraded = nfrp_common::http_upgrade::connect(stream, "127.0.0.1", upgrade_cfg, &[])
+    let upgraded = frpx_common::http_upgrade::connect(stream, "127.0.0.1", upgrade_cfg, &[])
         .await
         .map_err(|e| anyhow::anyhow!("HTTP Upgrade 握手失败：{e}"))?;
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         Box::pin(upgraded),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(token.to_string()),
+        &frpx_common::security::Credential::Token(token.to_string()),
         "e2e-http-upgrade",
         "hu-user",
         &empty_metas(),
@@ -6322,7 +6322,7 @@ async fn http_sys_offload_http_upgrade_transport_frp_and_ws_tokens() {
     let hs_port = free_port();
     let main_port = free_port();
     let listener = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
-    let server_upgrade = nfrp_common::http_upgrade::HttpUpgradeConfig {
+    let server_upgrade = frpx_common::http_upgrade::HttpUpgradeConfig {
         path: "/hs-hu".into(),
         upgrade: "frp".into(),
         ..Default::default()
@@ -6344,7 +6344,7 @@ async fn http_sys_offload_http_upgrade_transport_frp_and_ws_tokens() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     for token in ["frp", "websocket"] {
-        let client_cfg = nfrp_common::http_upgrade::HttpUpgradeConfig {
+        let client_cfg = frpx_common::http_upgrade::HttpUpgradeConfig {
             path: "/hs-hu".into(),
             upgrade: token.into(),
             ..Default::default()
@@ -7060,16 +7060,16 @@ async fn http_sys_invalid_prefix_or_disabled_falls_back_to_raw() {
 /// HTTP.sys HTTPS + TLS 终止 + HTTP 路由：需要预先用管理员在
 /// `LocalMachine\My` 导入证书并 `netsh http add sslcert hostnameport=localhost:PORT`。
 /// 没有绑定时测试跳过（记录到 stderr），设置了
-/// `NFRP_HTTP_SYS_HTTPS_PORT=PORT` 才执行。
+/// `FRPX_HTTP_SYS_HTTPS_PORT=PORT` 才执行。
 #[cfg(target_os = "windows")]
 #[tokio::test]
 async fn http_sys_https_offload_when_ssl_bound() {
-    let Ok(port_str) = std::env::var("NFRP_HTTP_SYS_HTTPS_PORT") else {
-        eprintln!("跳过 HTTP.sys HTTPS 测试：未设置 NFRP_HTTP_SYS_HTTPS_PORT");
+    let Ok(port_str) = std::env::var("FRPX_HTTP_SYS_HTTPS_PORT") else {
+        eprintln!("跳过 HTTP.sys HTTPS 测试：未设置 FRPX_HTTP_SYS_HTTPS_PORT");
         return;
     };
     let Ok(hs_port) = port_str.parse::<u16>() else {
-        panic!("NFRP_HTTP_SYS_HTTPS_PORT 非法: {port_str:?}");
+        panic!("FRPX_HTTP_SYS_HTTPS_PORT 非法: {port_str:?}");
     };
 
     let local = {
@@ -7100,7 +7100,7 @@ async fn http_sys_https_offload_when_ssl_bound() {
 
     let mut cfg = base_cfg();
     cfg.vhost_http_port = Some(free_port());
-    cfg.http_sys = nfrp_common::config::HttpSysConfig {
+    cfg.http_sys = frpx_common::config::HttpSysConfig {
         enable: true,
         http_url_prefixes: Vec::new(),
         https_url_prefixes: vec![format!("https://localhost:{hs_port}/")],

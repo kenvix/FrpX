@@ -91,7 +91,7 @@ vhost_https_port = 8443
 # 等内网服务**响应头**的秒数（0 = 不限）。超时回 502（与 Go ReverseProxy 一致）。
 vhost_http_timeout = 60
 # 没有代理匹配时返回这个文件的原文（Content-Type: text/html）：
-# custom_404_page = "/etc/nfrp/404.html"
+# custom_404_page = "/etc/frpx/404.html"
 
 # ---- 回给客户端的错误要不要带细节（v0.5.1 新增）----
 # false 时只回 `new proxy [xxx] error` / `invalid ping`，不会把"这个域名已被
@@ -119,7 +119,7 @@ vhost_http_timeout = 60
 #   `/api/healthz` **不受**这个开关影响 —— 健康探针永远可用。
 #
 # 在浏览器中输入管理密码登录。管理 API 使用会话 Cookie。
-# 登录和退出请求需要 X-Nfrp-Csrf: 1。远程访问请使用 HTTPS 或 SSH 转发。
+# 登录和退出请求需要 X-Frpx-Csrf: 1。远程访问请使用 HTTPS 或 SSH 转发。
 # 设置 FRPX_GEOIP_DB 环境变量后，客户端页面会显示地区和地图。
 # dashboard_port = 7500
 # dashboard_user = "admin"
@@ -130,19 +130,19 @@ vhost_http_timeout = 60
 # API v2（v0.3.4 新增；v1 的路径与响应**一个字节都没改**）：
 #   GET  /api/v2/version        API 版本与本进程支持的线协议
 #   GET  /api/v2/status         概览（指标 / 计数 / 上限 / 特性开关）
-#   GET  /api/v2/clients        默认官方信封；原生形状用 ?format=nfrp&all=1&page_size=20
-#   GET  /api/v2/proxies        默认官方信封；原生形状用 ?format=nfrp&all=1（支持 ?user= ?client= ?q=）
+#   GET  /api/v2/clients        默认官方信封；原生形状用 ?format=frpx&all=1&page_size=20
+#   GET  /api/v2/proxies        默认官方信封；原生形状用 ?format=frpx&all=1（支持 ?user= ?client= ?q=）
 #   GET  /api/v2/visitors       访客（stcp/xtcp 接入）列表
 #   GET  /api/v2/ports          已占端口及其背后的客户端
 #   GET  /api/v2/audit          审计日志查询，可加 ?kind= ?user= ?ok=
 #   POST /api/v2/proxies/add    同 v1 的三条写接口，但错误码统一
 #   POST /api/v2/proxies/remove
 #   POST /api/v2/clients/kick
-#   以上三条 v2 写请求同样要带 `X-Nfrp-Csrf: 1`，Origin/Referer 校验规则与 v1 相同。
+#   以上三条 v2 写请求同样要带 `X-Frpx-Csrf: 1`，Origin/Referer 校验规则与 v1 相同。
 #   `/api/v2/clients`、`/api/v2/proxies` 默认返回官方 frp v0.72.1 的
 #   `{"code":200,"msg":"success","data":{"total":…,"page":1,"pageSize":50,"items":[…]}}`
-#   信封（官方 SDK / dashboard 无需改参数）；加 `?format=nfrp` / `?envelope=nfrp`
-#   或原生参数 `all` / `page_size` / `client` 时改用下面的 NFRP 原生形状。
+#   信封（官方 SDK / dashboard 无需改参数）；加 `?format=frpx` / `?envelope=frpx`
+#   或原生参数 `all` / `page_size` / `client` 时改用下面的 FrpX 原生形状。
 #   其余 v2 接口成功： {"api":"v2","data":…,"pagination":{"page":1,"page_size":20,"total":…}}
 #   失败： {"api":"v2","error":{"code":"not_found","message":"…"}}
 #   错误码是**稳定契约**（bad_request / not_found / method_not_allowed /
@@ -225,7 +225,7 @@ heartbeat_timeout = 90
 #   method = "oidc"
 #   [auth.oidc]
 #   issuer = "https://keycloak.example.com/realms/myrealm"
-#   audience = "nfrp"
+#   audience = "frpx"
 #   # 只在对接自签 / 内网 IdP 时才需要下面几项：
 #   # skipExpiryCheck = false     # 调试用：跳过 token 过期检查（生产别开）
 #   # skipIssuerCheck = false
@@ -249,12 +249,12 @@ heartbeat_timeout = 90
 #   [auth.tokenSource]
 #   type = "file"
 #   [auth.tokenSource.file]
-#   path = "/etc/nfrp/token"
+#   path = "/etc/frpx/token"
 #
 #   [auth.tokenSource]
 #   type = "exec"
 #   [auth.tokenSource.exec]
-#   command = "/usr/local/bin/get-nfrp-token"
+#   command = "/usr/local/bin/get-frpx-token"
 #   args = ["--format", "raw"]
 #   [[auth.tokenSource.exec.env]]
 #   name = "VAULT_ADDR"
@@ -297,7 +297,7 @@ heartbeat_timeout = 90
 #
 #   [audit]
 #   enable = true
-#   path = "/var/log/nfrp/audit.jsonl"   # 留空 = 只留内存，重启即失
+#   path = "/var/log/frpx/audit.jsonl"   # 留空 = 只留内存，重启即失
 #   maxEntries = 1000                          # 面板查询用的内存条数
 
 # ---- VirtualNet 虚拟网络 ----
@@ -314,7 +314,7 @@ heartbeat_timeout = 90
 #
 # 客户端侧要写 [virtualNet] 并填 serverPort = 7003。
 # 虚拟网卡：Linux 用 TUN，Windows 用 Wintun（Windows 适配器名自动唯一，
-# 多实例不会互相抢 `nfrp%d`）。
+# 多实例不会互相抢 `frpx%d`）。
 
 # 日志级别：error / warn / info / debug / trace
 log_level = "info"
@@ -323,6 +323,6 @@ log_level = "info"
 # log_level 也可以写在下面这个 [log] 段里（与官方 frps.toml 一致）。
 # 不配 to 时写标准输出；配了就写文件，按天轮转、按 maxDays 清理老备份。
 # [log]
-# to = "/var/log/nfrps.log"
+# to = "/var/log/frpxs.log"
 # maxDays = 3                 # 备份日志保留天数（0/未写 = 默认 3，官方同款；负数 = 不清理）
 # level = "info"

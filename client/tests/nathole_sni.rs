@@ -8,10 +8,10 @@
 //! `PeerMisbehaved::ServerNameMustContainOneHostName`, while Go's `crypto/tls`
 //! (official frps / official provider) accepts and ignores it.
 //!
-//! The NFRP provider's QUIC server therefore uses a one-hunk local patch of
+//! The FrpX provider's QUIC server therefore uses a one-hunk local patch of
 //! rustls 0.23.46 (`third_party/rustls`, wired via `[patch.crates-io]`) that
 //! ignores an invalid SNI like an IP-literal one. Without it the mixed matrix
-//! `ONO` / `NNO` (official frpc visitor ↔ NFRP provider) fails at the QUIC
+//! `ONO` / `NNO` (official frpc visitor ↔ FrpX provider) fails at the QUIC
 //! handshake even though UDP hole punching succeeded.
 //!
 //! `data/clienthello_colon_sni.bin` is a real TLS 1.3 ClientHello captured
@@ -30,11 +30,11 @@ fn quic_server_tls_accepts_official_frpc_ip_port_sni() {
         "fixture must carry the official frpc 'IP:port' SNI"
     );
 
-    let key = rcgen::generate_simple_self_signed(vec!["xtcp.nfrp.local".to_string()])
+    let key = rcgen::generate_simple_self_signed(vec!["xtcp.frpx.local".to_string()])
         .expect("生成自签证书");
     let cert = key.cert.der().clone();
     let key_der = key.key_pair.serialize_der();
-    let tls = rustls::ServerConfig::builder_with_provider(nfrp_common::frp::tls::crypto_provider())
+    let tls = rustls::ServerConfig::builder_with_provider(frpx_common::frp::tls::crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS1.3")
         .with_no_client_auth()

@@ -9,14 +9,14 @@
 //!    assetsDir **根**取、`/favicon.ico` 同根；`/static`、`/index.html` 404。
 //! 3. pprof 的 POST 不被面板 CSRF 闸门拦住（webServer 官方 pprof 在根 router）。
 //!
-//! 测试还会把两个二进制 profile 写到 `%TEMP%/nfrp-r28-pprof-live/`，便于用
+//! 测试还会把两个二进制 profile 写到 `%TEMP%/frpx-r28-pprof-live/`，便于用
 //! `go tool pprof -raw/-top` 手工复核（不依赖测试环境有 go）。
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nfrp_common::config::{MetricsServerConfig, ServerConfig, WebServerConfig};
-use nfrp_server::{serve_on, Registry};
+use frpx_common::config::{MetricsServerConfig, ServerConfig, WebServerConfig};
+use frpx_server::{serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -104,7 +104,7 @@ fn body_text(resp: &Resp) -> String {
 
 #[tokio::test]
 async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
-    let dir = std::env::temp_dir().join(format!("nfrp-r28-assets-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("frpx-r28-assets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("index.html"), b"<h1>R28 CUSTOM PANEL</h1>").unwrap();
@@ -209,11 +209,11 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
     let parent = dir
         .parent()
         .unwrap()
-        .join(format!("nfrp-r28-secret-{}.txt", std::process::id()));
+        .join(format!("frpx-r28-secret-{}.txt", std::process::id()));
     std::fs::write(&parent, b"TOP-SECRET-R28").unwrap();
     // r30：官方 gorilla/mux 先 clean-path 301（不会读到根外文件）。
     for (evil, location) in [
-        ("/static/../nfrp-r28-secret-1.txt", "/nfrp-r28-secret-1.txt"),
+        ("/static/../frpx-r28-secret-1.txt", "/frpx-r28-secret-1.txt"),
         ("/static/%2e%2e/x", "/x"),
     ] {
         let r = send(web, &session_get(evil, &cookie)).await;
@@ -273,7 +273,7 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
     let r = send(web, &get("/debug/pprof/symbol", false)).await;
     assert_eq!(r.status, 200);
     assert_eq!(body_text(&r), "num_symbols: 1\n");
-    // POST（raw `0x..+0x..`）带同源 Origin 且**没有** X-Nfrp-Csrf 也必须 200。
+    // POST（raw `0x..+0x..`）带同源 Origin 且**没有** X-Frpx-Csrf 也必须 200。
     for origin in ["", "Origin: http://localhost\r\n"] {
         let raw = format!(
             "POST /debug/pprof/symbol HTTP/1.1\r\nHost: localhost\r\n{origin}\
@@ -284,7 +284,7 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
         assert!(body_text(&r).contains("num_symbols: 1"));
     }
 
-    let dump = std::env::temp_dir().join("nfrp-r28-pprof-live");
+    let dump = std::env::temp_dir().join("frpx-r28-pprof-live");
     let _ = std::fs::create_dir_all(&dump);
     for (name, prefix) in [
         ("heap", "heap profile:"),

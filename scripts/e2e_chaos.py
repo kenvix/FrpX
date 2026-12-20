@@ -20,7 +20,7 @@
 
 用法：
     python scripts/e2e_chaos.py --bin-dir target/release
-    python scripts/e2e_chaos.py --bin-dir /opt/nfrp --keep
+    python scripts/e2e_chaos.py --bin-dir /opt/frpx --keep
 
 退出码：0 全过 / 1 有用例失败 / 2 环境准备失败。
 """
@@ -155,10 +155,10 @@ def main() -> int:
     args = ap.parse_args()
 
     bin_dir = Path(args.bin_dir).resolve()
-    server_bin = find_bin(bin_dir, "nfrp-server")
-    client_bin = find_bin(bin_dir, "nfrp-client")
+    server_bin = find_bin(bin_dir, "frpx-server")
+    client_bin = find_bin(bin_dir, "frpx-client")
 
-    work = Path(tempfile.mkdtemp(prefix="nfrp-chaos-"))
+    work = Path(tempfile.mkdtemp(prefix="frpx-chaos-"))
     srv_port, remote_port = free_port(), free_port()
     token = "chaos-token-0123456789"
     echo = Echo()

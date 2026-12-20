@@ -28,7 +28,7 @@
     退出码：0 = 数据面通（含 RELAY）；1 = 数据面不通；2 = 环境/二进制缺失。
 
 用法（需 root，且宿主机有 iproute2 + iptables + 可用的 python3）：
-    sudo python3 scripts/e2e_nathole_netns.py --bin-dir /opt/nfrp
+    sudo python3 scripts/e2e_nathole_netns.py --bin-dir /opt/frpx
 """
 
 import argparse
@@ -42,7 +42,7 @@ import time
 import traceback
 
 NS_INET, NS_A, NS_B = "nf-inet", "nf-a", "nf-b"
-BIN = "/opt/nfrp"
+BIN = "/opt/frpx"
 
 
 def sh(cmd, check=False):
@@ -56,11 +56,11 @@ def sh(cmd, check=False):
 def cleanup():
     for ns in (NS_A, NS_B, NS_INET):
         sh("ip netns del %s 2>/dev/null" % ns)
-    sh("pkill -f 'nfrp-server -c /tmp/nf-' 2>/dev/null")
-    sh("pkill -f 'nfrp-client -c /tmp/nf-' 2>/dev/null")
-    sh("pkill -f 'nfrp-server -c /tmp/nf' 2>/dev/null")
-    sh("pkill -f 'nfrp-client -c /tmp/nf' 2>/dev/null")
-    sh("pkill -f 'nfrp-client -c /tmp/nf' 2>/dev/null")
+    sh("pkill -f 'frpx-server -c /tmp/nf-' 2>/dev/null")
+    sh("pkill -f 'frpx-client -c /tmp/nf-' 2>/dev/null")
+    sh("pkill -f 'frpx-server -c /tmp/nf' 2>/dev/null")
+    sh("pkill -f 'frpx-client -c /tmp/nf' 2>/dev/null")
+    sh("pkill -f 'frpx-client -c /tmp/nf' 2>/dev/null")
 
 
 class StunServer:
@@ -199,8 +199,8 @@ def main():
     ap.add_argument("--bin-dir", default=BIN)
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
-    srv = os.path.join(args.bin_dir, "nfrp-server")
-    cli = os.path.join(args.bin_dir, "nfrp-client")
+    srv = os.path.join(args.bin_dir, "frpx-server")
+    cli = os.path.join(args.bin_dir, "frpx-client")
     if not os.path.isfile(srv) or not os.path.isfile(cli):
         print("找不到二进制: %s" % args.bin_dir)
         return 2

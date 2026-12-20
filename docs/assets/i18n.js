@@ -46,7 +46,7 @@ const I18N = {
     't-nlink': 'NLink v1 协议',
 
     /* ---- home hero ---- */
-    'hero-badge': 'v1.3.0 · 与 frp 0.72.1 实测互通',
+    'hero-badge': 'v1.4.0 · 与 frp 0.72.1 实测互通',
     'hero-title-1': '把内网服务',
     'hero-title-2': '安全地',
     'hero-title-3': '带到公网',
@@ -72,7 +72,7 @@ const I18N = {
     'why4-t': '八种代理类型',
     'why4-d': '支持 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP 和 XTCP。',
     'why5-t': 'Rust 公共库',
-    'why5-d': 'Rust 应用可以直接使用 nfrp-common 解析协议消息、读取配置和处理加密数据。',
+    'why5-d': 'Rust 应用可以直接使用 frpx-common 解析协议消息、读取配置和处理加密数据。重命名后的 frpx-* crate 将在发布到 crates.io 后可直接安装；在此之前请从本仓库或 Releases 获取。',
     'why6-t': '传输方式',
     'why6-d': '可选择 TCP、KCP、QUIC、WebSocket 或 HTTP Upgrade。使用 HTTP Upgrade 时，两端均需运行 FrpX。',
 
@@ -105,8 +105,8 @@ const I18N = {
     'inst-android': 'aarch64 与 x86_64',
     'inst-src': '源码',
     'inst-src-note': '完整源码快照',
-    'inst-h2': '方式二：通过 crates.io',
-    'inst-p2': '已装 Rust 工具链的话最省事：',
+    'inst-h2': '方式二：通过 Cargo / crates.io',
+    'inst-p2': 'frpx-* 新 crate 尚未发布到 crates.io；发布前可在仓库根目录用 Cargo 从源码安装，发布后可用相同的包名从 crates.io 安装：',
     'inst-ver-t': '版本号是分开的',
     'inst-ver-d': 'crates.io 上的版本与本页 Release 的版本相互独立。比如 Release 是 v0.7.8 而 crates.io 上的构建可能更早，因为 crates.io 不允许重发同一版本号，连修个 README 也得升版本。功能以 Release 为准。',
     'inst-h3': '方式三：从源码构建',
@@ -194,7 +194,7 @@ const I18N = {
     'nav-nlink': 'NLink v1 Protocol',
     't-nlink': 'NLink v1 Protocol',
 
-    'hero-badge': 'v1.3.0 · verified against frp 0.72.1',
+    'hero-badge': 'v1.4.0 · verified against frp 0.72.1',
     'hero-title-1': 'Bring internal services ',
     'hero-title-2': 'to the public',
     'hero-title-3': ' safely',
@@ -218,7 +218,7 @@ const I18N = {
     'why4-t': 'All eight proxy types',
     'why4-d': 'tcp, udp, http, https, tcpmux, stcp, sudp and xtcp, matching the official list exactly, including UDP hole punching.',
     'why5-t': 'Usable as a library',
-    'why5-d': 'nfrp-common is published on crates.io. When you only need protocol parsing, config handling or the crypto, you do not have to run the tunnel service.',
+    'why5-d': 'frpx-common is the reusable library crate in this repository. When you only need protocol parsing, config handling or the crypto, you do not have to run the tunnel service. The renamed frpx-* crates will be available on crates.io after registry publication; until then build or install them from this repository.',
     'why6-t': 'Five transports',
     'why6-d': 'TCP, KCP, QUIC, WebSocket and HTTP Upgrade, plus an optional TLS layer. KCP for lossy links, WebSocket to traverse HTTP proxies; HTTP Upgrade is FrpX-only. Raw vhost listeners also accept cleartext HTTP/2 (h2c); on Windows, HTTP.sys only does HTTP/2 over TLS, so disable HTTP.sys or use a raw port.',
 
@@ -249,8 +249,8 @@ const I18N = {
     'inst-android': 'aarch64 and x86_64',
     'inst-src': 'Source',
     'inst-src-note': 'complete source snapshot',
-    'inst-h2': 'Option 2: crates.io',
-    'inst-p2': 'Simplest if you already have a Rust toolchain:',
+    'inst-h2': 'Option 2: Cargo / crates.io',
+    'inst-p2': 'The renamed frpx-* crates are not yet published to crates.io. Until then install them from a repository checkout with Cargo; once published, the same crate names work from crates.io:',
     'inst-ver-t': 'Version numbers are independent',
     'inst-ver-d': 'The crates.io version and the Release version on this page are separate. A Release may be v0.7.8 while the crates.io build is older, because crates.io never allows republishing a version number, not even to fix a README. Functionality follows the Release.',
     'inst-h3': 'Option 3: build from source',

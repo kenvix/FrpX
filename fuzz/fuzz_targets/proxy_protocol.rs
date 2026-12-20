@@ -14,7 +14,7 @@
 //!    得到的 src/dst 与输入完全相同。
 
 use libfuzzer_sys::fuzz_target;
-use nfrp_common::proxy_protocol::{decode_v1, decode_v2, encode_v1, encode_v2, sniff, Header, Transport};
+use frpx_common::proxy_protocol::{decode_v1, decode_v2, encode_v1, encode_v2, sniff, Header, Transport};
 use std::net::{Ipv4Addr, SocketAddr};
 
 fn check_consumed(n: usize, len: usize) {

@@ -1,4 +1,4 @@
-//! `nfrp-client`：frp v2 兼容的客户端（等价于原版 frpc）。
+//! `frpx-client`：frp v2 兼容的客户端（等价于原版 frpc）。
 //!
 //! 支持的代理类型：`tcp` / `udp` / `http` / `https` / `tcpmux` / `stcp` /
 //! `xtcp` / `sudp`（与官方 frpc 一致；对应的 visitor 侧是 `stcp` / `xtcp` / `sudp`）。
@@ -46,7 +46,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use nfrp_common::{
+use frpx_common::{
     config::{
         default_config_path, load_client_config, parse_client_with_strict, ClientConfig, Protocol,
         VisitorConfig,
@@ -92,18 +92,18 @@ async fn main() -> Result<()> {
     };
 
     if cli.pkg_version {
-        println!("nfrp-client {}", env!("CARGO_PKG_VERSION"));
+        println!("frpx-client {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
     // 必须**第一个**处理：原版 frpc 的 `-v` 就是"打印版本号然后退出"，
     // 面板/启动器会在拉起隧道之前先跑它做格式协商。
     if cli.version || cli.frp_version {
-        println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
+        println!("{}", frpx_common::frp::FRP_WIRE_VERSION);
         return Ok(());
     }
 
-    // Windows 服务子命令（`nfrp-client service ...`，仅 Windows 构建存在）：
+    // Windows 服务子命令（`frpx-client service ...`，仅 Windows 构建存在）：
     // * install / uninstall / start / stop / pause / continue / status 是一次性
     //   管理动作，直接调用 SCM，不加载客户端配置、不启动任何网络任务；
     // * `service run` 由 SCM 按安装时写入的 ImagePath 拉起：解析并切换工作
@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
 ///
 /// 这里就是 Round 32 之前 `main` 的完整函数体；`service run` 在把工作目录
 /// 切到配置文件所在目录、把 `cli.config` 设成绝对路径并清掉 `service`
-/// 子命令后，也走同一条路径（与 `nfrp-client -c <abs cfg>` 完全一致）。
+/// 子命令后，也走同一条路径（与 `frpx-client -c <abs cfg>` 完全一致）。
 async fn run_normal(cli: Cli) -> Result<()> {
     // 子命令：管理类 / 补全 / nathole 处理完直接退出；single-proxy 命令继续走
     // 下面的"构造配置并启动"路径。
@@ -204,7 +204,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
                 path.display(),
                 std::env::args()
                     .next()
-                    .unwrap_or_else(|| "nfrp-client".into()),
+                    .unwrap_or_else(|| "frpx-client".into()),
                 path.display()
             );
         }
@@ -232,7 +232,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
         if let Some(v) = cli.log_max_days {
             // 官方 `LogConfig.Complete()` 的 `EmptyOr(0, 3)`。
             cfg.max_days = if v == 0 {
-                nfrp_common::config::DEFAULT_LOG_MAX_DAYS
+                frpx_common::config::DEFAULT_LOG_MAX_DAYS
             } else {
                 v
             };
@@ -318,13 +318,13 @@ async fn run_normal(cli: Cli) -> Result<()> {
         }
     }
 
-    // 官方 frp 支持、但 nfrp **未实现**的字段：官方 frpc 默认 strict 解析，
+    // 官方 frp 支持、但 frpx **未实现**的字段：官方 frpc 默认 strict 解析，
     // 未知字段**直接报错**；FrpX 的 serde 不拒绝未知字段，于是它们被**静默
     // 吞掉**。最危险的是 useEncryption / useCompression —— 用户以为加密了，
     // 实际跑的是明文，日志里一个字都没有。这里必须明说，不能留"配了就等于生效"的错觉。
     if !cfg.unsupported_fields.is_empty() {
         warn!(
-            "配置里有 {} 项字段是官方 frp 支持、但 nfrp 未实现的，已按默认值忽略：{} \
+            "配置里有 {} 项字段是官方 frp 支持、但 FrpX 未实现的，已按默认值忽略：{} \
              —— 它们不会生效（尤其是 useEncryption / useCompression：写了也仍是明文、不压缩）",
             cfg.unsupported_fields.len(),
             cfg.unsupported_fields.join(", ")
@@ -356,13 +356,13 @@ async fn run_normal(cli: Cli) -> Result<()> {
     // 认证配置先校验一遍：字段写错要在**启动时**就报出来，
     // 而不是等每次连接都失败、用户对着"登录失败"发呆。
     cfg.auth.validate()?;
-    // 与 `nfrp-client verify` 共用同一套 VirtualNet 预检：官方 address-only
-    // `[virtualNet]` 不再因为没写 NFRP 私有 `serverPort` 而拒绝启动；
+    // 与 `frpx-client verify` 共用同一套 VirtualNet 预检：官方 address-only
+    // `[virtualNet]` 不再因为没写 FrpX 私有 `serverPort` 而拒绝启动；
     // 只配 `virtual_net` 插件却没开 VirtualNet 运行时的配置则提前报清楚。
-    nfrp_common::config::validate_virtual_net_preflight(&cfg)?;
+    frpx_common::config::validate_virtual_net_preflight(&cfg)?;
     let token_source = match cfg.auth.method {
-        nfrp_common::security::AuthMethod::Oidc => {
-            let ts = nfrp_common::auth::oidc::TokenSource::new(cfg.auth.oidc.clone())?;
+        frpx_common::security::AuthMethod::Oidc => {
+            let ts = frpx_common::auth::oidc::TokenSource::new(cfg.auth.oidc.clone())?;
             if cfg.auth.oidc.token_source.is_some() {
                 info!(
                     "OIDC 认证：从 auth.oidc.tokenSource 获取 access token（每次登录重新取值，不缓存）"
@@ -375,7 +375,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
             }
             Some(ts)
         }
-        nfrp_common::security::AuthMethod::Token => None,
+        frpx_common::security::AuthMethod::Token => None,
     };
     // OIDC 下服务端会用验签后的 `sub` 覆盖客户端自报的 `user`，并拿它当
     // `{user}.` 线上命名空间。visitor / fallback 的 target 在启动时就固定了，
@@ -387,7 +387,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
     if let Some(ts) = &token_source {
         match ts.prefetch().await {
             Ok(token) => {
-                match nfrp_common::auth::oidc::subject_from_access_token_unverified(&token) {
+                match frpx_common::auth::oidc::subject_from_access_token_unverified(&token) {
                     Ok(sub) => {
                         info!(sub = %sub, "已预取 OIDC access token：线上身份按 sub 前缀处理");
                         cfg.set_effective_user(Some(sub));
@@ -472,7 +472,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
     let health = health::Monitor::start(&cfg);
 
     info!(
-        "nfrp-client 启动：连接 {}:{}（线协议 {}），共 {} 个代理 / {} 个访客",
+        "frpx-client 启动：连接 {}:{}（线协议 {}），共 {} 个代理 / {} 个访客",
         cfg.server_addr,
         cfg.server_port,
         wire,
@@ -490,7 +490,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
         info!(
             tun = runtime.tun_name(),
             address = %cfg.virtual_net.address,
-            "VirtualNet 使用官方 STCP virtual_net 线协议（NFRP 原生 vnet_port 未启用）"
+            "VirtualNet 使用官方 STCP virtual_net 线协议（FrpX 原生 vnet_port 未启用）"
         );
         vnet_wire::install(runtime.clone());
         Some(runtime)
@@ -517,7 +517,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
         // 默认端口（见 `VirtualNetConfig::effective_server_port`），不再报错。
         info!(
             port = cfg.virtual_net.effective_server_port(),
-            default_port = nfrp_common::vnet::DEFAULT_VNET_SERVER_PORT,
+            default_port = frpx_common::vnet::DEFAULT_VNET_SERVER_PORT,
             "VirtualNet 使用独立 vnet_port 通道（服务端需配置相同 vnet_port 与 [vnet] subnet）"
         );
         let c = cfg.clone();
@@ -606,7 +606,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
         // 本地面板只接受 HTTPS。
         let tls_acceptor = match cfg.web_server.tls.files()? {
             Some((cert, key)) => {
-                let tls = nfrp_common::frp::tls::server_config_from_pem_with_ca(cert, key, "")
+                let tls = frpx_common::frp::tls::server_config_from_pem_with_ca(cert, key, "")
                     .with_context(|| format!("加载客户端面板 HTTPS 证书失败（{cert} / {key}）"))?;
                 Some(tokio_rustls::TlsAcceptor::from(tls))
             }
@@ -639,7 +639,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
             })?;
         let tls_acceptor = match ms.tls.files()? {
             Some((cert, key)) => {
-                let tls = nfrp_common::frp::tls::server_config_from_pem_with_ca(cert, key, "")
+                let tls = frpx_common::frp::tls::server_config_from_pem_with_ca(cert, key, "")
                     .with_context(|| {
                         format!("加载客户端 metricsServer HTTPS 证书失败（{cert} / {key}）")
                     })?;
@@ -647,16 +647,16 @@ async fn run_normal(cli: Cli) -> Result<()> {
             }
             None => None,
         };
-        let handler: nfrp_common::metrics_http::MetricsHandler = Arc::new(runtime_metrics::render);
+        let handler: frpx_common::metrics_http::MetricsHandler = Arc::new(runtime_metrics::render);
         if let Some(acceptor) = tls_acceptor {
-            tokio::spawn(nfrp_common::metrics_http::run_with_tls(
+            tokio::spawn(frpx_common::metrics_http::run_with_tls(
                 listener,
                 Arc::new(ms),
                 Some(handler),
                 Some(acceptor),
             ));
         } else {
-            tokio::spawn(nfrp_common::metrics_http::run(
+            tokio::spawn(frpx_common::metrics_http::run(
                 listener,
                 Arc::new(ms),
                 Some(handler),
@@ -780,7 +780,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
                     info!("收到 stop 命令（来自本地管理界面），客户端退出");
                     // 官方 Stop 用 `GracefulClose(100ms)`：先回 HTTP 200 再退出。
                     // 这里同样留出 100ms，避免主循环立刻返回把正在写 `stop
-                    // success` 响应 / 收尾的连接一起中止（`nfrp-client stop`
+                    // success` 响应 / 收尾的连接一起中止（`frpx-client stop`
                     // 会因此只看到连接被关闭）。
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
@@ -905,7 +905,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
 }
 
 /// 官方 `frpc --config-dir <dir>`：递归扫描目录里的每个文件，各启动一个
-/// 独立的 `nfrp-client -c <file>` 子进程（等价官方 `runMultipleClients` 的
+/// 独立的 `frpx-client -c <file>` 子进程（等价官方 `runMultipleClients` 的
 /// "one frpc service for each file"）。
 ///
 /// 用子进程而不是进程内并发：`reload` / `/api/config` 等管理状态是进程级
@@ -920,7 +920,7 @@ async fn run_config_dir(dir: &std::path::Path, cli: &Cli) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let exe = std::env::current_exe().context("定位 nfrp-client 可执行文件失败")?;
+    let exe = std::env::current_exe().context("定位 frpx-client 可执行文件失败")?;
     let mut children = Vec::new();
     for file in files {
         let mut command = std::process::Command::new(&exe);
@@ -1000,7 +1000,7 @@ async fn nathole_discover(
     // 跟随各一次，最坏 6s）；`probe_with_all` 默认只有 3s 总预算，可能来不及
     // 跟随第二个地址。这里用更宽的预算，但仍受总上限约束，不会无限挂起。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let mapped: Vec<String> = match nfrp_common::stun::probe_with_all_until(
+    let mapped: Vec<String> = match frpx_common::stun::probe_with_all_until(
         &socket,
         &stun_server,
         &cfg.dns_server,
@@ -1046,7 +1046,7 @@ fn startup_retry_delay(failures: u32) -> Duration {
 /// 拨号阶段、以及握手 / 等 LoginResp 阶段**各自**的墙钟上限。
 ///
 /// OIDC 的 token 获取不在这个死线里：它有自己的有界预算
-/// （`nfrp_common::auth::oidc::OIDC_TOKEN_FETCH_TIMEOUT`，覆盖 httpc 的
+/// （`frpx_common::auth::oidc::OIDC_TOKEN_FETCH_TIMEOUT`，覆盖 httpc 的
 /// 单次 20 秒请求预算与 Basic→Form 回退），`LoginResp` 仍拿到完整的
 /// `login_stage_timeout` 等待时间；整个登录仍由这三段各自的上限界定。
 ///
@@ -1280,8 +1280,8 @@ async fn wait_while_paused_or_exit(
 mod startup_tests {
     use super::*;
 
-    fn proxy(name: &str) -> nfrp_common::config::ProxyConfig {
-        nfrp_common::config::ProxyConfig {
+    fn proxy(name: &str) -> frpx_common::config::ProxyConfig {
+        frpx_common::config::ProxyConfig {
             name: name.into(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:8080".into(),

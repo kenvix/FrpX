@@ -2,15 +2,15 @@
 //! 未变化的 `https2http` / `https2https` / `tls2raw` 插件，而不是只靠
 //! mtime + size 的惰性缓存。
 //!
-//! 真进程端到端回归（真实 `nfrp-server` + `nfrp-client`）：
+//! 真进程端到端回归（真实 `frpx-server` + `frpx-client`）：
 //! 1. 初始 `https2http` 代理发 cert1；
 //! 2. 把 cert1 换成**同长度** cert2 并把文件 mtime 恢复到原值（stamp 完全不变），
-//!    跑 `nfrp-client reload -c` 后，vhost TLS 必须开始发 cert2；
+//!    跑 `frpx-client reload -c` 后，vhost TLS 必须开始发 cert2；
 //! 3. 写入坏证书再 reload：reload 仍成功（rc 0），旧 cert2 继续生效，且
 //!    官方形状的 `/api/status` 对应代理 `err` 带 `reload plugin https2http: ...`
 //!    （`status` 仍为 `running`）；恢复 cert2 并 reload 后错误清掉。
 //!
-//! 同目录下找不到 `nfrp-server` 时打印 skip（与 `http_upgrade_e2e.rs` 一致）。
+//! 同目录下找不到 `frpx-server` 时打印 skip（与 `http_upgrade_e2e.rs` 一致）。
 
 use std::fs;
 use std::io::{Read, Write};
@@ -21,15 +21,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
-const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 const TOKEN: &str = "round27-reload-cert-token";
 const CERT_HOST: &str = "reload.example.com";
 
 fn server_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) {
-        "nfrp-server.exe"
+        "frpx-server.exe"
     } else {
-        "nfrp-server"
+        "frpx-server"
     };
     let next_to_client = Path::new(CLIENT_BIN).with_file_name(name);
     if next_to_client.is_file() {
@@ -50,7 +50,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-reload-cert-e2e-{tag}-{}-{nanos}",
+        "frpx-reload-cert-e2e-{tag}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("创建临时目录");
@@ -161,7 +161,7 @@ fn restore_mtime(path: &Path, modified: SystemTime) {
 
 /// 走 vhost HTTPS 端口做一次 TLS 握手 + GET，返回 `(对端叶子证书 DER, 响应)`。
 fn tls_fetch(port: u16) -> Result<(Vec<u8>, String), String> {
-    let cfg = nfrp_common::frp::tls::client_config().map_err(|e| format!("{e:#}"))?;
+    let cfg = frpx_common::frp::tls::client_config().map_err(|e| format!("{e:#}"))?;
     let name = rustls::pki_types::ServerName::try_from(CERT_HOST).map_err(|e| e.to_string())?;
     let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
     let sock = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect: {e}"))?;
@@ -206,7 +206,7 @@ fn http_get_status(port: u16) -> Result<String, String> {
 
 /// 在官方形状的 `/api/status`（顶层 `type -> []ProxyStatusResp`）里按名字找
 /// 一条，返回 `(registered, err)`：`running` 等价于「已注册」，`err` 即
-/// 官方 `WorkingStatus.Err`。这个 helper 同时钉住：NFRP 客户端的 `/api/status`
+/// 官方 `WorkingStatus.Err`。这个 helper 同时钉住：FrpX 客户端的 `/api/status`
 /// 必须能被官方 frpc 的 SDK 形状直接解码（不能再包 `{"data": ...}`）。
 fn status_proxy(port: u16, name: &str) -> Result<(bool, String), String> {
     let body = http_get_status(port)?;
@@ -249,7 +249,7 @@ fn run_reload(config: &Path) -> (bool, String) {
         .arg("-c")
         .arg(config)
         .output()
-        .expect("运行 nfrp-client reload");
+        .expect("运行 frpx-client reload");
     (
         out.status.success(),
         format!(
@@ -264,7 +264,7 @@ fn run_reload(config: &Path) -> (bool, String) {
 #[test]
 fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
     let Some(server_bin) = server_binary() else {
-        eprintln!("skip: 找不到同目录的 nfrp-server 二进制（先构建整个 workspace 再跑此测试）");
+        eprintln!("skip: 找不到同目录的 frpx-server 二进制（先构建整个 workspace 再跑此测试）");
         return;
     };
 
@@ -333,7 +333,7 @@ fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
         .stdout(Stdio::from(fs::File::create(&server_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&server_err).unwrap()));
     hide_window(&mut srv_cmd);
-    let _srv = KillOnDrop(srv_cmd.spawn().expect("启动 nfrp-server"));
+    let _srv = KillOnDrop(srv_cmd.spawn().expect("启动 frpx-server"));
 
     let mut cli_cmd = Command::new(CLIENT_BIN);
     cli_cmd
@@ -342,12 +342,12 @@ fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
         .stdout(Stdio::from(fs::File::create(&client_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&client_err).unwrap()));
     hide_window(&mut cli_cmd);
-    let _cli = KillOnDrop(cli_cmd.spawn().expect("启动 nfrp-client"));
+    let _cli = KillOnDrop(cli_cmd.spawn().expect("启动 frpx-client"));
 
     let dump_logs = || {
         format!(
-            "--- nfrp-client stdout ---\n{}\n--- nfrp-client stderr ---\n{}\n\
-             --- nfrp-server stdout ---\n{}\n--- nfrp-server stderr ---\n{}",
+            "--- frpx-client stdout ---\n{}\n--- frpx-client stderr ---\n{}\n\
+             --- frpx-server stdout ---\n{}\n--- frpx-server stderr ---\n{}",
             read_lossy(&client_out),
             read_lossy(&client_err),
             read_lossy(&server_out),

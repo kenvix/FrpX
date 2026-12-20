@@ -45,7 +45,7 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent          # nfrp/
+ROOT = Path(__file__).resolve().parent.parent          # frpx/
 SRC = ROOT / "docs" / "nlink.md"
 SRC_EN = ROOT / "docs" / "nlink.en.md"
 ZH = ROOT / "docs" / "assets" / "pages.zh.js"

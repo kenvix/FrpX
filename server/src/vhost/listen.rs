@@ -231,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn vhost_数据面必须过_ip_白黑名单() {
         use crate::guard::SecurityContext;
-        use nfrp_common::security::AclConfig;
+        use frpx_common::security::AclConfig;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         // 一个"后端服务"：只用来证明连接有没有被放行到转发阶段
@@ -258,7 +258,7 @@ mod tests {
         )]));
 
         // 服务端安全上下文：deny 掉 127.0.0.1（本机测试的源地址就是它）
-        let scfg = nfrp_common::config::ServerConfig {
+        let scfg = frpx_common::config::ServerConfig {
             acl: AclConfig {
                 allow: vec![],
                 deny: vec!["127.0.0.1".to_string()],
@@ -365,10 +365,10 @@ mod tests {
     #[tokio::test]
     async fn vhost_不配_acl_时放行而配置_deny_时拦截() {
         use crate::guard::SecurityContext;
-        use nfrp_common::security::AclConfig;
+        use frpx_common::security::AclConfig;
 
         // 空 ACL ⇒ 放行
-        let empty = nfrp_common::config::ServerConfig::default();
+        let empty = frpx_common::config::ServerConfig::default();
         let sec_open = SecurityContext::from_config(&empty).expect("安全上下文");
         assert!(
             sec_open.check_ip("127.0.0.1".parse().unwrap()).is_ok(),
@@ -376,7 +376,7 @@ mod tests {
         );
 
         // deny 127.0.0.1 ⇒ 拒绝
-        let denied = nfrp_common::config::ServerConfig {
+        let denied = frpx_common::config::ServerConfig {
             acl: AclConfig {
                 allow: vec![],
                 deny: vec!["127.0.0.1".to_string()],
@@ -394,7 +394,7 @@ mod tests {
         );
 
         // allow 白名单 ⇒ 只有名单内放行（这是 ACL 最容易被写反的方向）
-        let allowed = nfrp_common::config::ServerConfig {
+        let allowed = frpx_common::config::ServerConfig {
             acl: AclConfig {
                 allow: vec!["10.0.0.0/8".to_string()],
                 deny: vec![],

@@ -48,8 +48,8 @@
   const $ = (s, r) => (r || document).querySelector(s);
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
 
-  const LANG_KEY = 'nfrp-doc-lang';
-  const THEME_KEY = 'nfrp-doc-theme';
+  const LANG_KEY = 'frpx-doc-lang';
+  const THEME_KEY = 'frpx-doc-theme';
 
   const REDUCED = window.matchMedia
     ? window.matchMedia('(prefers-reduced-motion: reduce)').matches

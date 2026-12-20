@@ -50,39 +50,39 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           cargo build --release --target aarch64-unknown-linux-gnu \
-            -p nfrp-server -p nfrp-client
+            -p frpx-server -p frpx-client
 
       - name: 校验产物
         run: |
           set -euo pipefail
           D=target/aarch64-unknown-linux-gnu/release
-          file "$D/nfrp-server" "$D/nfrp-client"
+          file "$D/frpx-server" "$D/frpx-client"
 
           # 架构必须是 aarch64
-          file "$D/nfrp-server" | grep -q 'ARM aarch64' \
+          file "$D/frpx-server" | grep -q 'ARM aarch64' \
             || { echo "架构不对"; exit 1; }
 
           # 必须是静态（`+crt-static` 产出的是 static-pie，也是全静态）
-          file "$D/nfrp-server" | grep -Eq 'static-pie linked|statically linked' \
+          file "$D/frpx-server" | grep -Eq 'static-pie linked|statically linked' \
             || { echo "不是静态链接"; exit 1; }
 
           # ★ 用 qemu **真的执行**一遍：版本号与协议版本都得对
           #
           # 注意：不能在 x86 runner 上直接跑（会报 Exec format error），
           # 必须经 qemu-user-static 转译。
-          V=$(qemu-aarch64-static "$D/nfrp-server" -V)
+          V=$(qemu-aarch64-static "$D/frpx-server" -V)
           echo "server -V -> $V"
           # 版本断言别写死小版本：这里原来写的是 `0\.6\.`，升到 0.7.x 之后
           # 每次打 tag 都会在这里假红（产物其实是好的）。改成只校验格式。
-          echo "$V" | grep -qE '^nfrp-server [0-9]+\.[0-9]+\.' \
+          echo "$V" | grep -qE '^frpx-server [0-9]+\.[0-9]+\.' \
             || { echo "-V 输出不对"; exit 1; }
 
-          P=$(qemu-aarch64-static "$D/nfrp-server" -v)
+          P=$(qemu-aarch64-static "$D/frpx-server" -v)
           echo "server -v -> $P"
           echo "$P" | grep -q '^0\.72\.1$' \
             || { echo "-v 必须输出裸协议版本 0.72.1（对齐官方 frp）"; exit 1; }
 
-          qemu-aarch64-static "$D/nfrp-client" -V | grep -qE '^nfrp-client [0-9]+\.[0-9]+\.' \
+          qemu-aarch64-static "$D/frpx-client" -V | grep -qE '^frpx-client [0-9]+\.[0-9]+\.' \
             || { echo "client -V 输出不对"; exit 1; }
 
           echo "✅ arm64 产物已在 qemu 下真实执行验证"
@@ -90,9 +90,9 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: nfrp-linux-arm64
+          name: frpx-linux-arm64
           path: |
-            target/aarch64-unknown-linux-gnu/release/nfrp-server
-            target/aarch64-unknown-linux-gnu/release/nfrp-client
+            target/aarch64-unknown-linux-gnu/release/frpx-server
+            target/aarch64-unknown-linux-gnu/release/frpx-client
           if-no-files-found: error
           retention-days: 30

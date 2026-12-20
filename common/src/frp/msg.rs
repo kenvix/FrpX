@@ -36,7 +36,7 @@ pub const TYPE_UDP_PACKET_BINARY: u16 = 19;
 /// FrpX 私有的服务端管理命令（面板增删代理）。
 ///
 /// 从 100 起步是故意的：官方 frp 目前只用到 19，留足空间避免将来撞号。
-/// 而且它只会出现在**双方都声明了能力**的会话里（见 [`NfrpCaps`]），
+/// 而且它只会出现在**双方都声明了能力**的会话里（见 [`FrpxCaps`]），
 /// 官方 frpc 一辈子也不会收到这个 type_id。
 pub const TYPE_SERVER_CMD: u16 = 100;
 /// [`TYPE_SERVER_CMD`] 的回执。
@@ -100,12 +100,12 @@ pub struct Login {
     pub metas: HashMap<String, String>,
     #[serde(default)]
     pub pool_count: i32,
-    /// 本端**支持**的 FrpX 私有能力（能力清单见 [`NfrpCaps`]）。
+    /// 本端**支持**的 FrpX 私有能力（能力清单见 [`FrpxCaps`]）。
     ///
     /// 注意这只是"我支持"，**不等于已启用**：必须由服务端在 `LoginResp` 里
-    /// 回显才算协商成功。理由见 [`NfrpCaps`] 的文档。
-    #[serde(rename = "_nfrp", default, skip_serializing_if = "Option::is_none")]
-    pub nfrp: Option<NfrpCaps>,
+    /// 回显才算协商成功。理由见 [`FrpxCaps`] 的文档。
+    #[serde(rename = "_frpx", default, skip_serializing_if = "Option::is_none")]
+    pub frpx: Option<FrpxCaps>,
 }
 
 impl std::fmt::Debug for Login {
@@ -132,7 +132,7 @@ impl std::fmt::Debug for Login {
             .field("client_id", &self.client_id)
             .field("metas", &self.metas)
             .field("pool_count", &self.pool_count)
-            .field("nfrp", &self.nfrp)
+            .field("frpx", &self.frpx)
             .finish()
     }
 }
@@ -153,7 +153,7 @@ impl std::fmt::Debug for Login {
 /// 客户端会按"已协商"行事（比如发二进制 UDP），而服务端回的是 JSON，
 /// 两边直接鸡同鸭讲。所以必须由**服务端回显**才算数。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NfrpCaps {
+pub struct FrpxCaps {
     /// v1 线协议下也用二进制 UDP 报文编码。
     ///
     /// v2 本来就有（握手协商出来的），v1 官方只支持 JSON —— 而 JSON 版要把
@@ -201,7 +201,7 @@ pub struct NfrpCaps {
     pub work_conn_cred: bool,
 }
 
-impl NfrpCaps {
+impl FrpxCaps {
     /// 有没有任何一项被打开；没有就整个字段都不往报文里写。
     pub fn any(&self) -> bool {
         self.udp_binary || self.udp_large || self.server_cmd || self.work_conn_cred
@@ -216,7 +216,7 @@ pub struct LoginResp {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub error: String,
-    /// 服务端实际生效的登录身份（NFRP 扩展，官方 frps 不回显）。
+    /// 服务端实际生效的登录身份（FrpX 扩展，官方 frps 不回显）。
     ///
     /// OIDC 下服务端以验签后的 `sub` 覆盖 `Login.user`（`resolve_login_identity`），
     /// token 模式下也可能是 `httpPlugins` 改写后的 `user`。客户端配置的
@@ -226,19 +226,19 @@ pub struct LoginResp {
     /// 注意要区分 `None`（官方 frps）与 `Some("")`（OIDC 空 `sub`）：后者
     /// 是**已经验证过的空身份**，客户端不能再用自报的 `user` 补前缀。
     ///
-    /// Round 28 NS+OC：官方 frpc **不认**这个 NFRP 扩展字段（Go
+    /// Round 28 NS+OC：官方 frpc **不认**这个 FrpX 扩展字段（Go
     /// `encoding/json` 忽略未知字段），线上名只按它自己配置的顶层 `user`
-    /// 拼（常为空 ⇒ 无前缀，如 `echo`）。所以 NFRP 服务端不能靠回显给官方
+    /// 拼（常为空 ⇒ 无前缀，如 `echo`）。所以 FrpX 服务端不能靠回显给官方
     /// 客户端强加 `{sub}.` 前缀，必须原样接受它发来的线上名，回包也原样
     /// 回显；否则官方客户端会 `StartProxy("subject.echo")` 找不到本地 `echo`
     /// （详见 `server/src/pool.rs` 的 `ClientState::wire_user`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// 服务端**确认**启用的 FrpX 私有能力（见 [`NfrpCaps`]）。
+    /// 服务端**确认**启用的 FrpX 私有能力（见 [`FrpxCaps`]）。
     ///
     /// 只有这里出现了的能力才算协商成功。官方 frps 不会回这个字段。
-    #[serde(rename = "_nfrp", default, skip_serializing_if = "Option::is_none")]
-    pub nfrp: Option<NfrpCaps>,
+    #[serde(rename = "_frpx", default, skip_serializing_if = "Option::is_none")]
+    pub frpx: Option<FrpxCaps>,
     /// NLink v1 的协商结果（见 [`crate::nlink::LoginAck`]）。
     ///
     /// 编译期关掉 `nlink` feature 时这个字段**不存在**，报文与 0.6.x
@@ -352,7 +352,7 @@ pub struct NewProxy {
 pub struct NewProxyResp {
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub proxy_name: String,
-    /// 对应 `NewProxy.request_id` 的回显（可选，NFRP 扩展）。
+    /// 对应 `NewProxy.request_id` 的回显（可选，FrpX 扩展）。
     ///
     /// 旧服务端 / 官方 frps 不回显时为空，客户端按回显名或发送顺序结算。
     #[serde(default, skip_serializing_if = "is_empty_str")]
@@ -502,10 +502,10 @@ pub struct NatHoleClient {
     pub mapped_addrs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assisted_addrs: Vec<String>,
-    /// 发起这次打洞的 visitor 的真实来源地址（NFRP 扩展）。
+    /// 发起这次打洞的 visitor 的真实来源地址（FrpX 扩展）。
     ///
     /// 官方 frps / frpc 的 JSON 解码会忽略未知字段，所以对官方互通零影响；
-    /// NFRP 服务端把 visitor 控制连接的 peer 填进来，provider 才能在 P2P 直连
+    /// FrpX 服务端把 visitor 控制连接的 peer 填进来，provider 才能在 P2P 直连
     /// 上写出与中继路径一致的 PROXY 协议头 / 插件 XFF 来源地址。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub src_addr: String,
@@ -572,7 +572,7 @@ pub struct NatHoleResp {
     pub detect_behavior: NatHoleDetectBehavior,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub error: String,
-    /// 同 [`NatHoleClient::src_addr`]：NFRP 服务端在发给 provider 的响应里带上
+    /// 同 [`NatHoleClient::src_addr`]：FrpX 服务端在发给 provider 的响应里带上
     /// visitor 的 peer，供官方 NatHole provider 写 PROXY 头 / 插件 XFF。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub src_addr: String,
@@ -613,7 +613,7 @@ pub struct NatHoleReport {
 // 想让**面板**直接下发，就必须有这条消息。
 //
 // 安全边界很清楚：服务端只会在客户端于 `Login` 里声明了 `server_cmd`
-// 能力时才发它（见 [`NfrpCaps`]），官方 frpc 永远不会收到。
+// 能力时才发它（见 [`FrpxCaps`]），官方 frpc 永远不会收到。
 
 /// 面板下发的管理命令：新增一条代理。
 pub const CMD_ADD_PROXY: &str = "add_proxy";
@@ -1345,7 +1345,7 @@ fn take_udp_addr(body: &[u8], i: &mut usize) -> Result<UdpAddr, crate::error::Er
     // 与官方 `readBinaryUDPAddr` 的校验对齐：
     // * IPv4 不允许带 zone（`IPv4 zone is forbidden`）；
     // * zone 必须是合法 UTF-8，不能像旧实现那样 `from_utf8_lossy` 静默替换。
-    //   否则 NFRP 会接受官方解码器必拒的报文，并在回程重编码时表现分叉。
+    //   否则 FrpX 会接受官方解码器必拒的报文，并在回程重编码时表现分叉。
     if family == 4 && zone_len != 0 {
         return Err(Error::Protocol("IPv4 不允许带 zone".into()));
     }
@@ -1367,7 +1367,7 @@ fn take_udp_addr(body: &[u8], i: &mut usize) -> Result<UdpAddr, crate::error::Er
         std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
     };
     Ok(UdpAddr {
-        // 老 NFRP 对端可能发来 family 6 的 mapped 地址；这里也收敛到 V4，
+        // 老 FrpX 对端可能发来 family 6 的 mapped 地址；这里也收敛到 V4，
         // 后续 `key()` / `to_socket()` / 再编码的视角一致。
         ip: canonicalize_udp_ip(ip).to_string(),
         port,
@@ -1773,14 +1773,14 @@ mod tests {
         assert!(encode_udp_binary_with_headroom(&bad, 9).is_err());
     }
 
-    /// Round 12：`_nfrp.udp_large` 只在 true 时序列化；老版 JSON 按 false 解析。
+    /// Round 12：`_frpx.udp_large` 只在 true 时序列化；老版 JSON 按 false 解析。
     #[test]
-    fn nfrp_caps_udp_large_只在开启时序列化() {
-        let off = NfrpCaps::default();
-        assert!(!off.any(), "全关时不应把 _nfrp 写进报文");
+    fn frpx_caps_udp_large_只在开启时序列化() {
+        let off = FrpxCaps::default();
+        assert!(!off.any(), "全关时不应把 _frpx 写进报文");
         assert_eq!(serde_json::to_string(&off).unwrap(), "{}");
 
-        let on = NfrpCaps {
+        let on = FrpxCaps {
             udp_large: true,
             ..Default::default()
         };
@@ -1789,13 +1789,13 @@ mod tests {
         assert_eq!(json["udp_large"], serde_json::json!(true));
         assert!(json.get("udp_binary").is_none(), "false 字段应被省略");
 
-        let back: NfrpCaps = serde_json::from_str(r#"{"udp_large":true}"#).unwrap();
+        let back: FrpxCaps = serde_json::from_str(r#"{"udp_large":true}"#).unwrap();
         assert!(back.udp_large);
         // 老版 FrpX 的 Login/LoginResp 没有这个键 ⇒ 默认 false。
-        let old: NfrpCaps = serde_json::from_str(r#"{"udp_binary":true}"#).unwrap();
+        let old: FrpxCaps = serde_json::from_str(r#"{"udp_binary":true}"#).unwrap();
         assert!(old.udp_binary && !old.udp_large);
         // 前向兼容：未知键忽略（和 Go encoding/json 一样）。
-        let extra: NfrpCaps = serde_json::from_str(r#"{"udp_large":true,"future":1}"#).unwrap();
+        let extra: FrpxCaps = serde_json::from_str(r#"{"udp_large":true,"future":1}"#).unwrap();
         assert!(extra.udp_large);
     }
 
@@ -2533,28 +2533,28 @@ mod tests {
         assert!(decoded.request_id.is_empty());
 
         let np = NewProxy {
-            request_id: "nfrp-7".into(),
+            request_id: "frpx-7".into(),
             ..np
         };
         let json = serde_json::to_string(&np).unwrap();
-        assert!(json.contains("\"request_id\":\"nfrp-7\""));
+        assert!(json.contains("\"request_id\":\"frpx-7\""));
         assert_eq!(
             serde_json::from_str::<NewProxy>(&json).unwrap().request_id,
-            "nfrp-7"
+            "frpx-7"
         );
 
         let resp = NewProxyResp {
             proxy_name: "alice.x".into(),
-            request_id: "nfrp-7".into(),
+            request_id: "frpx-7".into(),
             ..Default::default()
         };
         let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains("\"request_id\":\"nfrp-7\""));
+        assert!(json.contains("\"request_id\":\"frpx-7\""));
         assert_eq!(
             serde_json::from_str::<NewProxyResp>(&json)
                 .unwrap()
                 .request_id,
-            "nfrp-7"
+            "frpx-7"
         );
         let decoded: NewProxyResp = serde_json::from_str(r#"{"proxy_name":"alice.x"}"#).unwrap();
         assert!(decoded.request_id.is_empty());

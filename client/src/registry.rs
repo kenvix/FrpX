@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use nfrp_common::{config::ProxyConfig, throttle::SharedLimiter};
+use frpx_common::{config::ProxyConfig, throttle::SharedLimiter};
 
 /// 一条代理的**来源**。
 ///
@@ -174,7 +174,7 @@ impl ProxyTable {
         {
             return alias;
         }
-        nfrp_common::util::add_user_prefix(wire_user, name)
+        frpx_common::util::add_user_prefix(wire_user, name)
     }
 
     /// 按服务端确认的插件改写别名反查本地代理名。
@@ -188,13 +188,13 @@ impl ProxyTable {
     /// 调用方自行决定是否过滤。别名本身只在收到新的 `NewProxyResp` 或重新
     /// 插入同名条目时更新 / 清除。
     pub fn local_name_for_wire_alias(&self, wire_user: &str, wire_name: &str) -> Option<String> {
-        let wanted = nfrp_common::util::strip_user_prefix(wire_user, wire_name);
+        let wanted = frpx_common::util::strip_user_prefix(wire_user, wire_name);
         self.wire_aliases
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find_map(|(name, alias)| {
-                (nfrp_common::util::strip_user_prefix(wire_user, alias) == wanted)
+                (frpx_common::util::strip_user_prefix(wire_user, alias) == wanted)
                     .then(|| name.clone())
             })
     }
@@ -214,7 +214,7 @@ impl ProxyTable {
                 return Some((name, p));
             }
         }
-        let raw = nfrp_common::util::strip_user_prefix(wire_user, wire_name);
+        let raw = frpx_common::util::strip_user_prefix(wire_user, wire_name);
         self.get(raw).map(|p| (raw.to_string(), p))
     }
 
@@ -356,7 +356,7 @@ impl ProxyTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::config::ProxyConfig;
+    use frpx_common::config::ProxyConfig;
 
     fn p(name: &str) -> ProxyConfig {
         ProxyConfig {

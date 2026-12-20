@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// 工作区里真实构建出来的客户端二进制（Cargo 保证 build 先于测试）。
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 fn unique_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -24,7 +24,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-boot-retry-{tag}-{}-{nanos}",
+        "frpx-boot-retry-{tag}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -62,7 +62,7 @@ fn spawn_frpc(config: &Path) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("启动 nfrp-client")
+        .expect("启动 frpx-client")
 }
 
 fn output_text(child: Child) -> String {
@@ -129,7 +129,7 @@ fn 服务端明确拒绝登录时按_login_fail_exit_快速退出() {
         socket.read_exact(&mut head).expect("读取 Login 帧头");
         assert_eq!(
             head[0],
-            nfrp_common::frp::v1::TYPE_LOGIN,
+            frpx_common::frp::v1::TYPE_LOGIN,
             "首帧必须是明文 Login（tls 已关）：head={head:02x?}"
         );
         let len = i64::from_be_bytes(head[1..9].try_into().unwrap());
@@ -146,8 +146,8 @@ fn 服务端明确拒绝登录时按_login_fail_exit_快速退出() {
             "error": "token 不正确",
         })
         .to_string();
-        let frame = nfrp_common::frp::v1::encode_msg(
-            nfrp_common::frp::v1::TYPE_LOGIN_RESP,
+        let frame = frpx_common::frp::v1::encode_msg(
+            frpx_common::frp::v1::TYPE_LOGIN_RESP,
             resp.as_bytes(),
         );
         socket.write_all(&frame).expect("写 LoginResp");

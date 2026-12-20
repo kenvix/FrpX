@@ -1,6 +1,6 @@
 {
-  "comment": "上游差分台的白名单。每一条都必须写明「为什么不改」，没有理由就让它红着。nfrp_extensions 是 NFRp 主动多出来的选项（官方没有），不算差异但必须登记。client 的 --user/--client-id/--dns-server/--log-file/--log-max-days/--disable-log-color/--tls-enable/--tls-server-name 是官方 frpc 只注册在 single-proxy 子命令上的公共 flags（RegisterClientCommonConfigFlags）；NFRp 把它们也暴露为 root 全局 flag，供普通 `-c` 启动与 single-proxy 共用。",
-  "nfrp_extensions": {
+  "comment": "上游差分台的白名单。每一条都必须写明「为什么不改」，没有理由就让它红着。frpx_extensions 是 FrpX 主动多出来的选项（官方没有），不算差异但必须登记。client 的 --user/--client-id/--dns-server/--log-file/--log-max-days/--disable-log-color/--tls-enable/--tls-server-name 是官方 frpc 只注册在 single-proxy 子命令上的公共 flags（RegisterClientCommonConfigFlags）；FrpX 把它们也暴露为 root 全局 flag，供普通 `-c` 启动与 single-proxy 共用。",
+  "frpx_extensions": {
     "server": [
       "--check",
       "--frp-version",
@@ -32,16 +32,16 @@
     "cli": {},
     "config": {
       "client-port-out-of-range": "官方 verify 不校验 remotePort 上界（70000 也能通过，直到运行时才失败）；本项目在 verify 就拒绝。属于提前失败，合法配置行为不变。",
-      "neg-remote-tcp": "官方 remotePort 是 int，verify 接受负数（-1 在运行时才失败）；NFRp 用 u16 在解析阶段就拒绝。属于提前失败（与 client-port-out-of-range 同一口径），合法配置不受影响。",
-      "over-remote-tcp": "同 client-port-out-of-range：官方 verify 不校验 remotePort 上界（65536 也过），NFRp 在 verify 拒绝。属于提前失败。",
-      "gate-vnet-plugin-no-gate-no-address": "NFRp 主动收紧的 VirtualNet 预检：代理挂了 virtual_net 插件，但既没开 featureGates.VirtualNet 也没有 virtualNet.address/autoAssign（无原生 VirtualNet 运行时）→ verify 直接拒绝，避免官方那种 verify 绿灯、运行时插件静默空转。官方 v0.72.1 的 validateFeatureGates 只在 virtualNet.address 非空时查门控，所以该形状官方 accept。属于有意差异（common/src/config/tests.rs 有测试锁定）。",
-      "gate-vnet-plugin-true-no-address": "同 gate-vnet-plugin-no-gate-no-address：即便开了 featureGates.VirtualNet，只要没有 virtualNet.address/autoAssign，代理的 virtual_net 插件仍没有运行时可用，NFRp verify 拒绝；官方 verify 接受并在运行时由 pluginCtx.VnetController==nil 静默 return。属于有意差异。",
-      "gate-vnet-visitor-only-no-gate": "同 gate-vnet-plugin-no-gate-no-address，只是把插件挂在 [[visitors]] 上：缺 featureGates.VirtualNet 与 virtualNet.address/autoAssign 时 NFRp 预检拒绝，官方 verify 接受（运行时 visitor 插件同样静默空转）。属于有意差异。",
-      "official-client-full-example": "官方 v0.72.1 的 frpc_full_example.toml 里 vnet-server/vnet-visitor 使用了 virtual_net 插件，但 featureGates.VirtualNet 与 virtualNet.address 两行都是注释掉的：官方 verify 接受、启动后插件因没有 VnetController 静默 no-op。NFRp 的 VirtualNet 预检要求补齐门控+address（或去掉插件），所以 verify 拒绝该示例。属于有意差异（common/src/config/tests.rs 的 virtual_net_插件缺虚拟网运行时在预检阶段被拒 同时锁定单条与完整示例；补上门控+address 的等价配置可正常通过）。",
-      "gate-vnet-address-zero": "virtualNet.serverPort 是 NFRp 私有扩展（官方 v0.72.1 VirtualNetConfig 只有 address），官方 verify 报 unknown field；NFRp 认识并接受，serverPort=0 按默认 7003 处理（testdata / config tests 锁定）。属于有意差异。",
-      "gate-vnet-autoassign": "virtualNet.autoAssign 是 NFRp 私有扩展（官方只有 address），官方 verify 报 unknown field；NFRp 认识并接受。属于有意差异。",
-      "gate-vnet-autoassign-no-gate": "同 gate-vnet-autoassign：官方把 autoAssign 当 unknown field 拒绝（unknown-field），NFRp 认识该扩展、因未开 featureGates.VirtualNet 报门控错误（other）；两边都拒绝，仅原因/分类不同。属于有意差异。",
-      "srv-web-wildcard-no-creds": "NFRp 安全加固：webServer 绑 0.0.0.0 且未配完整 dashboard 凭据（或 allow_insecure_dashboard）时拒绝启动；官方 frps verify 只查语法并接受。该探针已与 metrics/web 同端口检查拆开；同端口的 srv-metrics-web-wildcard-loopback 在补上完整凭据后两边都应接受（Windows 上 0.0.0.0 与 127.0.0.1 同端口允许共存）。属于有意差异。"
+      "neg-remote-tcp": "官方 remotePort 是 int，verify 接受负数（-1 在运行时才失败）；FrpX 用 u16 在解析阶段就拒绝。属于提前失败（与 client-port-out-of-range 同一口径），合法配置不受影响。",
+      "over-remote-tcp": "同 client-port-out-of-range：官方 verify 不校验 remotePort 上界（65536 也过），FrpX 在 verify 拒绝。属于提前失败。",
+      "gate-vnet-plugin-no-gate-no-address": "FrpX 主动收紧的 VirtualNet 预检：代理挂了 virtual_net 插件，但既没开 featureGates.VirtualNet 也没有 virtualNet.address/autoAssign（无原生 VirtualNet 运行时）→ verify 直接拒绝，避免官方那种 verify 绿灯、运行时插件静默空转。官方 v0.72.1 的 validateFeatureGates 只在 virtualNet.address 非空时查门控，所以该形状官方 accept。属于有意差异（common/src/config/tests.rs 有测试锁定）。",
+      "gate-vnet-plugin-true-no-address": "同 gate-vnet-plugin-no-gate-no-address：即便开了 featureGates.VirtualNet，只要没有 virtualNet.address/autoAssign，代理的 virtual_net 插件仍没有运行时可用，FrpX verify 拒绝；官方 verify 接受并在运行时由 pluginCtx.VnetController==nil 静默 return。属于有意差异。",
+      "gate-vnet-visitor-only-no-gate": "同 gate-vnet-plugin-no-gate-no-address，只是把插件挂在 [[visitors]] 上：缺 featureGates.VirtualNet 与 virtualNet.address/autoAssign 时 FrpX 预检拒绝，官方 verify 接受（运行时 visitor 插件同样静默空转）。属于有意差异。",
+      "official-client-full-example": "官方 v0.72.1 的 frpc_full_example.toml 里 vnet-server/vnet-visitor 使用了 virtual_net 插件，但 featureGates.VirtualNet 与 virtualNet.address 两行都是注释掉的：官方 verify 接受、启动后插件因没有 VnetController 静默 no-op。FrpX 的 VirtualNet 预检要求补齐门控+address（或去掉插件），所以 verify 拒绝该示例。属于有意差异（common/src/config/tests.rs 的 virtual_net_插件缺虚拟网运行时在预检阶段被拒 同时锁定单条与完整示例；补上门控+address 的等价配置可正常通过）。",
+      "gate-vnet-address-zero": "virtualNet.serverPort 是 FrpX 私有扩展（官方 v0.72.1 VirtualNetConfig 只有 address），官方 verify 报 unknown field；FrpX 认识并接受，serverPort=0 按默认 7003 处理（testdata / config tests 锁定）。属于有意差异。",
+      "gate-vnet-autoassign": "virtualNet.autoAssign 是 FrpX 私有扩展（官方只有 address），官方 verify 报 unknown field；FrpX 认识并接受。属于有意差异。",
+      "gate-vnet-autoassign-no-gate": "同 gate-vnet-autoassign：官方把 autoAssign 当 unknown field 拒绝（unknown-field），FrpX 认识该扩展、因未开 featureGates.VirtualNet 报门控错误（other）；两边都拒绝，仅原因/分类不同。属于有意差异。",
+      "srv-web-wildcard-no-creds": "FrpX 安全加固：webServer 绑 0.0.0.0 且未配完整 dashboard 凭据（或 allow_insecure_dashboard）时拒绝启动；官方 frps verify 只查语法并接受。该探针已与 metrics/web 同端口检查拆开；同端口的 srv-metrics-web-wildcard-loopback 在补上完整凭据后两边都应接受（Windows 上 0.0.0.0 与 127.0.0.1 同端口允许共存）。属于有意差异。"
     }
   }
 }

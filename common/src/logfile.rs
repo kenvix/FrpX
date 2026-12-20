@@ -383,7 +383,7 @@ mod tests {
     /// 临时目录（不依赖外部 crate）。
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "nfrp-logfile-{tag}-{}-{}",
+            "frpx-logfile-{tag}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

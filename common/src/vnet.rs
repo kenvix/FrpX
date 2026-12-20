@@ -920,12 +920,12 @@ mod tun_linux;
 #[cfg(target_os = "linux")]
 pub use tun_linux::{open_tun, Tun};
 
-/// Linux 内核 TUN 命名模板：%d 由内核展开成最小可用序号（`nfrp0`、`nfrp1`…）。
+/// Linux 内核 TUN 命名模板：%d 由内核展开成最小可用序号（`frpx0`、`frpx1`…）。
 ///
-/// **Windows 的 Wintun 不展开 %d**：名字只是适配器显示名，原样写 `nfrp%d`
+/// **Windows 的 Wintun 不展开 %d**：名字只是适配器显示名，原样写 `frpx%d`
 /// 会让同一台机器上的多个 VNet 客户端撞进同一个适配器。Windows 侧请用
 /// [`platform_tun_name`]（每次都生成唯一名字），不要直接把这个模板传给它。
-pub const TUN_NAME_TEMPLATE: &str = "nfrp%d";
+pub const TUN_NAME_TEMPLATE: &str = "frpx%d";
 
 /// Wintun 适配器显示名的最大字符数（`MAX_ADAPTER_NAME - 1`，留给结尾 NUL）。
 pub const WINTUN_ADAPTER_NAME_MAX_CHARS: usize = 127;
@@ -935,7 +935,7 @@ pub const WINTUN_ADAPTER_NAME_MAX_CHARS: usize = 127;
 /// * 非空，UTF-16 长度不超过 [`WINTUN_ADAPTER_NAME_MAX_CHARS`]；
 /// * 不含控制字符；
 /// * 不含 %：Windows 不会展开 Linux 的 %d 模板，原样带 % 的名字说明
-///   调用方把 Linux 的 `nfrp%d` 直接传过来了（多实例会撞名），这里直接拒绝。
+///   调用方把 Linux 的 `frpx%d` 直接传过来了（多实例会撞名），这里直接拒绝。
 ///
 /// 允许空格等普通显示字符（Wintun 的名字是"网络连接"里的显示名，和 Linux
 /// 接口名不同）。
@@ -960,7 +960,7 @@ pub fn validate_wintun_adapter_name(name: &str) -> anyhow::Result<()> {
 
 /// 由进程号、进程内序号和随机串拼出一个唯一的 Wintun 适配器名。
 ///
-/// 形如 `nfrp-1234-0-9f8e7d6c5b4a`。随机串只保留 ASCII 字母数字并截到 12 个
+/// 形如 `frpx-1234-0-9f8e7d6c5b4a`。随机串只保留 ASCII 字母数字并截到 12 个
 /// 字符；无论随机串多长，结果都不会超过 Wintun 的 127 字符上限。`sequence`
 /// 让同一进程内反复建卡也必然不同，`pid` 便于运维在"网络连接"里定位进程，
 /// 随机串防止 PID 复用/旧适配器残留时撞名。
@@ -971,9 +971,9 @@ pub fn wintun_adapter_name(pid: u32, sequence: u64, random: &str) -> String {
         .take(12)
         .collect();
     let mut name = if random.is_empty() {
-        format!("nfrp-{pid}-{sequence}")
+        format!("frpx-{pid}-{sequence}")
     } else {
-        format!("nfrp-{pid}-{sequence}-{random}")
+        format!("frpx-{pid}-{sequence}-{random}")
     };
     // 结果只含 ASCII：按字节截断不会切坏 UTF-8。
     name.truncate(WINTUN_ADAPTER_NAME_MAX_CHARS);
@@ -982,9 +982,9 @@ pub fn wintun_adapter_name(pid: u32, sequence: u64, random: &str) -> String {
 
 /// 进程内每调用一次都唯一的 Wintun 适配器名（Windows 客户端建卡用）。
 ///
-/// 旧实现把 Linux 模板 `nfrp%d` 原样传给 Wintun，所有实例都叫字面量
-/// `nfrp%d`。`WintunCreateAdapter` 对已存在的同名适配器会打开/复用同一条
-/// 隧道（或直接失败），多个客户端就抢同一块网卡。这里改成 `nfrp-<pid>-
+/// 旧实现把 Linux 模板 `frpx%d` 原样传给 Wintun，所有实例都叫字面量
+/// `frpx%d`。`WintunCreateAdapter` 对已存在的同名适配器会打开/复用同一条
+/// 隧道（或直接失败），多个客户端就抢同一块网卡。这里改成 `frpx-<pid>-
 /// <序号>-<随机>`：同进程多实例、不同进程、PID 复用都各不相同。
 pub fn new_wintun_adapter_name() -> String {
     use portable_atomic::{AtomicU64, Ordering};
@@ -993,7 +993,7 @@ pub fn new_wintun_adapter_name() -> String {
     wintun_adapter_name(std::process::id(), sequence, &crate::util::new_run_id())
 }
 
-/// 当前平台的 TUN 名称：Linux 保留内核模板 `nfrp%d`；Windows 用
+/// 当前平台的 TUN 名称：Linux 保留内核模板 `frpx%d`；Windows 用
 /// [`new_wintun_adapter_name`] 生成唯一的 Wintun 适配器显示名。
 pub fn platform_tun_name() -> String {
     #[cfg(target_os = "windows")]
@@ -1318,7 +1318,7 @@ mod tests {
     /// 微基准（默认忽略）：对比批量拆帧的旧 `take_frame` 与新 `FrameCursor`。
     ///
     /// 运行：
-    /// `cargo test -p nfrp-common --release --lib 微基准_批量拆帧 -- --ignored --nocapture`
+    /// `cargo test -p frpx-common --release --lib 微基准_批量拆帧 -- --ignored --nocapture`
     #[test]
     #[ignore = "perf microbench：需 --release --ignored --nocapture"]
     fn 微基准_批量拆帧_游标与_take_frame() {
@@ -2036,7 +2036,7 @@ mod tests {
     }
 
     /// 官方 v0.72.1 的 `virtualNet` 只有 `address`（没有 `serverPort`）：
-    /// 客户端必须能落到默认端口，不能因为缺 NFRP 私有字段而拒绝启动。
+    /// 客户端必须能落到默认端口，不能因为缺 FrpX 私有字段而拒绝启动。
     #[test]
     fn 官方_address_only_配置落到默认端口() {
         let c = VirtualNetConfig {
@@ -2088,7 +2088,7 @@ mod tests {
 
     /// 官方 v0.72.1 接受 `virtualNet.address = "fd00::2/64"`：verify 只检查
     /// feature gate + address 非空，controller 用 `ipv6.ParseHeader` 路由，
-    /// Linux TUN 用 `net.ParseCIDR` 配地址与路由。NFRP 的校验必须同样放行。
+    /// Linux TUN 用 `net.ParseCIDR` 配地址与路由。FrpX 的校验必须同样放行。
     #[test]
     fn 官方_ipv6_address_only_配置通过校验() {
         let c = VirtualNetConfig {
@@ -2102,7 +2102,7 @@ mod tests {
         );
         assert_eq!(c.effective_server_port(), DEFAULT_VNET_SERVER_PORT);
 
-        // 不带前缀的 IPv6 也接受（NFRP 历史上允许 `100.64.0.2` 这种写法）。
+        // 不带前缀的 IPv6 也接受（FrpX 历史上允许 `100.64.0.2` 这种写法）。
         let bare = VirtualNetConfig {
             address: "fd00::2".into(),
             ..Default::default()
@@ -2251,7 +2251,7 @@ mod tests {
     fn 网关能正确回_ping() {
         let me = Ipv4Addr::new(100, 64, 0, 2);
         let gw = Ipv4Addr::new(100, 64, 0, 1);
-        let req = echo_request(me, gw, b"hello-nfrp!"); // 载荷为奇数长
+        let req = echo_request(me, gw, b"hello-frpx!"); // 载荷为奇数长
 
         assert!(is_icmp_echo_request(&req));
         let rep = icmp_echo_reply(&req).expect("网关应当应答发往自己的 echo request");
@@ -2491,17 +2491,17 @@ mod tests {
         let a = wintun_adapter_name(4242, 0, "abcdef0123456789");
         let b = wintun_adapter_name(4242, 1, "abcdef0123456789");
         let c = wintun_adapter_name(4243, 0, "abcdef0123456789");
-        assert_eq!(a, "nfrp-4242-0-abcdef012345");
+        assert_eq!(a, "frpx-4242-0-abcdef012345");
         assert_ne!(a, b, "同 pid 不同序号必须不同");
         assert_ne!(a, c, "同序号不同 pid 必须不同");
         assert!(!a.contains('%'), "不能带 Linux 的 %d 模板字符");
         assert!(validate_wintun_adapter_name(&a).is_ok());
 
         // 随机串里的非法字符被过滤；空随机串仍靠 pid+序号唯一。
-        assert_eq!(wintun_adapter_name(7, 9, "!!\n/\\"), "nfrp-7-9");
+        assert_eq!(wintun_adapter_name(7, 9, "!!\n/\\"), "frpx-7-9");
         assert_eq!(
             wintun_adapter_name(7, 9, "ab-cd_ef 12 34 56 78"),
-            "nfrp-7-9-abcdef123456"
+            "frpx-7-9-abcdef123456"
         );
         // 再长的随机串也不会超过 Wintun 的 127 字符上限。
         let long = wintun_adapter_name(u32::MAX, u64::MAX, &"a".repeat(500));
@@ -2511,10 +2511,10 @@ mod tests {
 
     #[test]
     fn windows_wintun_名字校验() {
-        assert!(validate_wintun_adapter_name("NFRP-TEST-1").is_ok());
+        assert!(validate_wintun_adapter_name("FrpX-TEST-1").is_ok());
         assert!(validate_wintun_adapter_name("").is_err());
         assert!(
-            validate_wintun_adapter_name("nfrp%d").is_err(),
+            validate_wintun_adapter_name("frpx%d").is_err(),
             "Windows 不展开 %d，必须挡在创建适配器之前"
         );
         assert!(validate_wintun_adapter_name(&"a".repeat(127)).is_ok());
@@ -2527,9 +2527,9 @@ mod tests {
         let name = platform_tun_name();
         #[cfg(target_os = "windows")]
         {
-            assert_ne!(name, TUN_NAME_TEMPLATE, "Windows 不能用字面量 nfrp%d");
+            assert_ne!(name, TUN_NAME_TEMPLATE, "Windows 不能用字面量 frpx%d");
             assert!(
-                name.starts_with(&format!("nfrp-{}-", std::process::id())),
+                name.starts_with(&format!("frpx-{}-", std::process::id())),
                 "{name}"
             );
             assert!(validate_wintun_adapter_name(&name).is_ok());
@@ -2538,7 +2538,7 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         {
             assert_eq!(name, TUN_NAME_TEMPLATE);
-            assert_eq!(name, "nfrp%d", "Linux 必须保留内核 %d 模板");
+            assert_eq!(name, "frpx%d", "Linux 必须保留内核 %d 模板");
         }
     }
 }

@@ -5,11 +5,11 @@
 //! 本模块按职责拆分：`protocol`（线协议）、`ports`（端口白名单）、
 //! `server` / `client` / `proxy`（三类配置结构）、`defaults`（serde 默认值）、
 //! `parse`（解析入口与 frp 兼容）、`validate`（配置校验）。
-//! 所有公开项都在本文件用 `pub use` 原样导出，`nfrp_common::config::Xxx` 路径不变。
+//! 所有公开项都在本文件用 `pub use` 原样导出，`frpx_common::config::Xxx` 路径不变。
 //!
 //! 职责：模块入口，声明子模块并原样 re-export 全部公开项与公开解析入口。
 //! 并发/所有权契约：本文件不含逻辑，无锁、无共享可变状态；配置解析得到的所有权归调用方。
-//! 不变量：`nfrp_common::config::Xxx` 的公开路径不得变化；serde 默认值只由 `defaults` 定义。
+//! 不变量：`frpx_common::config::Xxx` 的公开路径不得变化；serde 默认值只由 `defaults` 定义。
 
 mod client;
 mod defaults;

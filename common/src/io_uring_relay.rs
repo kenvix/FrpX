@@ -29,10 +29,10 @@
 //!
 //! # 开关
 //!
-//! 1. 编译期：`nfrp-common` 的 Cargo feature `io-uring`（Linux 专属依赖，默认关）。
-//!    `cargo build --features nfrp-common/io-uring`。未开 feature 时本模块只有
+//! 1. 编译期：`frpx-common` 的 Cargo feature `io-uring`（Linux 专属依赖，默认关）。
+//!    `cargo build --features frpx-common/io-uring`。未开 feature 时本模块只有
 //!    开关解析/计数等纯逻辑，默认路径完全不变。
-//! 2. 运行期：环境变量 `NFRP_IO_URING`：
+//! 2. 运行期：环境变量 `FRPX_IO_URING`：
 //!    * 未设置 / `0` / `off` / `false` / `epoll`：始终走原 epoll 路径；
 //!    * `1` / `on` / `true` / `auto`：两端是裸 `TcpStream` 时尝试 io_uring，
 //!      ring 的**安装阶段**失败（内核不支持、seccomp 拒绝、eventfd 注册失败）
@@ -46,7 +46,7 @@
 //!      失败都**不算** ring 安装失败：不论 `auto` 还是 `require`，都会在同一条
 //!      ring 内退回 READ/WRITE（SPLICE → 固定缓冲/普通 READ/WRITE；固定缓冲 →
 //!      普通 READ/WRITE）并继续使用 io_uring。
-//!    * `NFRP_IO_URING_SPLICE`：`relay_between` 的 SPLICE 开关。未设置或
+//!    * `FRPX_IO_URING_SPLICE`：`relay_between` 的 SPLICE 开关。未设置或
 //!      `0|off|...` 时保持原来的固定缓冲 READ/WRITE 路径；设为
 //!      `1|on|true|yes|auto|require|strict|force` 时优先尝试 SPLICE，不可用仍
 //!      自动退回 READ/WRITE。
@@ -55,7 +55,7 @@
 //! 实际需要 `IORING_REGISTER_EVENTFD`，约 ≥ 5.2），而容器/seccomp 常把
 //! `io_uring_setup` 禁用（EPERM/ENOSYS）。WSL1 的 4.4 内核就是典型的不支持环境。
 //!
-//! # 零拷贝 SPLICE 路径（可选：`splice = true` 或 `NFRP_IO_URING_SPLICE=1`）
+//! # 零拷贝 SPLICE 路径（可选：`splice = true` 或 `FRPX_IO_URING_SPLICE=1`）
 //!
 //! `splice(2)` 要求一端是管道，因此方向 `dir` 的数据流是
 //! `源 socket -> pipe -> 目标 socket`：
@@ -164,7 +164,7 @@
 //!   异步执行，是否更快取决于内核与负载；可用 `io_uring_relay_bench` 的
 //!   `uring-splice` 与 `uring-fixed` 对照。
 //! * 只对**两端都是裸 TCP**且前缀已消费的连接生效；默认的 TLS+yamux 模式仍是
-//!   epoll。`NFRP_IO_URING` 未设置时行为与改动前完全一致。
+//!   epoll。`FRPX_IO_URING` 未设置时行为与改动前完全一致。
 
 use portable_atomic::{AtomicU64, Ordering};
 
@@ -176,7 +176,7 @@ pub const fn io_uring_compiled() -> bool {
     cfg!(all(target_os = "linux", feature = "io-uring"))
 }
 
-/// `NFRP_IO_URING` 的运行期语义。
+/// `FRPX_IO_URING` 的运行期语义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoUringMode {
     /// 不尝试 io_uring，完全走原 epoll 路径（未设置环境变量时的默认值）。
@@ -193,7 +193,7 @@ pub enum IoUringMode {
 }
 
 impl IoUringMode {
-    /// 解析 `NFRP_IO_URING` 的取值（大小写不敏感，忽略首尾空白）。
+    /// 解析 `FRPX_IO_URING` 的取值（大小写不敏感，忽略首尾空白）。
     ///
     /// 未知值一律按 [`IoUringMode::Off`] 处理：拼错开关时宁可保留原路径，
     /// 也不要悄悄改变生产数据面行为。
@@ -205,12 +205,12 @@ impl IoUringMode {
         }
     }
 
-    /// 读取当前进程的 `NFRP_IO_URING`；未设置/非法值均为 [`IoUringMode::Off`]。
+    /// 读取当前进程的 `FRPX_IO_URING`；未设置/非法值均为 [`IoUringMode::Off`]。
     ///
     /// 每次调用都读环境变量（不缓存）：单个连接一次 `getenv` 的开销可以忽略，
     /// 同时方便测试/压测脚本在同一进程里切换。
     pub fn from_env() -> Self {
-        match std::env::var("NFRP_IO_URING") {
+        match std::env::var("FRPX_IO_URING") {
             Ok(value) => Self::parse(&value),
             Err(_) => Self::Off,
         }
@@ -227,7 +227,7 @@ impl IoUringMode {
 
 /// 是否允许 `relay_between` 尝试 `IORING_OP_SPLICE` 零拷贝路径。
 ///
-/// 读取 `NFRP_IO_URING_SPLICE`：未设置时返回 `false`（保持原来的固定缓冲
+/// 读取 `FRPX_IO_URING_SPLICE`：未设置时返回 `false`（保持原来的固定缓冲
 /// READ/WRITE 行为）；`1` / `on` / `true` / `yes` / `auto` / `require` / `strict`
 /// / `force` 返回 `true`（优先尝试 SPLICE，探测失败自动退回 READ/WRITE）；其它值
 /// （含 `0` / `off` / `false` / `buffered`）返回 `false`。取值语义与
@@ -238,13 +238,13 @@ impl IoUringMode {
 /// 该开关只在 `relay_between` 内部使用；任何情况下 SPLICE 不可用都会在同一 ring
 /// 内退回 READ/WRITE，不会导致 `auto` 回退 epoll 或 `require` 报错。
 pub fn splice_enabled_from_env() -> bool {
-    match std::env::var("NFRP_IO_URING_SPLICE") {
+    match std::env::var("FRPX_IO_URING_SPLICE") {
         Ok(value) => parse_splice_enabled(&value),
         Err(_) => false,
     }
 }
 
-/// `NFRP_IO_URING_SPLICE` 的取值解析（复用 [`IoUringMode::parse`] 的 enabled
+/// `FRPX_IO_URING_SPLICE` 的取值解析（复用 [`IoUringMode::parse`] 的 enabled
 /// 集合：只有显式开启值才返回 `true`，未知值按关闭处理）。
 fn parse_splice_enabled(value: &str) -> bool {
     IoUringMode::parse(value).is_enabled()
@@ -530,7 +530,7 @@ mod imp {
     /// 会再套一层 `PrefixedStream`；和 `handle_conn` / TLS 首字节探测的层叠加后，
     /// 明文工作连接可能有 3 层连续前缀（`PrefixedStream<PrefixedStream<
     /// PrefixedStream<TcpStream>>>`）。只匹配 2 层会让 `raw_tcp_pair` 返回
-    /// `None`，io_uring 快路径静默退回 epoll（`NFRP_IO_URING=require` 也不会报错）。
+    /// `None`，io_uring 快路径静默退回 epoll（`FRPX_IO_URING=require` 也不会报错）。
     ///
     /// 任何其它类型（TLS、yamux、ProxyStream、ThrottledStream…）返回 `None`，
     /// 调用方回退 epoll。前缀还没消费完的 `PrefixedStream` 也返回 `None` ——
@@ -803,13 +803,13 @@ mod imp {
                         let fallback_no = SPLICE_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
                         if fallback_no == 1 {
                             tracing::warn!(
-                                target: "nfrp::io_uring",
+                                target: "frpx::io_uring",
                                 error = %err,
                                 "io_uring IORING_OP_SPLICE 不可用或初始化失败，已退回 READ_FIXED/WRITE_FIXED 路径"
                             );
                         } else {
                             tracing::debug!(
-                                target: "nfrp::io_uring",
+                                target: "frpx::io_uring",
                                 error = %err,
                                 "io_uring IORING_OP_SPLICE 不可用，继续以 READ/WRITE 运行"
                             );
@@ -853,7 +853,7 @@ mod imp {
                         // memlock 耗尽后每条新中继都会走到这里；只首条 warn，
                         // 其余降为 debug，避免大量连接时刷屏。
                         tracing::warn!(
-                            target: "nfrp::io_uring",
+                            target: "frpx::io_uring",
                             error = %err,
                             rlimit_memlock = ?memlock_limit(),
                             "io_uring register_buffers 失败，已退化为普通 READ/WRITE（不注册固定缓冲）；\
@@ -861,7 +861,7 @@ mod imp {
                         );
                     } else {
                         tracing::debug!(
-                            target: "nfrp::io_uring",
+                            target: "frpx::io_uring",
                             error = %err,
                             "io_uring register_buffers 失败，继续以普通 READ/WRITE 运行"
                         );
@@ -1726,7 +1726,7 @@ mod imp {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => {
                         tracing::debug!(
-                            target: "nfrp::io_uring",
+                            target: "frpx::io_uring",
                             error = %e,
                             "io_uring 放弃中继的清理等待失败，按 deadline 重试/超时"
                         );
@@ -1862,7 +1862,7 @@ mod imp {
             }
             self.stats.teardown_leaked_fds += leaked_fds;
             tracing::warn!(
-                target: "nfrp::io_uring",
+                target: "frpx::io_uring",
                 leaked_buffers = leaked,
                 leaked_fds,
                 buffer_size = self.config.buffer_size,
@@ -2107,21 +2107,21 @@ mod imp {
 
         static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-        /// 临时设置 NFRP_IO_URING，drop 时恢复（含 panic 时）。
+        /// 临时设置 FRPX_IO_URING，drop 时恢复（含 panic 时）。
         struct EnvGuard {
             old: Option<std::ffi::OsString>,
         }
 
         impl EnvGuard {
             fn set(value: &str) -> Self {
-                let old = std::env::var_os("NFRP_IO_URING");
-                std::env::set_var("NFRP_IO_URING", value);
+                let old = std::env::var_os("FRPX_IO_URING");
+                std::env::set_var("FRPX_IO_URING", value);
                 Self { old }
             }
 
             fn unset() -> Self {
-                let old = std::env::var_os("NFRP_IO_URING");
-                std::env::remove_var("NFRP_IO_URING");
+                let old = std::env::var_os("FRPX_IO_URING");
+                std::env::remove_var("FRPX_IO_URING");
                 Self { old }
             }
         }
@@ -2129,13 +2129,13 @@ mod imp {
         impl Drop for EnvGuard {
             fn drop(&mut self) {
                 match &self.old {
-                    Some(v) => std::env::set_var("NFRP_IO_URING", v),
-                    None => std::env::remove_var("NFRP_IO_URING"),
+                    Some(v) => std::env::set_var("FRPX_IO_URING", v),
+                    None => std::env::remove_var("FRPX_IO_URING"),
                 }
             }
         }
 
-        /// 临时设置 `NFRP_IO_URING_SPLICE`；drop 时恢复。调用方必须持有
+        /// 临时设置 `FRPX_IO_URING_SPLICE`；drop 时恢复。调用方必须持有
         /// `ENV_LOCK`（环境变量是进程级的）。
         struct SpliceEnvGuard {
             old: Option<std::ffi::OsString>,
@@ -2143,8 +2143,8 @@ mod imp {
 
         impl SpliceEnvGuard {
             fn set(value: &str) -> Self {
-                let old = std::env::var_os("NFRP_IO_URING_SPLICE");
-                std::env::set_var("NFRP_IO_URING_SPLICE", value);
+                let old = std::env::var_os("FRPX_IO_URING_SPLICE");
+                std::env::set_var("FRPX_IO_URING_SPLICE", value);
                 Self { old }
             }
         }
@@ -2152,8 +2152,8 @@ mod imp {
         impl Drop for SpliceEnvGuard {
             fn drop(&mut self) {
                 match &self.old {
-                    Some(v) => std::env::set_var("NFRP_IO_URING_SPLICE", v),
-                    None => std::env::remove_var("NFRP_IO_URING_SPLICE"),
+                    Some(v) => std::env::set_var("FRPX_IO_URING_SPLICE", v),
+                    None => std::env::remove_var("FRPX_IO_URING_SPLICE"),
                 }
             }
         }
@@ -2443,7 +2443,7 @@ mod imp {
             }
         }
 
-        /// 公共入口 `relay_between` + `NFRP_IO_URING=require`：SPLICE 探测失败
+        /// 公共入口 `relay_between` + `FRPX_IO_URING=require`：SPLICE 探测失败
         /// 也必须留在 io_uring 内退回 READ/WRITE，而不是回退 epoll 或报错。
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn splice_unavailable_in_relay_between_require_falls_back_inside_uring() {
@@ -2480,7 +2480,7 @@ mod imp {
             assert_eq!(TEST_FORCE_SPLICE_UNAVAILABLE.load(Ordering::SeqCst), 0);
         }
 
-        /// `NFRP_IO_URING_SPLICE` 开关走公共入口：`=1` 时 `relay_between` 必须
+        /// `FRPX_IO_URING_SPLICE` 开关走公共入口：`=1` 时 `relay_between` 必须
         /// 真正走 SPLICE（不支持则同 ring 回退并计数）；`=off` 时保持原 READ/WRITE。
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn relay_between_splice_env_switch() {
@@ -2538,7 +2538,7 @@ mod imp {
                 assert_eq!(
                     super::super::io_uring_splice_relay_count(),
                     before_splice,
-                    "NFRP_IO_URING_SPLICE=off 必须使用原 READ/WRITE 路径"
+                    "FRPX_IO_URING_SPLICE=off 必须使用原 READ/WRITE 路径"
                 );
                 assert_eq!(
                     super::super::io_uring_splice_fallback_count(),
@@ -2672,7 +2672,7 @@ mod imp {
         /// x41 的 `require` 场景：修复前 `register_buffers` 返回 ENOMEM 会把
         /// 整条中继判成 Setup 错误（`Cannot allocate memory`）。现在必须仍成功
         /// 走 io_uring（relay 计数 +1、退化计数 +1），既不能报错也不能静默回退
-        /// epoll。通过 `NFRP_IO_URING=require` + 注入的注册失败走完整
+        /// epoll。通过 `FRPX_IO_URING=require` + 注入的注册失败走完整
         /// `relay_between` 公共入口。
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn require_degrades_inside_uring_on_register_buffers_enomem() {
@@ -2922,7 +2922,7 @@ mod imp {
             }
         }
 
-        /// `relay_between` 自动探测：原始 TcpStream 在 `NFRP_IO_URING=require` 下
+        /// `relay_between` 自动探测：原始 TcpStream 在 `FRPX_IO_URING=require` 下
         /// 必须真的走进 io_uring（计数器 +1）；`off` / 未设置时保持 epoll。
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn relay_between_env_switch() {
@@ -2943,7 +2943,7 @@ mod imp {
                 assert_eq!(
                     super::super::io_uring_relay_count(),
                     before,
-                    "未设置 NFRP_IO_URING 时默认必须走 epoll"
+                    "未设置 FRPX_IO_URING 时默认必须走 epoll"
                 );
 
                 let _env = EnvGuard::set("off");
@@ -3878,7 +3878,7 @@ mod tests {
         assert!(IoUringMode::Require.is_enabled());
     }
 
-    /// `NFRP_IO_URING_SPLICE`：未设置默认关闭（保持旧行为）；仅显式开启值
+    /// `FRPX_IO_URING_SPLICE`：未设置默认关闭（保持旧行为）；仅显式开启值
     /// （与 `IoUringMode` 的 enabled 集合同口径）才尝试 SPLICE；未知值关闭。
     #[test]
     fn splice_env_parse() {
@@ -3916,8 +3916,8 @@ mod tests {
         } else {
             assert!(!io_uring_compiled());
         }
-        // 未设置 NFRP_IO_URING 时默认 Off（不在测试里改环境，避免与其它测试竞争）。
-        if std::env::var_os("NFRP_IO_URING").is_none() {
+        // 未设置 FRPX_IO_URING 时默认 Off（不在测试里改环境，避免与其它测试竞争）。
+        if std::env::var_os("FRPX_IO_URING").is_none() {
             assert_eq!(IoUringMode::from_env(), IoUringMode::Off);
         }
     }

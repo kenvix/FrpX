@@ -99,13 +99,13 @@ openssl 要整棵 TLS 栈换掉，纯 Rust provider 还是 alpha。
 
 | 平台 | 文件名 | 格式 |
 |---|---|---|
-| Windows x64 | `nfrp-windows-amd64.zip` | zip |
-| Linux x64 | `nfrp-linux-amd64.tar.gz` | tar.gz |
-| Linux arm64 | `nfrp-linux-arm64.tar.gz` | tar.gz |
-| Linux armv7 硬浮点 | `nfrp-linux-arm-hf.tar.gz` | tar.gz |
-| Android | `nfrp-android.zip` | zip |
-| 源码 | `nfrp-src.tar.gz` | tar.gz |
-| MIPS（best effort） | `nfrp-linux-mips(le).tar.gz` | tar.gz，本轮不产出 |
+| Windows x64 | `frpx-windows-amd64.zip` | zip |
+| Linux x64 | `frpx-linux-amd64.tar.gz` | tar.gz |
+| Linux arm64 | `frpx-linux-arm64.tar.gz` | tar.gz |
+| Linux armv7 硬浮点 | `frpx-linux-arm-hf.tar.gz` | tar.gz |
+| Android | `frpx-android.zip` | zip |
+| 源码 | `frpx-src.tar.gz` | tar.gz |
+| MIPS（best effort） | `frpx-linux-mips(le).tar.gz` | tar.gz，本轮不产出 |
 
 规则由 `scripts/check-openwrt-naming.py` 强约束，CI 里跑：
 
@@ -125,10 +125,10 @@ Linux 包额外带 `openwrt/` 目录与 `install-openwrt.sh`。
 python tmp/push_fast.py --branch feat/openwrt --msg-file <msg>
 
 # 2. 合并 main（fast-forward，0fcf2d0b 是 8d8aa5fa 的祖先，可直接 PATCH ref）
-PATCH /repos/Nu0vo1212/Rust-Frp/git/refs/heads/main  {"sha":"8d8aa5fa...","force":false}
+PATCH /repos/kenvix/FrpX/git/refs/heads/main  {"sha":"8d8aa5fa...","force":false}
 
 # 3. 打 tag 触发 release.yml
-POST  /repos/Nu0vo1212/Rust-Frp/git/refs  {"ref":"refs/tags/v0.7.8","sha":"8d8aa5fa..."}
+POST  /repos/kenvix/FrpX/git/refs  {"ref":"refs/tags/v0.7.8","sha":"8d8aa5fa..."}
 
 # 4. release.yml 自动跑：4 平台构建 → checksums + cosign keyless 签名 → 建 Release
 # 5. 安卓包与源码包 workflow 里没有 job，必须本地出再上传

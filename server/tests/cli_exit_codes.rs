@@ -1,4 +1,4 @@
-//! Round 28：`nfrp-server` 的 CLI 退出码 / 参数解析对齐官方 frps v0.72.1。
+//! Round 28：`frpx-server` 的 CLI 退出码 / 参数解析对齐官方 frps v0.72.1。
 //!
 //! 官方 `frps` 用 cobra：`--help` / `-v` 是 rc 0；未知 flag / 未知子命令 /
 //! 非法取值都是 `os.Exit(1)`。clap 默认用 rc 2 —— main 里已映射成 1。
@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-server");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-server");
 
 struct TempDir(PathBuf);
 
@@ -25,7 +25,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-cli-exit-{tag}-{}-{nanos}",
+            "frpx-cli-exit-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -44,7 +44,7 @@ fn run_in(cwd: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(cwd)
         .output()
-        .expect("运行 nfrp-server")
+        .expect("运行 frpx-server")
 }
 
 fn text(out: &Output) -> String {
@@ -122,7 +122,7 @@ fn verify_without_config_prints_not_specified_and_exits_zero() {
         text(&out)
     );
 
-    // NFRP 扩展的 --check 保持旧的 flags-only 回落：默认 ./server.toml
+    // FrpX 扩展的 --check 保持旧的 flags-only 回落：默认 ./server.toml
     // 不存在时用默认 flag 值校验，仍 rc 0。`verify` 与它不同（官方不传 -c
     // 不读默认文件，只打印提示）。
     let out = run_in(&dir.0, &["--check"]);
@@ -181,7 +181,7 @@ fn negative_numeric_flags_parse_and_out_of_range_ports_match_official_validation
     std::fs::write(&cfg, "bindPort = 7000\nbindAddr = \"127.0.0.1\"\n").unwrap();
     let cfg_s = cfg.to_string_lossy().into_owned();
 
-    // 负数是数值，不是未知 flag；--check（NFRP 扩展）会应用 flag 再校验，
+    // 负数是数值，不是未知 flag；--check（FrpX 扩展）会应用 flag 再校验，
     // i64 字段直接接受负数（vhost_http_timeout=-1 合法）。
     for extra in [
         vec!["--vhost-http-timeout", "-1"],

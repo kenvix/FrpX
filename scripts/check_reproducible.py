@@ -12,7 +12,7 @@
 
 2. **二进制可复现**（`--mode binary`，慢：要编两遍）
    用 `--remap-path-prefix` 抹掉构建路径，两个独立 target 目录各编一次，
-   比较 `nfrp-server` / `nfrp-client` 的 sha256。这条在 CI 上按需触发，
+   比较 `frpx-server` / `frpx-client` 的 sha256。这条在 CI 上按需触发，
    因为 rustc / 依赖版本的细微差异都可能让它红，不适合每次 push 都跑。
 
 用法：
@@ -53,7 +53,7 @@ def sha256(path: Path) -> str:
 
 
 def load_release_module():
-    spec = importlib.util.spec_from_file_location("nfrp_release", ROOT / "scripts" / "release.py")
+    spec = importlib.util.spec_from_file_location("frpx_release", ROOT / "scripts" / "release.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -110,7 +110,7 @@ def remap_root() -> str:
 
 
 def check_binary(out: Path) -> bool:
-    flags = f"--remap-path-prefix={remap_root()}=/build/nfrp"
+    flags = f"--remap-path-prefix={remap_root()}=/build/frpx"
     hashes: dict[str, dict[str, str]] = {}
     for name in ("a", "b"):
         target = out / f"target-{name}"
@@ -124,7 +124,7 @@ def check_binary(out: Path) -> bool:
         )
         log(f"  构建 {name}（--locked，独立 target 目录）…")
         proc = subprocess.run(
-            ["cargo", "build", "--release", "--locked", "-p", "nfrp-server", "-p", "nfrp-client"],
+            ["cargo", "build", "--release", "--locked", "-p", "frpx-server", "-p", "frpx-client"],
             cwd=ROOT,
             env=env,
         )
@@ -132,7 +132,7 @@ def check_binary(out: Path) -> bool:
             log("  构建失败，无法判定可复现性")
             return False
         hashes[name] = {}
-        for bin_name in ("nfrp-server", "nfrp-client"):
+        for bin_name in ("frpx-server", "frpx-client"):
             exe = bin_name + (".exe" if os.name == "nt" else "")
             path = target / "release" / exe
             if not path.exists():
@@ -141,7 +141,7 @@ def check_binary(out: Path) -> bool:
             hashes[name][bin_name] = sha256(path)
 
     ok = True
-    for bin_name in ("nfrp-server", "nfrp-client"):
+    for bin_name in ("frpx-server", "frpx-client"):
         same = hashes["a"][bin_name] == hashes["b"][bin_name]
         log(f"  [{'ok  ' if same else 'FAIL'}] {bin_name}: {hashes['a'][bin_name][:16]} vs {hashes['b'][bin_name][:16]}")
         if not same:
@@ -157,7 +157,7 @@ def main() -> int:
     args = ap.parse_args()
 
     keep = bool(args.out)
-    out = Path(args.out) if keep else Path(tempfile.mkdtemp(prefix="nfrp-repro-"))
+    out = Path(args.out) if keep else Path(tempfile.mkdtemp(prefix="frpx-repro-"))
     out.mkdir(parents=True, exist_ok=True)
     ok = True
     try:

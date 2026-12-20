@@ -64,8 +64,8 @@ pub(super) fn default_nathole_analysis_reserve_hours() -> i64 {
 /// 让它退回默认比拒绝启动更友好，但要留下告警（调用方负责打）。
 ///
 /// 官方字段是 `int64`，负数同样被 `verify` 接受。官方运行期会把它传给
-/// `make([]byte, size)` 这类长度参数（负数直接 panic）；NFRP 不 panic，
-/// 把 `<= 0`（0 与负数）统一当作"未设置"，退回 NFRP 默认的 65507。
+/// `make([]byte, size)` 这类长度参数（负数直接 panic）；FrpX 不 panic，
+/// 把 `<= 0`（0 与负数）统一当作"未设置"，退回 FrpX 默认的 65507。
 pub fn clamp_udp_packet_size(n: i64) -> usize {
     if n <= 0 {
         MAX_UDP_PACKET_SIZE

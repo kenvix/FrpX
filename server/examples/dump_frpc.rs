@@ -13,13 +13,13 @@
 //! # 用法
 //!
 //! ```text
-//! cargo run -p nfrp-server --example dump_frpc -- 17777
+//! cargo run -p frpx-server --example dump_frpc -- 17777
 //! ```
 //!
 //! 然后把待测 frpc 的 `serverAddr` / `serverPort` 改成 `127.0.0.1:17777` 跑起来。
 //! token 故意留空 —— 与多数 frp 平台的服务端一致（它们靠 `metas` 认隧道）。
 
-use nfrp_common::frp::{
+use frpx_common::frp::{
     msg::{self, FrpMessage},
     server_handshake, wire, FrpConn, ServerAccept,
 };
@@ -44,10 +44,10 @@ async fn main() -> anyhow::Result<()> {
         };
         println!("\n===== 新连接：{peer} =====");
 
-        let stream: nfrp_common::frp::BoxStream = Box::pin(stream);
+        let stream: frpx_common::frp::BoxStream = Box::pin(stream);
         let mut conn = match server_handshake(
             stream,
-            &nfrp_common::security::AuthProvider::token(""),
+            &frpx_common::security::AuthProvider::token(""),
             "dump-run-id",
             // 抓包示例：不校验时间戳（0 = 关闭），免得回放历史报文被时间窗口挡住
             0,

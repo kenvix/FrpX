@@ -222,7 +222,7 @@ pub(super) fn parse_include_file(raw: &str, legacy_ini: bool) -> Result<ClientCo
     // * legacy INI 主配置：官方 `legacy.ParseClientConfig` 用
     //   `getIncludeContents` 把 include 文件原文拼进主 INI 缓冲区，再交给
     //   `LoadAllProxyConfsFromIni` —— include 里只有代理/访客段，**不要求
-    //   `[common]`**（有也会被当作 common 跳过）。NFRP 解析时补一个
+    //   `[common]`**（有也会被当作 common 跳过）。FrpX 解析时补一个
     //   `[common]` 头再走 legacy 解码。
     // * TOML/JSON/YAML 主配置：官方 `LoadAdditionalClientConfigs` 对每个
     //   include 调 `LoadConfigureFromFile`（TOML/JSON/YAML 解码），**不会**
@@ -423,7 +423,7 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
     cfg.complete();
     // 官方 `validateAuthTokenSource`：`auth.token` 与 `auth.tokenSource` 互斥，
     // 两者同时出现直接报 `cannot specify both auth.token and auth.tokenSource`。
-    // `normalize_client` 已把 `auth.token` 搬到顶层 `token`（NFRp 兼容写法也
+    // `normalize_client` 已把 `auth.token` 搬到顶层 `token`（FrpX 兼容写法也
     // 走同一字段），所以必须看合并后的 `effective_token()`。
     if cfg.auth.token_source.is_some() && !cfg.effective_token().trim().is_empty() {
         return Err(crate::error::Error::Protocol(
@@ -715,7 +715,7 @@ fn decode_client_toml_rendered_with(
     crate::frp_config::normalize_client(&mut value, integral_floats_allowed)?;
     // 官方 `ClientConfig` 的零值经过 `Complete()` 会把空 / 缺失的 `serverAddr`
     // 归一成 `127.0.0.1`；空文件、只有注释、顶层 `null` 的 YAML/JSON 都等于
-    // 空配置，官方 `frpc verify` 直接通过。NFRP 的 `server_addr` 没有 serde
+    // 空配置，官方 `frpc verify` 直接通过。FrpX 的 `server_addr` 没有 serde
     // default，这里补一个空串占位，交给后面的 `complete()` 归一（不能直接写
     // 127.0.0.1，否则会绕过 `complete()` 的单一真源）；`unsupported_fields`
     // 已在补键之前扫描，不会把占位算成用户字段。
@@ -730,7 +730,7 @@ fn decode_client_toml_rendered_with(
             );
         }
     }
-    // Round 23：官方按代理类型分结构 unmarshal；NFRp 是扁平结构，需要在这里
+    // Round 23：官方按代理类型分结构 unmarshal；FrpX 是扁平结构，需要在这里
     // 补上"字段不属于该类型 → unknown field"的 strict 语义（否则 `http` 写
     // `remotePort` 会被静默忽略并回绿灯）。
     // 非 strict（官方 `--strict-config=false`）时，类型专属字段写错位置属于
@@ -884,7 +884,7 @@ fn decode_config_value(raw: &str) -> Result<DecodedConfig> {
 ///   普通数组元素 → 空串；`allowPorts` → `{ start = 0, end = 0 }`；
 ///   `httpPlugins` / `httpHeaders` → 空表（字段都有 serde 默认值，等价零值）。
 ///   结构体字段没有默认值时（如 `proxies` / `visitors` 的 `name`）仍会像官方
-///   一样报错（官方是 “type is required”，NFRP 是 missing field）。
+///   一样报错（官方是 “type is required”，FrpX 是 missing field）。
 /// * 数字保持整数 / 浮点两类；TOML 的整数是 `i64`，越界直接报错。
 fn json_value_to_toml(value: serde_json::Value) -> Result<toml::Value> {
     /// 数组里的 `null` 折成目标类型的零值；`field` 是数组所在键（任意嵌套层级）。
@@ -1580,7 +1580,7 @@ ad = "x"
         );
     }
 
-    /// NFRP 扩展的 `[transport.websocket]`（host / path / enable）此前被
+    /// FrpX 扩展的 `[transport.websocket]`（host / path / enable）此前被
     /// strict 白名单放过后静默忽略；现在映射到顶层 `websocket` 字段，未知键
     /// 同样拒绝。
     #[test]
@@ -1616,11 +1616,11 @@ enable = true
         assert!(err.contains("hoost"), "{err}");
     }
 
-    /// NFRP 原生的 `plugin = "..."` 字符串 + 平铺 `plugin_*` 字段写法不能被
+    /// FrpX 原生的 `plugin = "..."` 字符串 + 平铺 `plugin_*` 字段写法不能被
     /// 官方的 `[proxies.plugin]` 子表校验误伤（此前 `normalize_plugin` 一律
     /// 要求 plugin 是表）。
     #[test]
-    fn nfrp_原生_plugin_字符串写法仍可解析() {
+    fn frpx_原生_plugin_字符串写法仍可解析() {
         let cfg = parse_client_toml(
             r#"
 serverAddr = "127.0.0.1"
@@ -1649,11 +1649,11 @@ plugin_request_headers = { X-Test = "1" }
 
     #[test]
     fn toml_环境变量_token_被渲染() {
-        let cfg = env_guard("NFRP_R7_CFG_TOKEN_TOML", "round07-toml-token", || {
+        let cfg = env_guard("FRPX_R7_CFG_TOKEN_TOML", "round07-toml-token", || {
             parse_client(
                 r#"
 serverAddr = "127.0.0.1"
-auth.token = "{{ .Envs.NFRP_R7_CFG_TOKEN_TOML }}"
+auth.token = "{{ .Envs.FRPX_R7_CFG_TOKEN_TOML }}"
 "#,
             )
         })
@@ -1664,10 +1664,10 @@ auth.token = "{{ .Envs.NFRP_R7_CFG_TOKEN_TOML }}"
 
     #[test]
     fn ini_环境变量_token_被渲染() {
-        let cfg = env_guard("NFRP_R7_CFG_TOKEN_INI", "round07-ini-token", || {
+        let cfg = env_guard("FRPX_R7_CFG_TOKEN_INI", "round07-ini-token", || {
             parse_client(
                 "[common]\nserver_addr = 127.0.0.1\nserver_port = 7000\n\
-                 token = {{ .Envs.NFRP_R7_CFG_TOKEN_INI }}\n\
+                 token = {{ .Envs.FRPX_R7_CFG_TOKEN_INI }}\n\
                  [ssh]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 22\nremote_port = 6000\n",
             )
         })
@@ -1678,9 +1678,9 @@ auth.token = "{{ .Envs.NFRP_R7_CFG_TOKEN_TOML }}"
 
     #[test]
     fn toml_环境变量数字插值() {
-        let cfg = env_guard("NFRP_R7_CFG_PORT_TOML", "27070", || {
+        let cfg = env_guard("FRPX_R7_CFG_PORT_TOML", "27070", || {
             parse_client(
-                "serverAddr = \"127.0.0.1\"\nserverPort = {{ .Envs.NFRP_R7_CFG_PORT_TOML }}\n",
+                "serverAddr = \"127.0.0.1\"\nserverPort = {{ .Envs.FRPX_R7_CFG_PORT_TOML }}\n",
             )
         })
         .expect("数字模板应能解析");
@@ -1691,13 +1691,13 @@ auth.token = "{{ .Envs.NFRP_R7_CFG_TOKEN_TOML }}"
     fn 缺失环境变量按上游渲染为_no_value() {
         // 字符串字段：得到字面量 `<no value>`（与官方 text/template 一致）。
         let cfg = parse_client(
-            "serverAddr = \"127.0.0.1\"\ntoken = \"{{ .Envs.NFRP_R7_CFG_ABSENT_TOKEN }}\"\n",
+            "serverAddr = \"127.0.0.1\"\ntoken = \"{{ .Envs.FRPX_R7_CFG_ABSENT_TOKEN }}\"\n",
         )
         .expect("字符串字段仍是合法 TOML");
         assert_eq!(cfg.token, "<no value>");
         // 数字字段：渲染成 `<no value>` 后 TOML 语法失败（官方同样失败）。
         let err = parse_client(
-            "serverAddr = \"127.0.0.1\"\nserverPort = {{ .Envs.NFRP_R7_CFG_ABSENT_PORT }}\n",
+            "serverAddr = \"127.0.0.1\"\nserverPort = {{ .Envs.FRPX_R7_CFG_ABSENT_PORT }}\n",
         )
         .unwrap_err()
         .to_string();
@@ -1759,21 +1759,21 @@ remote_port = {{ $v }}
 
     #[test]
     fn 服务端_toml_与_ini_模板都能渲染环境变量() {
-        let cfg = env_guard("NFRP_R7_CFG_SRV_PORT", "27080", || {
+        let cfg = env_guard("FRPX_R7_CFG_SRV_PORT", "27080", || {
             parse_server(
-                "bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.NFRP_R7_CFG_SRV_PORT }}\n\
-                 auth.token = \"{{ .Envs.NFRP_R7_CFG_SRV_TOKEN }}\"\n",
+                "bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.FRPX_R7_CFG_SRV_PORT }}\n\
+                 auth.token = \"{{ .Envs.FRPX_R7_CFG_SRV_TOKEN }}\"\n",
             )
         })
         .err();
         // 上一步只设置了 PORT，TOKEN 未设 ⇒ token 是字面量 <no value>，但仍应解析成功。
         assert!(cfg.is_none(), "服务端数字模板应能解析：{cfg:?}");
 
-        let cfg = env_guard("NFRP_R7_CFG_SRV_PORT2", "27081", || {
-            env_guard("NFRP_R7_CFG_SRV_TOKEN2", "round07-srv-token", || {
+        let cfg = env_guard("FRPX_R7_CFG_SRV_PORT2", "27081", || {
+            env_guard("FRPX_R7_CFG_SRV_TOKEN2", "round07-srv-token", || {
                 parse_server(
-                    "bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.NFRP_R7_CFG_SRV_PORT2 }}\n\
-                     auth.token = \"{{ .Envs.NFRP_R7_CFG_SRV_TOKEN2 }}\"\n",
+                    "bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.FRPX_R7_CFG_SRV_PORT2 }}\n\
+                     auth.token = \"{{ .Envs.FRPX_R7_CFG_SRV_TOKEN2 }}\"\n",
                 )
             })
         })
@@ -1781,9 +1781,9 @@ remote_port = {{ $v }}
         assert_eq!(cfg.bind_port, Some(27081));
         assert_eq!(cfg.auth.token, "round07-srv-token");
 
-        let cfg = env_guard("NFRP_R7_CFG_SRV_INI", "27082", || {
+        let cfg = env_guard("FRPX_R7_CFG_SRV_INI", "27082", || {
             parse_server(
-                "[common]\nbind_addr = 127.0.0.1\nbind_port = {{ .Envs.NFRP_R7_CFG_SRV_INI }}\n",
+                "[common]\nbind_addr = 127.0.0.1\nbind_port = {{ .Envs.FRPX_R7_CFG_SRV_INI }}\n",
             )
         })
         .expect("服务端 INI 数字模板应能解析");
@@ -1794,7 +1794,7 @@ remote_port = {{ $v }}
     fn include_文件也会渲染模板() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r7-config-template-{}-include",
+            "frpx-r7-config-template-{}-include",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1812,13 +1812,13 @@ remote_port = {{ $v }}
         std::fs::File::create(&inc)
             .unwrap()
             .write_all(
-                b"[[proxies]]\nname = \"inc-{{ .Envs.NFRP_R7_CFG_INC_NAME }}\"\n\
+                b"[[proxies]]\nname = \"inc-{{ .Envs.FRPX_R7_CFG_INC_NAME }}\"\n\
                   type = \"tcp\"\nlocalIP = \"127.0.0.1\"\n\
-                  localPort = {{ .Envs.NFRP_R7_CFG_INC_PORT }}\nremotePort = 6000\n",
+                  localPort = {{ .Envs.FRPX_R7_CFG_INC_PORT }}\nremotePort = 6000\n",
             )
             .unwrap();
-        let cfg = env_guard("NFRP_R7_CFG_INC_NAME", "rendered", || {
-            env_guard("NFRP_R7_CFG_INC_PORT", "27071", || {
+        let cfg = env_guard("FRPX_R7_CFG_INC_NAME", "rendered", || {
+            env_guard("FRPX_R7_CFG_INC_PORT", "27071", || {
                 ClientConfig::load(&main)
             })
         })
@@ -1833,7 +1833,7 @@ remote_port = {{ $v }}
     fn 服务端_load_也会渲染模板() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r7-config-template-{}-server-load",
+            "frpx-r7-config-template-{}-server-load",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1841,9 +1841,9 @@ remote_port = {{ $v }}
         let path = dir.join("frps.toml");
         std::fs::File::create(&path)
             .unwrap()
-            .write_all(b"bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.NFRP_R7_CFG_SRV_LOAD }}\n")
+            .write_all(b"bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.FRPX_R7_CFG_SRV_LOAD }}\n")
             .unwrap();
-        let cfg = env_guard("NFRP_R7_CFG_SRV_LOAD", "27083", || {
+        let cfg = env_guard("FRPX_R7_CFG_SRV_LOAD", "27083", || {
             ServerConfig::load(&path)
         })
         .expect("服务端 load 应渲染模板");
@@ -1950,7 +1950,7 @@ BindPort = 9002
     fn start_列表在_includes_合并后仍生效() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r8-config-start-{}-include",
+            "frpx-r8-config-start-{}-include",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1992,7 +1992,7 @@ BindPort = 9002
                 .expect("featureGates.VirtualNet 应被接受");
         assert_eq!(cfg.feature_gates.get("VirtualNet"), Some(&true));
 
-        // NFRP snake_case 写法（serde alias）与全下标 [FeatureGates] 都认。
+        // FrpX snake_case 写法（serde alias）与全下标 [FeatureGates] 都认。
         let cfg =
             parse_client_toml("ServerAddr = \"127.0.0.1\"\n[FeatureGates]\nVirtualNet = true\n")
                 .expect("[FeatureGates] 表写法应被接受");
@@ -2046,14 +2046,14 @@ BindPort = 9002
     /// `if $x := ...` / `with $x := ...` 初始化器都要能渲染。
     #[test]
     fn 模板注释与_if_with_初始化器在配置里都能用() {
-        let cfg = env_guard("NFRP_R8_CFG_TMPL_TOKEN", "round08-tmpl-token", || {
+        let cfg = env_guard("FRPX_R8_CFG_TMPL_TOKEN", "round08-tmpl-token", || {
             parse_client(
-                r#"{{/* don't edit: example {{ .Envs.NFRP_R8_CFG_TMPL_TOKEN }} */}}
-{{- if $t := .Envs.NFRP_R8_CFG_TMPL_TOKEN }}
+                r#"{{/* don't edit: example {{ .Envs.FRPX_R8_CFG_TMPL_TOKEN }} */}}
+{{- if $t := .Envs.FRPX_R8_CFG_TMPL_TOKEN }}
 ServerAddr = "127.0.0.1"
 auth.token = "{{ $t }}"
 {{- end }}
-{{- with $same := .Envs.NFRP_R8_CFG_TMPL_TOKEN }}
+{{- with $same := .Envs.FRPX_R8_CFG_TMPL_TOKEN }}
 user = "{{ $same }}"
 {{- end }}
 "#,
@@ -2069,7 +2069,7 @@ user = "{{ $same }}"
     /// 建一个主配置 + 一个 include 文件的临时目录并调用 `ClientConfig::load`。
     fn load_with_include(tag: &str, include_body: &str) -> Result<ClientConfig> {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-r9-config-inc-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-r9-config-inc-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let inc = dir.join("inc.toml");
@@ -2147,7 +2147,7 @@ enabled = false
     #[test]
     fn includes_合并后_enabled_与_start_过滤都生效() {
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r9-config-inc-{}-start-enabled",
+            "frpx-r9-config-inc-{}-start-enabled",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2327,7 +2327,7 @@ LocalPort = 23
     // ---- Round 21 extra：官方 ClientCommonConfig.Complete() 的零值默认 ----
 
     /// 官方 frpc 接受 `serverPort = 0` 并用默认 7000（`ClientCommonConfig.Complete`
-    /// 的 `util.EmptyOr(c.ServerPort, 7000)`）；NFRP 原先只有 serde `default`（只在
+    /// 的 `util.EmptyOr(c.ServerPort, 7000)`）；FrpX 原先只有 serde `default`（只在
     /// 键不存在时生效），显式 0 会原样保留，运行期拼出 `host:0` 去拨号必失败。
     #[test]
     fn 客户端_serverport_零折算成默认七千() {
@@ -2395,7 +2395,7 @@ LocalPort = 23
     }
 
     /// 相关症状（同一处 `Complete()` 缺口）：官方把显式 `serverAddr = ""` 按零值
-    /// 补成 `0.0.0.0`，而 Go `net.Dial` 把 `0.0.0.0` 当本机；NFRP 原先保留空串，
+    /// 补成 `0.0.0.0`，而 Go `net.Dial` 把 `0.0.0.0` 当本机；FrpX 原先保留空串，
     /// `verify` 打印 `服务端：:7000`，拨号也失败。这里取行为等价：空 / 全空白 →
     /// `127.0.0.1`，verify 与 dial 都能真正连上（Windows 上 `connect(0.0.0.0)`
     /// 会报 os error 10049）。显式写 `serverAddr = "0.0.0.0"` 仍原样保留。
@@ -2441,7 +2441,7 @@ LocalPort = 23
         use std::net::SocketAddr;
 
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r21-client-serverport-zero-{}",
+            "frpx-r21-client-serverport-zero-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2517,7 +2517,7 @@ LocalPort = 23
     #[test]
     fn json_include_integral_floats_follow_json_semantics() {
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r28-json-include-floats-{}",
+            "frpx-r28-json-include-floats-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2696,7 +2696,7 @@ metricsServer:
     #[test]
     fn json_and_yaml_include_files_are_merged() {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-r24-config-formats-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-r24-config-formats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2888,7 +2888,7 @@ metricsServer:
             assert_eq!(cfg.proxies[0].name, expected, "name: {literal}");
         }
         // 未加引号的 YAML 1.1 bool / 数字进 string 字段：官方报 cannot unmarshal
-        // bool/number into ... string；NFRP 同样在 strict 反序列化阶段拒绝。
+        // bool/number into ... string；FrpX 同样在 strict 反序列化阶段拒绝。
         for literal in [
             "y", "Y", "yes", "No", "on", "OFF", "true", "false", "123", "010",
         ] {
@@ -2975,7 +2975,7 @@ metricsServer:
         assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:8");
         assert_eq!(cfg.proxies[0].remote_port, 1000);
         // localIP/localPort 的类型也要对齐官方（Go: string / int）：带引号的
-        // 端口、布尔、非整浮点、bool/number 的 localIP 官方都拒绝；NFRP 以前
+        // 端口、布尔、非整浮点、bool/number 的 localIP 官方都拒绝；FrpX 以前
         // 会把它们静默拼进 local_addr 或当成空 host。
         for literal in ["\"22\"", "true", "1.5", "0x1p2", "[22]"] {
             let raw = format!(
@@ -3122,7 +3122,7 @@ proxies:
 
     /// 空文件 / 只有注释 / 顶层 `null`（YAML、JSON）在官方是零值配置，
     /// `Complete()` 后 `serverAddr = 127.0.0.1`、`serverPort = 7000`。此前
-    /// NFRP 因 `ClientConfig.server_addr` 没有 serde default，连空 TOML 都报
+    /// FrpX 因 `ClientConfig.server_addr` 没有 serde default，连空 TOML 都报
     /// `missing field server_addr`；现在在 parse 层补空串占位，由 `complete()`
     /// 统一归一。
     #[test]
@@ -3154,7 +3154,7 @@ proxies:
         assert_eq!(cfg.server_port, 7000);
     }
 
-    /// 数组里的 `null` 在 Go JSON 解码里是目标类型的零值。此前 NFRP 一律报
+    /// 数组里的 `null` 在 Go JSON 解码里是目标类型的零值。此前 FrpX 一律报
     /// `config contains null where TOML has no null value`，误拒了官方合法的
     /// `includes: [null]`、`customDomains: [null]`、`allowPorts: [null]` 等。
     /// 字符串/结构体（字段有默认值）折成零值；`proxies: [null]` 两边都拒绝。
@@ -3197,7 +3197,7 @@ proxies:
             .expect("JSON includes: [null] 同样接受");
         assert_eq!(cfg.includes, vec![String::new()]);
 
-        // 零值 proxy 没有 name/type：官方报 type is required，NFRP 同样拒绝。
+        // 零值 proxy 没有 name/type：官方报 type is required，FrpX 同样拒绝。
         assert!(parse_client("serverAddr: 127.0.0.1\nproxies: [null]\n").is_err());
         assert!(parse_server("bindPort: 7000\nhttpPlugins: [null, {name: p, addr: 127.0.0.1:9, path: /, ops: [Login]}]\n").is_ok());
     }

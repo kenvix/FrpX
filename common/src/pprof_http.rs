@@ -35,13 +35,13 @@
 //! * `symbol`：按 Go 的格式回 `num_symbols: 1` 并接受 GET raw query / POST
 //!   raw body 里 `+` 分隔的地址（Rust 侧没有运行期 Go 符号表，不伪造映射）。
 //! * `trace`：返回**结构合法的 Go 1.26 execution trace v2**（`go tool trace`
-//!   可解析并打开）：一个合成 goroutine `nfrp_rust_runtime` 在请求时段内
+//!   可解析并打开）：一个合成 goroutine `frpx_rust_runtime` 在请求时段内
 //!   Running，挂在一个明确标了 synthetic 的 user task/region 下，并以进程
 //!   工作集作为 Heap 指标；不是 Go runtime 的真实调度 trace。
 //! * `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate`：
 //!   Rust 没有 Go runtime 那套采样器，但 pprof 协议本身是通用的。这里返回
 //!   **结构合法的 pprof protobuf**（`debug=0`/缺省）或 Go legacy 文本
-//!   （`debug!=0`）：把整个进程近似成一个合成样本 `nfrp_rust_runtime`
+//!   （`debug!=0`）：把整个进程近似成一个合成样本 `frpx_rust_runtime`
 //!   （heap/allocs 用进程常驻内存；block/mutex 为空采样）。`go tool pprof`
 //!   能解析（`-top` / `-raw` 均可），不再是 200 + 一段它读不懂的说明文字。
 //! * 全部 pprof 处理器都接受任意 HTTP 方法（Go 1.26 `pprof` 仍然如此；官方
@@ -95,7 +95,7 @@ const MAX_SECS: u64 = 60;
 const PROFILE_DEFAULT_SECS: i64 = 30;
 /// Go `net/http/pprof.Trace` 缺省采样时长（秒，可为小数）。
 const TRACE_DEFAULT_SECS: f64 = 1.0;
-/// 合成 profile / trace 里唯一栈帧的地址（`nfrp_rust_runtime`）。
+/// 合成 profile / trace 里唯一栈帧的地址（`frpx_rust_runtime`）。
 /// `/debug/pprof/symbol` 能把这个地址解析回同一个名字（其它地址不回映射行，
 /// 与 Go 在 `runtime.FuncForPC` 返回 nil 时一致）。
 const SYNTH_FRAME_PC: u64 = 0x1000;
@@ -764,7 +764,7 @@ fn cmdline_body() -> String {
 ///
 /// 两个方法都走同一套解析：`0x123+0x456`。Rust 没有 Go runtime 的
 /// `runtime.FuncForPC`，也没有运行期符号表；唯一能解析的是合成 profile /
-/// trace 使用的栈帧地址 `0x1000` → `nfrp_rust_runtime`。其它非零地址不输出
+/// trace 使用的栈帧地址 `0x1000` → `frpx_rust_runtime`。其它非零地址不输出
 /// 映射行（与 Go 对 `FuncForPC == nil` 的地址直接跳过完全同形）。
 fn symbol_reply(req: &http1::Request) -> PprofReply {
     let source = if req.method == "POST" {
@@ -781,7 +781,7 @@ fn symbol_reply(req: &http1::Request) -> PprofReply {
             continue;
         }
         if pc == SYNTH_FRAME_PC {
-            body.push_str(&format!("{pc:#x} nfrp_rust_runtime\n"));
+            body.push_str(&format!("{pc:#x} frpx_rust_runtime\n"));
         }
     }
     body.shrink_to_fit();
@@ -857,7 +857,7 @@ async fn profile_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> Pp
 /// 然后返回一份**结构合法、`go tool trace` 能打开的 Go 1.26 trace v2**。
 ///
 /// Rust 进程没有 Go runtime 的调度器事件。这里不返回 501，也不伪造随机字节，
-/// 而是把 NFRP 进程如实建模为一个合成 goroutine（`nfrp_rust_runtime`）：
+/// 而是把 FrpX 进程如实建模为一个合成 goroutine（`frpx_rust_runtime`）：
 /// 在请求时段内它一直 Running，挂在一个 user task + region 下（名字里写明
 /// synthetic），并在几个时间点记录进程工作集（`/memory/classes/heap/objects:bytes`）。
 /// `go tool trace` 的 Goroutines / User Tasks / User Regions / Heap 视图都能
@@ -997,7 +997,7 @@ fn trace_batch(out: &mut Vec<u8>, generation: u64, m: u64, ts: u64, data: &[u8])
 
 /// 构造一份 Go 1.26 trace v2（`go tool trace` 可解析、可打开）。
 ///
-/// 模型：一个 synthetic goroutine（G1/M1/P1，`nfrp_rust_runtime`）在
+/// 模型：一个 synthetic goroutine（G1/M1/P1，`frpx_rust_runtime`）在
 /// `duration` 内一直 Running，并挂在一个 user task + region（名字含 synthetic）
 /// 下；在时段内 5 个时间点写入进程工作集作为 Heap 指标（首尾是实测值，中间
 /// 线性插值）。这不是 Go runtime 的真实调度 trace —— 没有 Go 的 GC/阻塞/系统
@@ -1029,12 +1029,12 @@ fn synthesize_execution_trace(
 
     // --- 字符串表（ID 0 保留为空串；这里只发 1..=4）---
     const TASK_NAME: &[u8] =
-        b"NFRP synthetic execution trace: no Go runtime; one synthetic goroutine models the NFRP process";
+        b"FrpX synthetic execution trace: no Go runtime; one synthetic goroutine models the FrpX process";
     const REGION_NAME: &[u8] = b"trace capture (synthetic, Go 1.26 wire format)";
     let mut strings_data = vec![TR_EV_STRINGS];
     for (id, s) in [
-        (1u64, &b"nfrp_rust_runtime"[..]),
-        (2u64, &b"<nfrp-rust-runtime>"[..]),
+        (1u64, &b"frpx_rust_runtime"[..]),
+        (2u64, &b"<frpx-rust-runtime>"[..]),
         (3u64, TASK_NAME),
         (4u64, REGION_NAME),
     ] {
@@ -1045,7 +1045,7 @@ fn synthesize_execution_trace(
     }
     trace_batch(&mut out, 1, TR_NO_THREAD, TR_BASE_TS, &strings_data);
 
-    // --- 栈表：栈 1 = 一帧 nfrp_rust_runtime（PC=0x1000，与合成 pprof 一致）---
+    // --- 栈表：栈 1 = 一帧 frpx_rust_runtime（PC=0x1000，与合成 pprof 一致）---
     let mut stacks_data = vec![TR_EV_STACKS, TR_EV_STACK];
     for v in [1u64, 1, SYNTH_FRAME_PC, 1, 2, 1] {
         put_varint(&mut stacks_data, v);
@@ -1127,7 +1127,7 @@ fn synthesize_execution_trace(
 /// 没有可用的采样器，但官方在 Windows 上同样返回 200 + pprof protobuf。
 /// 这里改为等待 `seconds` 秒、用 OS 的进程 CPU 时间（`GetProcessTimes` /
 /// `getrusage`）生成一个**结构合法的单样本 CPU profile**（`samples/count`,
-/// `cpu/nanoseconds`，`nfrp_rust_runtime` 一个合成栈帧），并在 profile 的
+/// `cpu/nanoseconds`，`frpx_rust_runtime` 一个合成栈帧），并在 profile 的
 /// `comment` 里写明它不是逐栈采样。`go tool pprof` 能正常解析；不会返回 501
 /// 或让工具读不懂的文本。
 #[cfg(all(
@@ -1577,7 +1577,7 @@ struct SynthSpec {
 }
 
 /// 没有 perf 采样器的平台（Windows / Android / 32 位等）的 CPU profile：
-/// 一个样本聚合请求时段内的进程 CPU 时间，栈帧是 `nfrp_rust_runtime`。
+/// 一个样本聚合请求时段内的进程 CPU 时间，栈帧是 `frpx_rust_runtime`。
 /// `comment` 明确写明这是合成/进程级数据，`go tool pprof -top` 会显示它。
 #[cfg(not(all(
     feature = "pprof",
@@ -1593,7 +1593,7 @@ fn synthesize_cpu_profile(cpu_nanos: u64, seconds: u64) -> Vec<u8> {
         period: 10_000_000,
         default_type: "cpu",
         comment: Some(
-            "NFRP synthetic process-level CPU profile: no stack sampler is available on this \
+            "FrpX synthetic process-level CPU profile: no stack sampler is available on this \
              platform; one sample aggregates process CPU time over the requested duration",
         ),
         duration_seconds: Some(seconds),
@@ -1633,8 +1633,8 @@ fn encode_synthetic_profile(spec: SynthSpec) -> Vec<u8> {
     let comment_id = spec
         .comment
         .map(|comment| add_string(comment, &mut strings));
-    let fn_name = add_string("nfrp_rust_runtime", &mut strings);
-    let fn_file = add_string("<nfrp-rust-runtime>", &mut strings);
+    let fn_name = add_string("frpx_rust_runtime", &mut strings);
+    let fn_file = add_string("<frpx-rust-runtime>", &mut strings);
 
     let mut out = Vec::new();
     for (t, u) in type_ids {
@@ -1771,27 +1771,27 @@ fn synthesize_profile(name: &str, delta_seconds: Option<u64>) -> Vec<u8> {
     // 合成的、以及近似值的来源（避免把 OS 线程数 / 工作集误当作 Go runtime 数据）。
     let comment = match name {
         "heap" => Some(
-            "NFRP synthetic heap profile: no Rust heap sampler; inuse/alloc size approximates \
+            "FrpX synthetic heap profile: no Rust heap sampler; inuse/alloc size approximates \
              the process working set",
         ),
         "allocs" => Some(
-            "NFRP synthetic alloc profile: no Rust heap sampler; alloc/inuse size approximates \
+            "FrpX synthetic alloc profile: no Rust heap sampler; alloc/inuse size approximates \
              the process working set",
         ),
         "goroutine" => Some(
-            "NFRP synthetic goroutine profile: no Go scheduler; one sample models the process, \
+            "FrpX synthetic goroutine profile: no Go scheduler; one sample models the process, \
              value = current OS thread count",
         ),
         "threadcreate" => Some(
-            "NFRP synthetic threadcreate profile: value = current OS thread count \
+            "FrpX synthetic threadcreate profile: value = current OS thread count \
              (no thread-creation sampling)",
         ),
         "block" => Some(
-            "NFRP synthetic block profile: Rust runtime has no block contention sampler; \
+            "FrpX synthetic block profile: Rust runtime has no block contention sampler; \
              empty sample",
         ),
         _ => Some(
-            "NFRP synthetic mutex profile: Rust runtime has no mutex contention sampler; \
+            "FrpX synthetic mutex profile: Rust runtime has no mutex contention sampler; \
              empty sample",
         ),
     };
@@ -1820,21 +1820,21 @@ fn synthesize_profile_text(name: &str, debug: i64) -> String {
         "heap" | "allocs" => format!(
             "heap profile: 1: {mem} [1: {mem}] @ heap/1048576\n\
              1: {mem} [1: {mem}] @ 0x1000\n\
-             #\t0x1000\tnfrp_rust_runtime\t<nfrp-rust-runtime>:1\n"
+             #\t0x1000\tfrpx_rust_runtime\t<frpx-rust-runtime>:1\n"
         ),
         "goroutine" if debug >= 2 => "goroutine 1 [running]:\n\
-             nfrp_rust_runtime()\n\
-             \t<nfrp-rust-runtime>:1 +0x0\n"
+             frpx_rust_runtime()\n\
+             \t<frpx-rust-runtime>:1 +0x0\n"
             .to_string(),
         "goroutine" => format!(
             "goroutine profile: total {threads}\n\
              {threads} @ 0x1000\n\
-             #\t0x1000\tnfrp_rust_runtime\t<nfrp-rust-runtime>:1\n"
+             #\t0x1000\tfrpx_rust_runtime\t<frpx-rust-runtime>:1\n"
         ),
         "threadcreate" => format!(
             "threadcreate profile: total {threads}\n\
              {threads} @ 0x1000\n\
-             #\t0x1000\tnfrp_rust_runtime\t<nfrp-rust-runtime>:1\n"
+             #\t0x1000\tfrpx_rust_runtime\t<frpx-rust-runtime>:1\n"
         ),
         "mutex" => "--- mutex:\ncycles/second=1000000000\nsampling period=0\n".to_string(),
         // block（以及任何未知的兜底）：
@@ -2148,12 +2148,12 @@ mod tests {
         );
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
         assert_eq!(rep.status, 200);
-        assert_eq!(rep.body, b"num_symbols: 1\n0x1000 nfrp_rust_runtime\n");
+        assert_eq!(rep.body, b"num_symbols: 1\n0x1000 frpx_rust_runtime\n");
 
         // GET raw query（不带 `addr=`）同样按 `+` 切：0x1000 能解析，未知地址跳过。
         let r = req("GET /debug/pprof/symbol?0x1000+0xdead+0 HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
-        assert_eq!(rep.body, b"num_symbols: 1\n0x1000 nfrp_rust_runtime\n");
+        assert_eq!(rep.body, b"num_symbols: 1\n0x1000 frpx_rust_runtime\n");
 
         let r = req("POST /debug/pprof/symbol HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
         let rep = reply(PprofScope::MetricsServer, &r).await.unwrap();
@@ -2340,9 +2340,9 @@ mod tests {
         assert!(saw_sync && saw_strings && saw_stacks);
         let text = String::from_utf8_lossy(&strings);
         for needle in [
-            "nfrp_rust_runtime",
-            "<nfrp-rust-runtime>",
-            "NFRP synthetic execution trace",
+            "frpx_rust_runtime",
+            "<frpx-rust-runtime>",
+            "FrpX synthetic execution trace",
             "trace capture (synthetic",
         ] {
             assert!(text.contains(needle), "strings 缺 {needle}");
@@ -2616,7 +2616,7 @@ mod tests {
         assert!(body.contains("samples"), "缺少 samples sample_type");
         assert!(body.contains("cpu"), "缺少 cpu sample_type");
         assert!(
-            body.contains("NFRP synthetic process-level CPU profile"),
+            body.contains("FrpX synthetic process-level CPU profile"),
             "缺失合成 profile 的说明 comment"
         );
     }
@@ -2651,7 +2651,7 @@ mod tests {
     /// r30：`seconds=i64::MAX`（以及 `1e10`）会让 Go 1.26 的
     /// `configureWriteDeadline` 溢出成过去时间 ⇒ 官方 0.00s 空连接关闭
     /// （实测 profile/delta i64::MAX、trace 1e10 都没有 HTTP 响应）。
-    /// NFRP 返回 silent 标记（raw 由调用方零字节关闭），绝不再睡 30 年。
+    /// FrpX 返回 silent 标记（raw 由调用方零字节关闭），绝不再睡 30 年。
     #[tokio::test]
     async fn max_int64_seconds_returns_immediately() {
         let started = std::time::Instant::now();

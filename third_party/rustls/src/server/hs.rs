@@ -747,12 +747,12 @@ pub(super) fn process_client_hello<'m>(
     let sni = match &client_hello.server_name {
         Some(ServerNamePayload::SingleDnsName(dns_name)) => Some(dns_name.to_lowercase_owned()),
         Some(ServerNamePayload::IpAddress) => None,
-        // NFRP-PATCH: official frpc uses `raddr.String()` (the UDP peer
+        // FRPX-PATCH: official frpc uses `raddr.String()` (the UDP peer
         // "IP:port", e.g. "172.20.53.2:58660") as its QUIC SNI for xtcp.
         // RFC 6066 forbids that form, but Go's crypto/tls (official frps /
         // provider) accepts and ignores it. Treat an invalid SNI like an IP
         // literal (i.e. "no SNI") so official frpc visitors can complete the
-        // QUIC handshake against an NFRP provider. No certificate
+        // QUIC handshake against an FrpX provider. No certificate
         // verification depends on this value.
         Some(ServerNamePayload::Invalid) => None,
         None => None,

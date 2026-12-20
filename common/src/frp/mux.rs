@@ -32,7 +32,7 @@ type OpenReq = oneshot::Sender<std::result::Result<yamux::Stream, yamux::Connect
 /// 一起被拆掉**；服务端收到第 `max+1` 条 SYN 时也直接 `GoAway` 终止整条会话。
 /// 官方 frp 的 xtcp/KCP 与 tcpMux 用 Go yamux（只有 256 条待 ACK 的
 /// AcceptBacklog，没有 512 条总流数上限），因此这里把硬上限提高到 12288。
-/// 同时对端如果也是 nfrp：本端 `MuxSession` 在 4096 条并发流时就主动拒绝
+/// 同时对端如果也是 frpx：本端 `MuxSession` 在 4096 条并发流时就主动拒绝
 /// 新开流（见 [`MUX_SOFT_STREAM_LIMIT`]），不会走到这个硬上限。
 const MUX_HARD_STREAM_LIMIT: usize = 12_288;
 
@@ -101,7 +101,7 @@ fn mux_config() -> Config {
     // "分配缓冲 + 加锁 + 写 frame 头 + 唤醒驱动任务"的流程。这里提高到 128 KiB。
     // 旧注释的「单流 ~530 Mbps、官方 Go yamux ~2 Gbps、128 KiB 后明显改善」没有
     // 保留原始记录，属未复现的轶事；已保留的 round-11 4-CPU WSL2 回环（256 MiB、
-    // 默认 tcpMux）为 nfrp 87.8 / 官方 85.3 MiB/s，round-12 Windows 复测（加密、
+    // 默认 tcpMux）为 frpx 87.8 / 官方 85.3 MiB/s，round-12 Windows 复测（加密、
     // tcpMux 开）为 z 56.4 / 官方 69.1 MiB/s（10 / 6 样本合并中位数）。
     // 16 KiB → 128 KiB 的独立 A/B sweep 还没做；多流场景本来就够快。
     let mut cfg = Config::default();
@@ -205,7 +205,7 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// yamux 会话保活参数。
 ///
 /// 官方把间隔交给 Go yamux：每 `interval` 秒向对端发 Ping，超时收不到 Pong
-/// 就关会话。rust-yamux **没有** keepalive API（0.13 / 0.14 均无），nfrp 用
+/// 就关会话。rust-yamux **没有** keepalive API（0.13 / 0.14 均无），frpx 用
 /// 等价看门狗落地：
 /// - `tick`：驱动器的保活轮询节拍 —— 既让 crate 自带的 RTT Ping/Pong 持续
 ///   流动（它只在连接被 poll 且距上次 Pong ≥ 10s 时才发 Ping），也按此节奏

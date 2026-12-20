@@ -14,7 +14,7 @@ Rust 的交叉编译在这里已经由 release.yml 做完了（musl / OpenWrt SD
 
 包里放什么
 ----------
-    /usr/bin/frps, /usr/bin/frpc        二进制（就是 nfrp-server / nfrp-client）
+    /usr/bin/frps, /usr/bin/frpc        二进制（就是 frpx-server / frpx-client）
     /etc/init.d/frps, /etc/init.d/frpc  procd 启动脚本
     /etc/config/frps, /etc/config/frpc  UCI 配置（enabled / config / log_level）
     /etc/frp/frps.toml, frpc.toml       示例配置（conffiles，升级不覆盖）
@@ -35,6 +35,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import re
 import sys
 import tarfile
 import tomllib
@@ -112,9 +113,12 @@ def ar_archive(members: list[tuple[str, bytes]]) -> bytes:
     return bytes(out)
 
 
-def control_files(version: str, arch: str, installed_kb: int) -> bytes:
+def control_files(version: str, arch: str, installed_kb: int, package: str = "frpx") -> bytes:
+    # 所有档位都安装同一组 /usr/bin 与配置路径，只能选中其一。
+    # 变体声明为 frpx 的提供者并与 frpx 冲突，避免 opkg 同时装两份互相覆盖。
+    variant_relation = "" if package == "frpx" else "Provides: frpx\nConflicts: frpx\n"
     control = (
-        "Package: nfrp\n"
+        f"Package: {package}\n"
         f"Version: {version}\n"
         "Depends: libc\n"
         "Section: net\n"
@@ -123,8 +127,9 @@ def control_files(version: str, arch: str, installed_kb: int) -> bytes:
         f"Installed-Size: {installed_kb}\n"
         "Maintainer: FrpX contributors <noreply@github.com>\n"
         "License: Apache-2.0\n"
-        "Source: https://github.com/kenvix/Rust-Frp\n"
-        "SourceName: nfrp\n"
+        "Source: https://github.com/kenvix/FrpX\n"
+        "SourceName: frpx\n"
+        + variant_relation +
         "Description: FrpX - frp-compatible tunnel server and client in Rust\n"
         " Wire-compatible with upstream frp; small footprint, single binary.\n"
     )
@@ -165,7 +170,7 @@ def data_files(bin_dir: Path) -> list[tuple[str, bytes, int]]:
     def add(path: str, data: bytes, mode: int) -> None:
         entries.append(("./" + path, data, mode))
 
-    for stem, installed in (("nfrp-server", "frps"), ("nfrp-client", "frpc")):
+    for stem, installed in (("frpx-server", "frps"), ("frpx-client", "frpc")):
         add(f"{INSTALL_BIN}/{installed}", find_bin(bin_dir, stem).read_bytes(), 0o755)
 
     for name in ("frps", "frpc"):
@@ -198,7 +203,9 @@ def read_ar_members(blob: bytes) -> dict[str, bytes]:
     return out
 
 
-def verify_ipk(ipk: Path, expected: list[tuple[str, bytes, int]], version: str) -> None:
+def verify_ipk(
+    ipk: Path, expected: list[tuple[str, bytes, int]], version: str, package: str = "frpx"
+) -> None:
     members = read_ar_members(ipk.read_bytes())
     for required in ("debian-binary", "control.tar.gz", "data.tar.gz"):
         if required not in members:
@@ -224,17 +231,22 @@ def verify_ipk(ipk: Path, expected: list[tuple[str, bytes, int]], version: str) 
         ctl = t.extractfile("control")
         assert ctl is not None
         text = ctl.read().decode("utf-8")
-    if f"Version: {version}" not in text:
-        raise SystemExit("control 里的 Version 不对")
+    if f"Package: {package}\n" not in text or f"Version: {version}\n" not in text:
+        raise SystemExit("control 里的 Package 或 Version 不对")
     log(f"  自检通过：{len(want)} 个文件，control/postinst 齐全")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="构建 OpenWrt ipk")
-    ap.add_argument("--bin-dir", required=True, help="nfrp-server / nfrp-client 所在目录")
+    ap.add_argument("--bin-dir", required=True, help="frpx-server / frpx-client 所在目录")
     ap.add_argument("--arch", required=True, help="OpenWrt 架构名，例如 aarch64_cortex-a53 / mipsel_24kc / x86_64")
     ap.add_argument("--out", default=str(ROOT / "dist"), help="ipk 输出目录")
     ap.add_argument("--version", default="", help="覆盖版本号（默认取 workspace Cargo.toml）")
+    ap.add_argument(
+        "--package-name",
+        default="frpx",
+        help="control 的 Package 名（默认 frpx；变体可用 frpx-performance / frpx-min-size / frpx-min-size-oz）",
+    )
     args = ap.parse_args()
 
     bin_dir = Path(args.bin_dir).resolve()
@@ -242,23 +254,26 @@ def main() -> int:
     arch = args.arch.strip()
     if not arch or any(c.isspace() for c in arch):
         raise SystemExit(f"--arch 非法：{arch!r}")
+    package = args.package_name.strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", package):
+        raise SystemExit(f"--package-name 非法：{package!r}")
 
     data = data_files(bin_dir)
     installed_kb = sum(len(d) for _, d, _ in data) // 1024 + 1
     ipk = ar_archive(
         [
             ("debian-binary", b"2.0\n"),
-            ("control.tar.gz", control_files(version, arch, installed_kb)),
+            ("control.tar.gz", control_files(version, arch, installed_kb, package)),
             ("data.tar.gz", tar_gz(data)),
         ]
     )
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    target = out / f"nfrp_{version}_{arch}.ipk"
+    target = out / f"{package}_{version}_{arch}.ipk"
     target.write_bytes(ipk)
     log(f"ipk：{target}（{len(ipk)} 字节，架构 {arch}）")
-    verify_ipk(target, data, version)
+    verify_ipk(target, data, version, package)
     log(f"  sha256: {hashlib.sha256(ipk).hexdigest()}")
     return 0
 

@@ -18,13 +18,13 @@
    重复 / 缺字段 / 不支持的代理类型）；
 3. **日志**：同一套流量下，两边的关键事件序列（监听 / 登录 / 建代理 /
    工作连接）是否都出现且次数一致；
-4. **wire + 数据面**：官方 frps <-> NFRp frpc、NFRp frps <-> 官方 frpc
+4. **wire + 数据面**：官方 frps <-> FrpX frpc、FrpX frps <-> 官方 frpc
    两个方向各跑 tcp + http，校验隧道里收到的字节完全一致
    （含 0x00-0xFF 全字节载荷）。
 
 白名单
 ------
-差异不一定都是缺陷：例如 NFRp 多了 `--check`（官方没有）、
+差异不一定都是缺陷：例如 FrpX 多了 `--check`（官方没有）、
 `--port` 与官方的 `--bind-port` 是同一个短选项 `-p`。
 白名单文件 `scripts/upstream-diff-whitelist.json` 只允许**逐条写明理由**
 的豁免；未登记的差异一律让进程非零退出。白名单不能全部豁免（下面有
@@ -33,7 +33,7 @@
 用法
 ----
     python scripts/upstream_diff.py --bin-dir target/release
-    python scripts/upstream_diff.py --bin-dir /opt/nfrp --only cli,config
+    python scripts/upstream_diff.py --bin-dir /opt/frpx --only cli,config
     python scripts/upstream_diff.py --bin-dir target/release \
         --json tmp/upstream-diff/report.json --official-version 0.71.0
 
@@ -195,7 +195,7 @@ def ensure_official(version: str, cache: Path) -> tuple[Path, str]:
         last: Exception | None = None
         for attempt in range(1, 4):
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "nfrp-upstream-diff/1.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": "frpx-upstream-diff/1.0"})
                 with urllib.request.urlopen(req, timeout=180) as r, open(part, "wb") as f:
                     shutil.copyfileobj(r, f)
                 part.replace(archive)
@@ -256,13 +256,13 @@ def parse_help(text: str) -> dict[str, dict[str, str]]:
     return flags
 
 
-def cli_diff(side: str, nfrp_bin: Path, official_bin: Path, extensions: set[str]) -> None:
+def cli_diff(side: str, frpx_bin: Path, official_bin: Path, extensions: set[str]) -> None:
     kind = "cli"
-    nfrp_help = run([str(nfrp_bin), "--help"])[1]
+    frpx_help = run([str(frpx_bin), "--help"])[1]
     official_help = run([str(official_bin), "--help"])[1]
 
     # -v 必须逐字节一致：面板/启动器会解析它来决定下发 INI 还是 TOML。
-    n_code, n_ver = run([str(nfrp_bin), "-v"])
+    n_code, n_ver = run([str(frpx_bin), "-v"])
     o_code, o_ver = run([str(official_bin), "-v"])
     n_ver, o_ver = n_ver.strip(), o_ver.strip()
     if n_code == 0 and o_code == 0 and n_ver == o_ver:
@@ -272,10 +272,10 @@ def cli_diff(side: str, nfrp_bin: Path, official_bin: Path, extensions: set[str]
             kind,
             f"{side}-version",
             "diff",
-            f"nfrp={n_ver!r}(rc={n_code}) official={o_ver!r}(rc={o_code})",
+            f"FrpX={n_ver!r}(rc={n_code}) official={o_ver!r}(rc={o_code})",
         )
 
-    n_flags = parse_help(nfrp_help)
+    n_flags = parse_help(frpx_help)
     o_flags = parse_help(official_help)
     if not n_flags or not o_flags:
         record(kind, f"{side}-help-parse", "fail", "解析不出 --help 里的选项")
@@ -284,34 +284,34 @@ def cli_diff(side: str, nfrp_bin: Path, official_bin: Path, extensions: set[str]
     for long, meta in sorted(n_flags.items()):
         case = f"{side}-flag{long}"
         if long not in o_flags:
-            # NFRp 独有的选项：白名单里逐条列出来的才算"扩展"，否则是新出现的
+            # FrpX 独有的选项：白名单里逐条列出来的才算"扩展"，否则是新出现的
             # 对外接口 —— 那必须显式登记理由（否则用户会以为它是官方选项）。
             if long in extensions:
-                record(kind, case, "known", f"NFRp 扩展（官方无 {long}）")
+                record(kind, case, "known", f"FrpX 扩展（官方无 {long}）")
             else:
-                record(kind, case, "diff", f"NFRp 独有且未登记（官方无 {long}）")
+                record(kind, case, "diff", f"FrpX 独有且未登记（官方无 {long}）")
             continue
         o_meta = o_flags[long]
         problems = []
         if meta["short"] != o_meta["short"]:
-            problems.append(f"短选项 nfrp={meta['short'] or '-'} official={o_meta['short'] or '-'}")
+            problems.append(f"短选项 FrpX={meta['short'] or '-'} official={o_meta['short'] or '-'}")
         # 默认值只比较两边都写出来的项：Go 的 usage 文案格式与 clap 不同，
         # 一边没写默认值不代表行为不同。
         if meta["default"] and o_meta["default"] and meta["default"] != o_meta["default"]:
-            problems.append(f"默认值 nfrp={meta['default']} official={o_meta['default']}")
+            problems.append(f"默认值 FrpX={meta['default']} official={o_meta['default']}")
         if problems:
             record(kind, case, "diff", "；".join(problems))
         else:
             record(kind, case, "pass")
 
-    # 官方有、NFRp 没有的选项：只统计不逐条失败 —— 这是能力缺口清单，
+    # 官方有、FrpX 没有的选项：只统计不逐条失败 —— 这是能力缺口清单，
     # 全量塞进白名单会把真正的差异淹掉。
     missing = sorted(set(o_flags) - set(n_flags))
     record(
         kind,
         f"{side}-official-only-flags",
         "pass",
-        f"{len(missing)} 个官方选项 NFRp 未实现：" + (", ".join(missing) if missing else "无"),
+        f"{len(missing)} 个官方选项 FrpX 未实现：" + (", ".join(missing) if missing else "无"),
     )
 
 
@@ -327,7 +327,7 @@ ERROR_BUCKETS: list[tuple[str, re.Pattern[str]]] = [
     ("unknown-field", re.compile(r"unknown field|unknown key|未知字段|未识别|unknown configuration", re.I)),
     # 官方对 ValueSource（auth.tokenSource / auth.oidc.tokenSource）的形状错误是
     # `invalid auth.tokenSource: ...` / `unsafe feature "TokenSourceExec" ...`；
-    # NFRp 的中文报错同样带 tokenSource。归成一桶后，两侧不会因为
+    # FrpX 的中文报错同样带 tokenSource。归成一桶后，两侧不会因为
     # "is required / 不能为空 / 缺少" 这类措辞差异被判成 missing 与 other。
     ("value-source", re.compile(r"tokensource|value source", re.I)),
     ("auth-scope", re.compile(r"additional[ _]?scopes", re.I)),
@@ -405,7 +405,7 @@ def config_diff(bin_dir: Path, official_dir: Path) -> None:
             unsafe_args += ["--allow-unsafe", feature]
         if side == "server":
             n_cmd = [
-                str(find_bin(bin_dir, "nfrp-server")),
+                str(find_bin(bin_dir, "frpx-server")),
                 *unsafe_args,
                 "--check",
                 "-c",
@@ -420,7 +420,7 @@ def config_diff(bin_dir: Path, official_dir: Path) -> None:
             ]
         else:
             n_cmd = [
-                str(find_bin(bin_dir, "nfrp-client")),
+                str(find_bin(bin_dir, "frpx-client")),
                 "verify",
                 *unsafe_args,
                 "-c",
@@ -444,22 +444,22 @@ def config_diff(bin_dir: Path, official_dir: Path) -> None:
             "expect": expect,
             "note": case.get("note", ""),
             "official": {"rc": o_code, "verdict": o_verdict, "message": error_text(o_out)[:600]},
-            "nfrp": {"rc": n_code, "verdict": n_verdict, "message": error_text(n_out)[:600]},
+            "frpx": {"rc": n_code, "verdict": n_verdict, "message": error_text(n_out)[:600]},
         }
 
         if o_verdict != expect:
             record(kind, cid, "fail", f"语料表写的是 {expect}，官方实测 {o_verdict}", **extra)
             continue
         if n_verdict != o_verdict:
-            record(kind, cid, "diff", f"官方 {o_verdict} / NFRp {n_verdict}", **extra)
+            record(kind, cid, "diff", f"官方 {o_verdict} / FrpX {n_verdict}", **extra)
             continue
         if o_verdict == "reject":
             o_bucket = error_bucket(extra["official"]["message"])
-            n_bucket = error_bucket(extra["nfrp"]["message"])
+            n_bucket = error_bucket(extra["frpx"]["message"])
             extra["official"]["bucket"] = o_bucket
-            extra["nfrp"]["bucket"] = n_bucket
+            extra["frpx"]["bucket"] = n_bucket
             if o_bucket != n_bucket:
-                record(kind, cid, "diff", f"报错分类 官方={o_bucket} NFRp={n_bucket}", **extra)
+                record(kind, cid, "diff", f"报错分类 官方={o_bucket} FrpX={n_bucket}", **extra)
                 continue
         record(kind, cid, "pass", **extra)
 
@@ -695,10 +695,10 @@ def log_events(text: str) -> dict[str, int]:
     return {name: len(pat.findall(text)) for name, pat in EVENT_PATTERNS.items()}
 
 
-def log_diff(official_log: str, nfrp_log: str) -> None:
+def log_diff(official_log: str, frpx_log: str) -> None:
     kind = "log"
     o_events = log_events(official_log)
-    n_events = log_events(nfrp_log)
+    n_events = log_events(frpx_log)
     for name in EVENT_PATTERNS:
         if o_events[name] == n_events[name]:
             detail = f"两边各 {o_events[name]} 次"
@@ -711,9 +711,9 @@ def log_diff(official_log: str, nfrp_log: str) -> None:
                 kind,
                 name,
                 "diff",
-                f"官方 {o_events[name]} 次 / NFRp {n_events[name]} 次",
+                f"官方 {o_events[name]} 次 / FrpX {n_events[name]} 次",
                 official_log=official_log[-4000:],
-                nfrp_log=nfrp_log[-4000:],
+                frpx_log=frpx_log[-4000:],
             )
 
 
@@ -741,8 +741,8 @@ def apply_whitelist(whitelist: dict) -> None:
 # 入口
 # ---------------------------------------------------------------------------
 def main() -> int:
-    ap = argparse.ArgumentParser(description="官方 frp 与 NFRp 差分台")
-    ap.add_argument("--bin-dir", default="target/release", help="NFRp 二进制的目录")
+    ap = argparse.ArgumentParser(description="官方 frp 与 FrpX 差分台")
+    ap.add_argument("--bin-dir", default="target/release", help="FrpX 二进制的目录")
     ap.add_argument("--official-version", default=pinned_version())
     ap.add_argument("--official-bin-dir", default="", help="已有官方 frps/frpc 的目录（跳过下载）")
     ap.add_argument("--only", default=",".join(KINDS), help="只跑这些类别：cli,config,log,wire")
@@ -780,15 +780,15 @@ def main() -> int:
     try:
         if "cli" in kinds:
             log("[1/4] CLI 面")
-            for side, nfrp_name, official_name in (
-                ("server", "nfrp-server", "frps"),
-                ("client", "nfrp-client", "frpc"),
+            for side, frpx_name, official_name in (
+                ("server", "frpx-server", "frps"),
+                ("client", "frpx-client", "frpc"),
             ):
                 cli_diff(
                     side,
-                    find_bin(bin_dir, nfrp_name),
+                    find_bin(bin_dir, frpx_name),
                     official_dir / exe(official_name),
-                    set(whitelist.get("nfrp_extensions", {}).get(side, [])),
+                    set(whitelist.get("frpx_extensions", {}).get(side, [])),
                 )
 
         if "config" in kinds:
@@ -797,33 +797,33 @@ def main() -> int:
 
         if "log" in kinds or "wire" in kinds:
             log("[3/4] wire / 数据面（双向互通）")
-            # 官方 frps + NFRp frpc
+            # 官方 frps + FrpX frpc
             ok, detail, o_log = interop_case(
                 "official-server",
                 official_dir / exe("frps"),
-                find_bin(bin_dir, "nfrp-client"),
+                find_bin(bin_dir, "frpx-client"),
                 workdir,
             )
-            record("wire", "official-frps__nfrp-frpc", "pass" if ok else "fail", detail)
+            record("wire", "official-frps__frpx-frpc", "pass" if ok else "fail", detail)
             if "log" in kinds and ok:
-                log("[4/4] 日志事件（官方 frps vs NFRp frps，同一套 NFRp 客户端流量）")
+                log("[4/4] 日志事件（官方 frps vs FrpX frps，同一套 FrpX 客户端流量）")
                 ok2, detail2, n_log = interop_case(
-                    "nfrp-server",
-                    find_bin(bin_dir, "nfrp-server"),
-                    find_bin(bin_dir, "nfrp-client"),
+                    "frpx-server",
+                    find_bin(bin_dir, "frpx-server"),
+                    find_bin(bin_dir, "frpx-client"),
                     workdir,
                 )
-                record("wire", "nfrp-frps__nfrp-frpc", "pass" if ok2 else "fail", detail2)
+                record("wire", "frpx-frps__frpx-frpc", "pass" if ok2 else "fail", detail2)
                 if ok2:
                     log_diff("\n".join(o_log), "\n".join(n_log))
-            # NFRp frps + 官方 frpc
+            # FrpX frps + 官方 frpc
             ok3, detail3, _ = interop_case(
-                "nfrp-server-official-client",
-                find_bin(bin_dir, "nfrp-server"),
+                "frpx-server-official-client",
+                find_bin(bin_dir, "frpx-server"),
                 official_dir / exe("frpc"),
                 workdir,
             )
-            record("wire", "nfrp-frps__official-frpc", "pass" if ok3 else "fail", detail3)
+            record("wire", "frpx-frps__official-frpc", "pass" if ok3 else "fail", detail3)
     finally:
         if args.keep:
             log(f"临时目录保留在：{workdir}")
@@ -840,9 +840,9 @@ def main() -> int:
             "version": official_version_text or args.official_version,
             "archive_sha256": archive_sha,
         },
-        "nfrp": {
+        "frpx": {
             "bin_dir": str(bin_dir),
-            "frp_wire_version": run([str(find_bin(bin_dir, "nfrp-server")), "-v"])[1].strip(),
+            "frp_wire_version": run([str(find_bin(bin_dir, "frpx-server")), "-v"])[1].strip(),
         },
         "whitelist": str(whitelist_path),
         "summary": summary,

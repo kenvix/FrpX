@@ -8,7 +8,7 @@
 //!
 //! ```text
 //!   visitor ──HELLO──▶ ┌────────────┐ ◀──HELLO── provider
-//!                      │ nfrp  │
+//!                      │ frpx  │
 //!   visitor ◀──PEER─── │ rendezvous │ ───PEER──▶ provider
 //! ```
 //!
@@ -166,7 +166,7 @@ pub const PUNCH_MAGIC: &[u8] = b"RTNL-PUNCH";
 pub const ALPN: &[u8] = b"frp";
 
 /// 服务端名字：证书是自签且跳过校验的，但 rustls 仍要求它是合法 DNS 名。
-pub const SERVER_NAME: &str = "xtcp.nfrp.local";
+pub const SERVER_NAME: &str = "xtcp.frpx.local";
 
 /// P2P 直连建立后的**应用握手口令**（visitor → provider）。
 ///

@@ -3,18 +3,18 @@
 //!
 //! 修复前 `transport.quic.*` 只被 strict 白名单接受、随后丢弃；quinn 默认
 //! 只允许 100 条并发 bidi stream（1 条控制流 + 99 条工作流），第 100 条之后
-//! 的 `open_bi()` 会一直等流配额。本测试起真的 `nfrp-server` + QUIC 登录后
+//! 的 `open_bi()` 会一直等流配额。本测试起真的 `frpx-server` + QUIC 登录后
 //! 一次开 130 条流，验证默认值生效；再用 `quic_max_incoming_streams = 10`
 //! 验证配置真的被 listener 使用（第 11 条必须拿不到配额）。
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{self, quic},
     security::Credential,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -37,7 +37,7 @@ async fn free_port_both() -> (TcpListener, u16) {
     panic!("试了 128 次都没有拿到 TCP/UDP 都空闲的端口");
 }
 
-/// 起一个真实 nfrp-server（QUIC listener）并用 v1 Login 登录，返回
+/// 起一个真实 frpx-server（QUIC listener）并用 v1 Login 登录，返回
 /// `(server task, endpoint, quic conn, 控制流 FrpConn)`。
 async fn start_and_login(
     mut cfg: ServerConfig,
@@ -45,7 +45,7 @@ async fn start_and_login(
     JoinHandle<()>,
     quinn::Endpoint,
     quinn::Connection,
-    nfrp_common::frp::conn::FrpConn,
+    frpx_common::frp::conn::FrpConn,
 ) {
     let (listener, port) = free_port_both().await;
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");

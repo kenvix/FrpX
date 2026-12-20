@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icons/nfrp-icon-256.png" alt="FrpX Logo" width="120">
+  <img src="assets/icons/frpx-icon-256.png" alt="FrpX Logo" width="120">
   <h1>FrpX</h1>
   <p><b>Реализация frp на Rust, совместимая с официальным протоколом</b></p>
 </div>
@@ -11,17 +11,17 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
 </p>
 
 <p align="center">
-  <a href="https://crates.io/crates/nfrp-common"><img src="https://img.shields.io/crates/v/nfrp-common.svg?label=nfrp-common" alt="nfrp-common"></a>
-  <a href="https://crates.io/crates/nfrp-server"><img src="https://img.shields.io/crates/v/nfrp-server.svg?label=nfrp-server" alt="nfrp-server"></a>
-  <a href="https://crates.io/crates/nfrp-client"><img src="https://img.shields.io/crates/v/nfrp-client.svg?label=nfrp-client" alt="nfrp-client"></a>
-  <a href="https://docs.rs/nfrp-common"><img src="https://docs.rs/nfrp-common/badge.svg" alt="docs.rs"></a>
+  <a href="https://crates.io/crates/frpx-common"><img src="https://img.shields.io/crates/v/frpx-common.svg?label=frpx-common" alt="frpx-common"></a>
+  <a href="https://crates.io/crates/frpx-server"><img src="https://img.shields.io/crates/v/frpx-server.svg?label=frpx-server" alt="frpx-server"></a>
+  <a href="https://crates.io/crates/frpx-client"><img src="https://img.shields.io/crates/v/frpx-client.svg?label=frpx-client" alt="frpx-client"></a>
+  <a href="https://docs.rs/frpx-common"><img src="https://docs.rs/frpx-common/badge.svg" alt="docs.rs"></a>
 </p>
 
 ---
@@ -36,9 +36,9 @@ FrpX — это реализация [fatedier/frp](https://github.com/fatedier/
 
 Потребление памяти невелико, но зависит от нагрузки: на одном тестовом хосте
 WSL2 (32 логических CPU) сервер без клиента занимал около 3,5 МБ резидентной
-памяти (3 528 КиБ), а с подключённым nfrp-client и 100 туннелями — 7,4–11,5 МиБ.
+памяти (3 528 КиБ), а с подключённым frpx-client и 100 туннелями — 7,4–11,5 МиБ.
 Официальный frps 0.72.1 на том же хосте показал 17,6 МиБ без клиента и
-21,2–24,3 МиБ при 100 туннелях (в официальном плече использовался nfrp-client),
+21,2–24,3 МиБ при 100 туннелях (в официальном плече использовался frpx-client),
 то есть разница в 2,1–5,1 раза, а не на порядок. Один бинарный файл, без
 зависимостей времени выполнения. Это результаты round-11 на коммите `493e35d`,
 после Round 26 они не перепроверялись. Методика и оговорки — в [QUALITY.md](QUALITY.md).
@@ -49,7 +49,7 @@ WSL2 (32 логических CPU) сервер без клиента заним
 умолчанию**, включается по согласованию обеих сторон и полностью обратим —
 на официальный frp не влияет. См. [NLink v1](#nlink-v1-расширение-по-согласованию-по-умолчанию-выключено).
 
-> **Полная документация**: <https://nu0vo1212.github.io/Rust-Frp/>
+> **Полная документация**: <https://kenvix.github.io/FrpX/>
 > Установка, справочник по конфигурации (включая добавления v0.72.1), восемь типов прокси, протоколы v1/v2,
 > ACL / RBAC, журнал аудита, HTTP API и история исправлений безопасности.
 > Исходники в [`docs/`](docs/), локальный просмотр:
@@ -63,45 +63,46 @@ WSL2 (32 логических CPU) сервер без клиента заним
 
 ### Вариант 1: crates.io (рекомендуется для пользователей Rust)
 
-Все три крейта опубликованы. Можно также зависеть только от библиотеки
-протокола и **не запускать сервер туннелей**:
+Три крейта `frpx-*` используют версию рабочего пространства `1.4.0` и **пока не
+опубликованы на crates.io**; они станут доступны после публикации релиза там.
+До этого скачайте бинарные файлы из
+[Releases](https://github.com/kenvix/FrpX/releases) (вариант 2). После публикации
+крейтов можно также зависеть только от библиотеки протокола и **не запускать
+сервер туннелей**:
 
 ```bash
-# Установить оба исполняемых файла
-cargo install nfrp-server nfrp-client
+# После публикации крейтов frpx-* на crates.io:
+cargo install frpx-server frpx-client
 ```
 
 ```toml
-# Или: использовать протокол / конфигурацию / шифрование как библиотеку
+# Или после публикации: использовать протокол / конфигурацию / шифрование как библиотеку
 [dependencies]
-nfrp-common = "0.7"
+frpx-common = "1.4"
 ```
+
+Ссылки на crates.io и docs.rs ниже заработают после публикации.
 
 | крейт | Назначение | Ссылки |
 |---|---|---|
-| **nfrp-common** | Протокол, конфигурация, шифрование, ACL/RBAC, журналирование, абстракции транспорта | [crates.io](https://crates.io/crates/nfrp-common) · [docs.rs](https://docs.rs/nfrp-common) |
-| **nfrp-server** | Исполняемый файл сервера (аналог официального `frps`) | [crates.io](https://crates.io/crates/nfrp-server) |
-| **nfrp-client** | Исполняемый файл клиента (аналог официального `frpc`) | [crates.io](https://crates.io/crates/nfrp-client) |
+| **frpx-common** | Протокол, конфигурация, шифрование, ACL/RBAC, журналирование, абстракции транспорта | [crates.io](https://crates.io/crates/frpx-common) · [docs.rs](https://docs.rs/frpx-common) |
+| **frpx-server** | Исполняемый файл сервера (аналог официального `frps`) | [crates.io](https://crates.io/crates/frpx-server) |
+| **frpx-client** | Исполняемый файл клиента (аналог официального `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
-> **О номерах версий**: версии на crates.io и версии релизов на этой странице
-> **независимы**. Например, релиз может быть `v0.7.1`, а на crates.io уже
-> `0.7.2` — crates.io не позволяет повторно публиковать тот же номер версии,
-> поэтому даже правка README требует повышения версии.
-> **Поведение кода смотрите по релизу**; `cargo install` всегда даёт последнюю
-> опубликованную версию крейта.
+> **Версия и доступность**: `frpx-*` — новые имена крейтов, они ещё не
+> опубликованы на crates.io и используют версию рабочего пространства `1.4.0`.
+> В релизах до 1.4.0 применялись имена `nfrp-*`; эти крейты остаются на
+> crates.io (последняя версия — `0.7.11`). Для воспроизводимых артефактов
+> используйте [вариант 2: скачать бинарные файлы](#вариант-2-скачать-бинарные-файлы).
 >
-> ★ **Бинарный файл из `cargo install` — не та же сборка, что одноимённый
-> файл в релизе.** Пример `0.6.6`: сборка для crates.io была сделана до релиза,
-> затем было ещё несколько правок, после чего поставили тег `v0.6.6` (номер уже
-> был занят, повторно опубликовать нельзя). Поэтому
-> **`cargo install nfrp-server@0.6.6` и `frps` из релизного пакета могут вести
-> себя по-разному**. Если нужны воспроизводимые артефакты, на которые можно
-> ссылаться в issue, используйте
-> [вариант 2: скачать бинарные файлы](#вариант-2-скачать-бинарные-файлы).
-> Начиная со следующих версий порядок фиксирован: **сначала публикация на
-> crates.io, затем сборка релиза из той же сборки**.
+> **Историческая справка (до 1.4.0)**: `nfrp-server@0.6.6` на crates.io был
+> собран до GitHub Release `v0.6.6`, поэтому сборки могли вести себя по-разному.
+> Начиная с `0.7.8` подразумевается порядок «сначала публикация на crates.io,
+> затем упаковка релиза из той же сборки»; на практике `0.7.8` и `0.7.10`
+> вышли только как GitHub Releases, а старые крейты `nfrp-*` позже дошли до
+> `0.7.11`.
 
-Список модулей `nfrp-common`:
+Список модулей `frpx-common`:
 
 | Задача | С чего начать |
 |---|---|
@@ -118,7 +119,7 @@ nfrp-common = "0.7"
 ### Вариант 2: скачать бинарные файлы
 
 Возьмите пакет для своей платформы из
-[Releases](https://github.com/kenvix/Rust-Frp/releases)
+[Releases](https://github.com/kenvix/FrpX/releases)
 (Windows / Linux amd64 / Linux arm64 / Android, а также архив исходников).
 Внутри бинарные файлы называются `frps` / `frpc`, как у официального frp.
 
@@ -252,14 +253,15 @@ NLink — это слой поверх стандартного протокол
    поддерживает, поведение идентично 0.6.x.
 
 **Ни одного дополнительного круга обмена.** Клиент добавляет объявление
-возможностей перед первым сообщением протокола (preamble `NFRPLNK1`), а сервер
+возможностей перед первым сообщением протокола (preamble `FRPXLNK1`), а сервер
 приписывает подтверждение к `LoginResp._nlink`, который и так отправлял.
-Определение опирается только на первый байт: `NFRPLNK1`, `FRP\0\x02\r\n` и `{`
-не пересекаются, поэтому ошибки быть не может.
+Сначала сравниваются все 8 байт preamble `FRPXLNK1`: при совпадении они
+поглощаются, после чего следующий официальный хендшейк распознаётся как обычно.
+`FRPXLNK1`, `FRP\0\x02\r\n` и `{` не пересекаются, поэтому ошибки быть не может.
 
 | Возможность | Описание |
 |---|---|
-| Транспорт QUIC и миграция соединений | Отдельный ALPN `nfrp-nlink`, не смешивается со стандартным QUIC |
+| Транспорт QUIC и миграция соединений | Отдельный ALPN `frpx-nlink`, не смешивается со стандартным QUIC |
 | Возобновление сессий | `ConnectionId` уровня процесса не меняется; сервер сохраняет слушатели / порты / маршруты vhost как есть на `resume_ttl` секунд |
 | Zero-trust идентификация | Каждое рабочее соединение несёт токен `v1.<exp>.<hmac>`, привязанный к `run_id + user + срок действия` |
 | Тонкое ограничение скорости | Токен-бакеты на пару «пользователь × прокси», с поддержкой всплесков |
@@ -302,7 +304,7 @@ quic = true
 
 > Схема рукопожатия, кадрирование TLV, способ переноса каждой возможности,
 > матрица совместимости и проектные ограничения — на
-> [странице NLink сайта документации](https://nu0vo1212.github.io/Rust-Frp/#/nlink).
+> [странице NLink сайта документации](https://kenvix.github.io/FrpX/#/nlink).
 
 ### Качество инженерии
 
@@ -326,7 +328,7 @@ quic = true
 
 ```bash
 cargo build --release
-# Артефакты: <target_directory>/release/nfrp-server (frps), <target_directory>/release/nfrp-client (frpc)
+# Артефакты: <target_directory>/release/frpx-server (frps), <target_directory>/release/frpx-client (frpc)
 # target_directory определяется `cargo metadata`: если задан CARGO_TARGET_DIR
 # или локальный `.cargo/config.toml`, артефакты не в ./target
 ```
@@ -335,6 +337,26 @@ cargo build --release
 
 Можно также скачать релизный пакет; бинарные файлы внутри называются `frps` /
 `frpc`, как у официального frp.
+
+**Профили сборки (пять целей выпуска для Linux / OpenWrt):**
+
+| Профиль | Оптимизация | UPX |
+|---|---|---|
+| `release` (по умолчанию) | глобально `z`, для ключевых крейтов — `3` | Нет |
+| `performance` | глобально `3` (O3) | Нет |
+| `min-size` | глобально `s` (-Os) | Условно |
+| `min-size-oz` (только MIPS / MIPSLE) | глобально `z` (-Oz) | Условно |
+
+`release`, `performance` и `min-size` доступны для всех пяти целей Linux / OpenWrt;
+`min-size-oz` — только для MIPS и MIPSLE. Windows и Android в область вариантов не
+входят. `min-size` и `min-size-oz` используют UPX, только если сжатие успешно,
+`upx -t` проходит и результат строго меньше исходного файла; решение принимается
+для каждого бинарника отдельно. Сжатые с помощью UPX бинарники распаковываются при
+каждом запуске, что увеличивает затраты CPU и задержку старта; потребление
+резидентной памяти может вырасти. Новые профили пока не имеют измеренных
+показателей производительности, размера или памяти, и ни один из них не
+гарантирует, что будет быстрее, меньше или экономнее `release`. Имена, выбор и
+границы проверки см. в [docs/build-profiles.md](docs/build-profiles.md).
 
 ### Сервер (публичный хост)
 
@@ -360,9 +382,9 @@ dashboard_pwd = "замените на надёжный пароль"
 ```
 
 ```bash
-./nfrp-server -c frps.toml
+./frpx-server -c frps.toml
 # Сгенерировать встроенный пример конфигурации:
-./nfrp-server --gen-config frps.toml
+./frpx-server --gen-config frps.toml
 ```
 
 ### Клиент (внутренний хост)
@@ -390,7 +412,7 @@ remote_port = 6000
 ```
 
 ```bash
-./nfrp-client -c frpc.toml
+./frpx-client -c frpc.toml
 ```
 
 После этого `your.server.com:6000` ведёт на порт 22 внутреннего хоста.
@@ -402,15 +424,17 @@ FrpX работает на любой стороне официального fr
 
 | Сервер | Клиент | Статус |
 |---|---|---|
-| nfrp frps | официальный frpc (tcpMux вкл/выкл, TLS вкл, разные типы прокси) | Пройдено |
-| официальный frps | nfrp frpc (tcp_mux вкл/выкл, TLS вкл, разные типы прокси) | Пройдено |
-| nfrp frps | официальный frpc (провайдер / посетитель stcp) | Пройдено |
+| сервер FrpX | официальный frpc (tcpMux вкл/выкл, TLS вкл, разные типы прокси) | Пройдено |
+| официальный frps | клиент FrpX (tcp_mux вкл/выкл, TLS вкл, разные типы прокси) | Пройдено |
+| сервер FrpX | официальный frpc (провайдер / посетитель stcp) | Пройдено |
 
-**Маркеры совместимости менять нельзя**: `frpc -v` по-прежнему печатает
-просто `0.72.1`, магия протокола и строка версии сохранены, а бинарные файлы
-в пакетах по-прежнему называются `frps` / `frpc`. Изменение любого из этих
-трёх пунктов сразу ломает совместимость с официальным frp и сторонними
-платформами.
+**Маркеры совместимости на уровне протокола менять нельзя**: `frpx-client -v` /
+`frpx-server -v` (а также `frpc -v` / `frps -v` из релизных пакетов) по-прежнему
+печатают просто `0.72.1`; магия протокола и строка версии сохранены. В релизных
+пакетах исполняемые файлы по-прежнему называются `frps` / `frpc` для совместимости
+с официальным frp, тогда как сборки Cargo и исполняемые файлы для crates.io —
+`frpx-server` / `frpx-client`. Переименование файлов внутри пакета не меняет
+протокол, но ломает скрипты и сторонние панели, которые ожидают `frps` / `frpc`.
 
 <a id="windows-service-scm"></a>
 
@@ -436,10 +460,10 @@ UAC). Команды сами не запрашивают повышение п�
 самостоятельно; не меняйте её на LocalSystem без необходимости и понимания
 последствий.
 
-`nfrp-server service ...` и `nfrp-client service ...` имеют одинаковый набор
+`frpx-server service ...` и `frpx-client service ...` имеют одинаковый набор
 действий. Для `install` обязательно явно указать имя службы и путь к конфигу;
-остальные действия принимают `--name` (по умолчанию `nfrp-server` /
-`nfrp-client`), и везде следует использовать одно и то же имя:
+остальные действия принимают `--name` (по умолчанию `frpx-server` /
+`frpx-client`), и везде следует использовать одно и то же имя:
 
 | Действие | Что делает |
 |---|---|
@@ -456,41 +480,41 @@ UAC). Команды сами не запрашивают повышение п�
 `FrpX Client`, описание — соответствующая короткая строка. `-c` / `--config`
 должен указывать на существующий файл; установщик записывает его абсолютный путь.
 У `service run` для ручной отладки остаются значения по умолчанию: `--name` —
-`nfrp-server` / `nfrp-client`, конфиг выбирается как `-c` у подкоманды → верхне-
+`frpx-server` / `frpx-client`, конфиг выбирается как `-c` у подкоманды → верхне-
 уровневый `-c` → `server.toml` / `client.toml` в текущем каталоге.
 
 ### Установка, проверка и удаление
 
 ```powershell
 # PowerShell с правами администратора. Конфиг должен находиться там, где его
-# прочитает служебная учётная запись, например C:\ProgramData\nfrp (см. права ниже).
-nfrp-server service install --name nfrp-server -c C:\ProgramData\nfrp\frps.toml
-nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
+# прочитает служебная учётная запись, например C:\ProgramData\frpx (см. права ниже).
+frpx-server service install --name frpx-server -c C:\ProgramData\frpx\frps.toml
+frpx-client service install --name frpx-client -c C:\ProgramData\frpx\frpc.toml
 
 # Свои отображаемое имя, описание и тип запуска:
-nfrp-client service install `
-  --name nfrp-client-lab `
+frpx-client service install `
+  --name frpx-client-lab `
   --display-name "FrpX client (lab)" `
   --description "Tunnel from the lab network" `
   --start-type demand `
-  -c C:\ProgramData\nfrp\frpc-lab.toml
+  -c C:\ProgramData\frpx\frpc-lab.toml
 
-nfrp-server service status
-Get-Service nfrp-server
-sc.exe query nfrp-server
-sc.exe qc nfrp-server          # путь к бинарнику, тип запуска и учётная запись
+frpx-server service status
+Get-Service frpx-server
+sc.exe query frpx-server
+sc.exe qc frpx-server          # путь к бинарнику, тип запуска и учётная запись
 
-nfrp-server service start
-nfrp-server service pause
-nfrp-server service continue
-nfrp-server service stop
+frpx-server service start
+frpx-server service pause
+frpx-server service continue
+frpx-server service stop
 
-nfrp-server service uninstall
+frpx-server service uninstall
 ```
 
 В PowerShell команда `sc` — это псевдоним `Set-Content`; пишите `sc.exe` (или
-запускайте `sc` из `cmd.exe`). `Get-Service nfrp-server` показывает состояние
-(`Running` / `Stopped` / `Paused`); `sc.exe query nfrp-server` выводит
+запускайте `sc` из `cmd.exe`). `Get-Service frpx-server` показывает состояние
+(`Running` / `Stopped` / `Paused`); `sc.exe query frpx-server` выводит
 `STATE : 4 RUNNING` (при паузе — `STATE : 7 PAUSED`). `--start-type auto`
 (по умолчанию) запускает службу при загрузке; `demand` требует явного `start`
 после загрузки; `disabled` запрещает запуск, пока тип не изменён. Чтобы
@@ -504,13 +528,13 @@ nfrp-server service uninstall
 выхода. Проверьте `service status`, если служба не остаётся запущенной.
 
 Служба принимает управляющие коды SCM `STOP`, `SHUTDOWN`, `PAUSE` / `CONTINUE` и
-`INTERROGATE` (`sc.exe interrogate nfrp-server`); `PARAMCHANGE` только
+`INTERROGATE` (`sc.exe interrogate frpx-server`); `PARAMCHANGE` только
 подтверждается без перечитывания конфига.
 
 SCM запускает службу командной строкой:
 
 ```text
-"C:\path\to\nfrp-server.exe" service run --name "nfrp-server" --config "C:\ProgramData\nfrp\frps.toml"
+"C:\path\to\frpx-server.exe" service run --name "frpx-server" --config "C:\ProgramData\frpx\frps.toml"
 ```
 
 Записанный путь к конфигу — канонический абсолютный путь (в Windows обычно с
@@ -552,7 +576,7 @@ SCM запускает службу командной строкой:
 Используйте уникальное имя; если не уверены — сначала `sc.exe qc X`.
 Редактирование файла конфигурации не является событием SCM: используйте
 собственную горячую перезагрузку бинарника, где она включена (например,
-`nfrp-client reload` или панель), либо `service stop`, затем `service start`.
+`frpx-client reload` или панель), либо `service stop`, затем `service start`.
 Управление `PARAMCHANGE` в SCM только подтверждается и не перечитывает конфиг;
 смена зарегистрированного пути к конфигу требует удаления и повторной установки
 службы.
@@ -563,7 +587,7 @@ SCM запускает службу командной строкой:
 возобновляет её. Пауза **не** замораживает весь трафик, и её смысл различается
 для двух бинарников:
 
-| | `nfrp-server service pause` | `nfrp-client service pause` |
+| | `frpx-server service pause` | `frpx-client service pause` |
 |---|---|---|
 | Существующие туннели | Продолжают пересылку: уже установленные управляющие/рабочие соединения, сессии QUIC/KCP и задачи relay не прерываются. | Управляющая сессия прерывается, но уже установленные рабочие релеи и открытые visitor-соединения продолжают работать до закрытия. Кэш P2P tunnel-manager для приостановленной сессии очищается; выполняющиеся P2P-задачи не прерываются. |
 | Новые соединения основного протокола | Ожидают: цикл `accept` TCP-порта и слушатели QUIC и KCP приостановлены, поэтому новые входы — а при `tcpMux = false` и новые TCP-рабочие соединения — не обрабатываются до `continue`. Соединение, успевшее завершить TCP-рукопожатие или достичь слушателя прямо перед паузой, удерживается и обрабатывается после `continue`. | Новые visitor-соединения ждут следующую управляющую сессию. До `continue` новая управляющая сессия и рабочие соединения не создаются. |
@@ -574,7 +598,7 @@ SCM запускает службу командной строкой:
 `service pause` возвращает управление, когда SCM сообщает состояние паузы;
 `sc.exe query <name>` в этот момент показывает `PAUSED`, а `service status`
 выводит состояние строчными буквами (`running` / `paused` / `stopped` и т. п.;
-например, `服务「nfrp-server」状态：paused`). Сервер, приостановленный так,
+например, `服务「frpx-server」状态：paused`). Сервер, приостановленный так,
 продолжает обслуживать отдельные vhost-слушатели и другие порты вне основных
 входов протокола — если нужно полностью прекратить трафик, используйте
 `service stop`. При `tcpMux = true` (по умолчанию) новые рабочие потоки
@@ -604,7 +628,7 @@ visitor-соединения ждут следующую сессию.
 проверяет, кто может его записывать. Локальный непривилегированный пользователь,
 который может заменить файл, получает выполнение кода от имени NETWORK SERVICE.
 Размещайте бинарник в каталоге под контролем администратора (например,
-`C:\Program Files\FrpX` или `C:\ProgramData\nfrp` с ограниченной записью) и
+`C:\Program Files\FrpX` или `C:\ProgramData\frpx` с ограниченной записью) и
 не разрешайте другим локальным пользователям запись в конфиг, сертификаты/ключи,
 входные данные `tokenSource`, include-файлы и данные плагинов — команды
 `tokenSource` и плагины работают от имени NETWORK SERVICE.
@@ -643,7 +667,7 @@ NETWORK SERVICE ещё нет покрывающего allow-ACE; затем DAC
 ```powershell
 # Файлы, на которые ссылается конфиг (TLS-сертификаты / ключи / CA, tokenSource,
 # include, свои страницы ошибок, плагины): только чтение + выполнение.
-icacls "C:\ProgramData\nfrp\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\ProgramData\frpx\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
 ```
 
 `*S-1-5-20` — известный SID учётной записи Network Service (английское отображаемое
@@ -653,7 +677,7 @@ icacls "C:\ProgramData\nfrp\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
 Процессу также нужно право **записи** туда, куда он пишет; `(M)` выдавайте только
 этим каталогам:
 
-- `[log] to` (путь к файлу, например `C:\ProgramData\nfrp\logs\frps.log`) и его
+- `[log] to` (путь к файлу, например `C:\ProgramData\frpx\logs\frps.log`) и его
   каталогу. Без `[log] to` вывод идёт в stdout — у службы нет консоли, поэтому
   эти строки теряются. Служба не пишет в журнал событий Windows автоматически.
 - `[audit] path` на сервере, если включён журнал аудита.
@@ -661,19 +685,19 @@ icacls "C:\ProgramData\nfrp\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
   прокси/visitor'ы.
 - Иным настроенным путям вывода (например, каталогу состояния плагина).
 
-Минимальный по правам вариант — отдельный каталог в `C:\ProgramData\nfrp`:
+Минимальный по правам вариант — отдельный каталог в `C:\ProgramData\frpx`:
 
 ```powershell
 # Конфиг / сертификаты: только чтение + выполнение; наследуется новыми файлами.
-icacls "C:\ProgramData\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\ProgramData\frpx" /grant "*S-1-5-20:(OI)(CI)(RX)"
 
 # Логи (и аудит): каталог, доступный для записи.
-New-Item -ItemType Directory -Force C:\ProgramData\nfrp\logs | Out-Null
-icacls "C:\ProgramData\nfrp\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\ProgramData\frpx\logs | Out-Null
+icacls "C:\ProgramData\frpx\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
 
 # Только если клиент использует [store].
-New-Item -ItemType Directory -Force C:\ProgramData\nfrp\store | Out-Null
-icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\ProgramData\frpx\store | Out-Null
+icacls "C:\ProgramData\frpx\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 ```
 
 `(OI)(CI)` наследует ACE на файлы и подкаталоги; `(RX)` — чтение/выполнение,
@@ -759,7 +783,7 @@ icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 |---|---|---|
 | Панель слушает не loopback и нет `dashboard_user` | Отказ запуска | Задать учётные данные / `bind_addr = "127.0.0.1"` / явно указать `allow_insecure_dashboard = true` |
 | Клиентский `[webServer]` слушает не loopback без учётных данных | Отказ запуска | Аварийный переключатель: `allowInsecureRemote = true` |
-| Эндпоинты записи локального интерфейса | Для запросов из браузера нужен `X-Nfrp-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать | Добавить в браузерные/JS-клиенты; официальным CLI/SDK не требуется |
+| Эндпоинты записи локального интерфейса | Для запросов из браузера нужен `X-Frpx-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать | Добавить в браузерные/JS-клиенты; официальным CLI/SDK не требуется |
 | Пустой token при **явной** привязке к внешнему адресу | Отказ запуска | Задать token / привязать к loopback / явно указать `allow_insecure_no_auth = true` |
 | Опечатки в ключах `[acl]` | Теперь ошибка (раньше молча игнорировались) | Исправить написание |
 
@@ -856,9 +880,9 @@ Round 28 закрыл оставшиеся различия в HTTP, admin API, 
 - **HTTP.sys**: префикс `https://` сначала завершает TLS, поэтому принимает только `wss` / `http-upgrade-tls`; открытые `websocket` / `http-upgrade` соответствуют только `http://`. Полностью прочитанные fixed/chunked POST/PUT сохраняют keep-alive; некорректные заголовки/фрейминг ответа upstream отклоняются fail closed; POST без body и без `Content-Length` по-прежнему получает 411 от HTTP.sys (добавьте `Content-Length: 0`). Автоперехват HTTPS требует SSL-привязки, покрывающей все выведенные хосты-префиксы. Ctrl+C до 5 с дренирует запросы raw TCP/vhost и HTTP.sys (best-effort; официальный frp не дренирует); гонка завершения yamux пока не устранена.
 - **Vhost HTTP**: `X-Forwarded-For` дописывает peer; `X-Forwarded-Host` / `X-Forwarded-Proto` перезаписываются исходными Host/scheme; `Forwarded` удаляется; `X-Real-IP` передаётся только от клиента (автоматически не добавляется). `hostHeaderRewrite` меняет `Host` после снятия `X-Forwarded-Host`. `OPTIONS *` отвечает 200 до маршрутизации/аутентификации. 401/407 используют realm `Restricted`, текстовое тело как в Go и сохраняют keep-alive. Автоматический gzip-nego/decode соответствует Go (HEAD/Range не добавляют `Accept-Encoding`). Версия status-line ответа нормализуется под версию запроса (1.0 или 1.1); CL+TE в ответах принимается (TE главнее, CL удаляется), одинаковые CL схлопываются, 204/304 подавляют CL. В Round 29 CL+TE и одинаковые дубли CL в запросах нормализуются, не-chunked TE даёт 501 (см. ниже).
 - **pprof и статика**: `/debug/pprof/profile` по умолчанию 30 с; положительное ожидание ограничено 300 с, переполнение Go `int64` duration завершается сразу; долгие запросы используют отдельный шлюз на 16 слотов и получают 503 при заполнении. `profile` — нативная выборка на 64-битных Unix x86_64/aarch64; на остальных платформах (включая Windows) возвращается структурно валидный синтетический pprof (200). `trace` возвращает валидный синтетический Go 1.26 execution trace v2 (200, открывается в `go tool trace`). `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` возвращают валидный синтетический pprof. pprof у `webServer` анонимный; у `metricsServer` нужен его Basic Auth. `assetsDir` у `webServer` сервера и клиента использует официальную схему (`/` → 301 `/static/`, файлы в `/static/*`), только GET (HEAD 405), с защитой от traversal/символических ссылок; отсутствующие пути — 404.
-- **Клиентский admin API и CLI**: `GET /api/status` по умолчанию отдаёт официальную map `{proxyType: [...]}`; богатое состояние FrpX — через `?format=nfrp`. Запись из браузера требует loopback `Origin` и `X-Nfrp-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать. `--api-timeout` принимает Go duration для `status` / `stop` / `reload`. Ошибки использования — код 1, `--help` / `-v` — 0; `nfrp-client nathole` печатает help и выходит с 0. Локальный вебсервер ограничен 128 одновременными соединениями и 10 с на чтение всего запроса. Файл `[store]` — официальный JSON frpc (`proxies` + `visitors`, camelCase `localIP` / `localPort`), с `.bak` перед миграцией/перезаписью; поддерживаются `/api/store/proxies*` и `/api/store/visitors*`.
-- **Числовые поля**: поля Go `int64` принимают отрицательные значения при parse/verify и сохраняют семантику upstream во время работы (QUIC-поля так же); integral floats вроде `7000.0` / `1e3` принимаются, `7000.5` отклоняется. `serverPort` — `int64`: `-1`, `65536` и т. п. проходят verify и падают при dial; `0` превращается в 7000. `remotePort` остаётся `u16` с ранней проверкой (`-1` отклоняется при parse/verify). `nfrp-server verify` без `-c` печатает “the configuration file is not specified” и выходит с 0; `verify -c` игнорирует лишние config-флаги, как официальный.
-- **OIDC / VirtualNet / плагины**: на Windows читаются оба хранилища ROOT — CurrentUser и LocalMachine; `useSystemCa` использует тот же загрузчик. В OIDC `trustedCaFile` заменяет системные корни (семантика upstream). Официальный OIDC-клиент frpc сохраняет свои wire-имена прокси (без subject-префикса); клиенты FrpX — с subject-namespace. VirtualNet поддерживает IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`, ICMPv6/ND); имена Wintun — `nfrp-<pid>-<seq>-<rand>`; visitor `virtual_net` идёт через `vnet_port`, а не stcp. Собственная control-плоскость VirtualNet **несовместима с официальным frp** (формат кадров тот же, канал управления другой). `https2http` / `https2https` по умолчанию предлагают ALPN `h2` + `http/1.1`; `enableHTTP2 = false` оставляет только `http/1.1`; несовпадение SNI/Host даёт 421. `static_file` соответствует официальным prefix/GET-only с Range, If-Modified-Since и 404; `http_proxy` — HTTP/1.1 с CONNECT. KCP использует FEC kcp-go 10+3 и TLS при `tls.enable=true` с первым байтом `0x17`, совместим с официальными пирами. QUIC при `tls.enable=false` игнорирует CA/сертификат/`useSystemCa` и работает с insecure-skip-verify без клиентского сертификата (QUIC остаётся зашифрованным).
+- **Клиентский admin API и CLI**: `GET /api/status` по умолчанию отдаёт официальную map `{proxyType: [...]}`; богатое состояние FrpX — через `?format=frpx`. Запись из браузера требует loopback `Origin` и `X-Frpx-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать. `--api-timeout` принимает Go duration для `status` / `stop` / `reload`. Ошибки использования — код 1, `--help` / `-v` — 0; `frpx-client nathole` печатает help и выходит с 0. Локальный вебсервер ограничен 128 одновременными соединениями и 10 с на чтение всего запроса. Файл `[store]` — официальный JSON frpc (`proxies` + `visitors`, camelCase `localIP` / `localPort`), с `.bak` перед миграцией/перезаписью; поддерживаются `/api/store/proxies*` и `/api/store/visitors*`.
+- **Числовые поля**: поля Go `int64` принимают отрицательные значения при parse/verify и сохраняют семантику upstream во время работы (QUIC-поля так же); integral floats вроде `7000.0` / `1e3` принимаются, `7000.5` отклоняется. `serverPort` — `int64`: `-1`, `65536` и т. п. проходят verify и падают при dial; `0` превращается в 7000. `remotePort` остаётся `u16` с ранней проверкой (`-1` отклоняется при parse/verify). `frpx-server verify` без `-c` печатает “the configuration file is not specified” и выходит с 0; `verify -c` игнорирует лишние config-флаги, как официальный.
+- **OIDC / VirtualNet / плагины**: на Windows читаются оба хранилища ROOT — CurrentUser и LocalMachine; `useSystemCa` использует тот же загрузчик. В OIDC `trustedCaFile` заменяет системные корни (семантика upstream). Официальный OIDC-клиент frpc сохраняет свои wire-имена прокси (без subject-префикса); клиенты FrpX — с subject-namespace. VirtualNet поддерживает IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`, ICMPv6/ND); имена Wintun — `frpx-<pid>-<seq>-<rand>`; visitor `virtual_net` идёт через `vnet_port`, а не stcp. Собственная control-плоскость VirtualNet **несовместима с официальным frp** (формат кадров тот же, канал управления другой). `https2http` / `https2https` по умолчанию предлагают ALPN `h2` + `http/1.1`; `enableHTTP2 = false` оставляет только `http/1.1`; несовпадение SNI/Host даёт 421. `static_file` соответствует официальным prefix/GET-only с Range, If-Modified-Since и 404; `http_proxy` — HTTP/1.1 с CONNECT. KCP использует FEC kcp-go 10+3 и TLS при `tls.enable=true` с первым байтом `0x17`, совместим с официальными пирами. QUIC при `tls.enable=false` игнорирует CA/сертификат/`useSystemCa` и работает с insecure-skip-verify без клиентского сертификата (QUIC остаётся зашифрованным).
 
 ## Round 29: соответствие официальному frp v0.72.1
 
@@ -899,18 +923,18 @@ CI, что именно покрывает проверка зависимост
 Цифры производительности измерены, а не предположены; результаты round-11 и
 повторная проверка round-12 — в [QUALITY.md](QUALITY.md).
 
-- **Память зависит от нагрузки**: 3,5 МБ — это сервер без клиента; с nfrp-client и
+- **Память зависит от нагрузки**: 3,5 МБ — это сервер без клиента; с frpx-client и
   100 туннелями — 7,4–11,5 МиБ. Каждый активный релей добавляет примерно 224–244 КиБ
   RSS сервера (буферы relay 2 × 128 КиБ).
 - **По умолчанию I/O — штатные Tokio/mio; Linux `io_uring` — опциональный raw-TCP бэкенд
   (по умолчанию выключен)**: сокеты Linux используют epoll через mio; сокеты Windows —
   готовность IOCP через mio (I/O driver Tokio, а не собственный IOCP и не overlapped
   `WSARecv`/`WSASend`). В Linux есть опциональный relay-бэкенд `io_uring`: соберите с
-  `--features nfrp-common/io-uring` и задайте `NFRP_IO_URING=auto` (или `require`;
+  `--features frpx-common/io-uring` и задайте `FRPX_IO_URING=auto` (или `require`;
   без переменной / `off` остаётся epoll); он работает только когда оба конца — голые
   `TcpStream`. TLS / yamux / шифрование / сжатие / ограничение полосы остаются на epoll.
   `auto` откатывается на epoll только при ошибке установки ring; по умолчанию это
-  fixed-buffer READ/WRITE, опционально `NFRP_IO_URING_SPLICE=1` (по умолчанию выкл.)
+  fixed-buffer READ/WRITE, опционально `FRPX_IO_URING_SPLICE=1` (по умолчанию выкл.)
   включает `IORING_OP_SPLICE` pipe zero-copy с автоматическим fallback внутри ring.
   При стандартных `tls_enable=true` + `tcp_mux=true` рабочие потоки обёрнуты и io_uring
   недостижим — отключите оба параметра на обеих сторонах. Повторные замеры Round 29 на
@@ -920,9 +944,9 @@ CI, что именно покрывает проверка зависимост
   TUN в Linux по-прежнему `AsyncFd` с одним read/write на пакет (без io_uring);
   Wintun в Windows — выделенный блокирующий поток `WaitForMultipleObjectsEx` и
   ограниченный канал `mpsc`, не IOCP.
-- **Воспроизведение**: `python3 scripts/bench_mem.py --nfrp-bin-dir target/release`
+- **Воспроизведение**: `python3 scripts/bench_mem.py --frpx-bin-dir target/release`
   (VmRSS в Linux, опционально `--official-frps ...`) и
-  `python3 scripts/bench_relay.py --nfrp-bin-dir target/release` (loopback TCP goodput;
+  `python3 scripts/bench_relay.py --frpx-bin-dir target/release` (loopback TCP goodput;
   `--official-bin-dir ...`, `--encrypt`, `--no-tls`, `--no-tcp-mux`, `--rss`). Это не CI-гейты;
   указывайте хост, нагрузку и опции вместе с цифрами.
 
@@ -931,9 +955,9 @@ CI, что именно покрывает проверка зависимост
 ### Docker
 
 ```bash
-docker build -t nfrp .
+docker build -t frpx .
 docker run --rm -p 17000:17000 -p 17002:17002/udp \
-  -v $PWD/frps.toml:/etc/nfrp/frps.toml nfrp
+  -v $PWD/frps.toml:/etc/frpx/frps.toml frpx
 ```
 
 Образ работает от непривилегированного пользователя, использует многоэтапную
@@ -963,7 +987,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`;
   `network` — имя виртуальной сети;
   шлюз IPv6 `::1`, ответы на ICMPv6 echo и Neighbor Discovery). Имена адаптеров
-  Wintun уникальны: `nfrp-<pid>-<seq>-<rand>`. Visitor-плагин `virtual_net`
+  Wintun уникальны: `frpx-<pid>-<seq>-<rand>`. Visitor-плагин `virtual_net`
   обрабатывается нативным VirtualNet через `vnet_port`, а не stcp. Собственная control-плоскость
   VirtualNet **несовместима с официальным frp** (формат кадров одинаков, канал
   управления разный), поэтому по умолчанию обе стороны должны быть FrpX. В Round 29
@@ -1035,14 +1059,3 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
 ## Лицензия
 
 Проект распространяется под [Apache License 2.0](LICENSE).
-
-```
-Copyright 2026 nfrp contributors
-```
-
----
-
-<p align="center">
-  Made by <a href="AUTHOR.md">Nu0vo1212</a> ·
-  <a href="https://nu0vo.xyz">nu0vo.xyz</a>
-</p>

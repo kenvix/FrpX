@@ -13,16 +13,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nfrp_common::auth::oidc::{
+use frpx_common::auth::oidc::{
     subject_from_access_token_unverified, OidcVerifier, ServerOidcConfig,
 };
-use nfrp_common::config::ClientConfig;
-use nfrp_common::frp::conn::{
+use frpx_common::config::ClientConfig;
+use frpx_common::frp::conn::{
     client_handshake_with_run_id_user, server_handshake_authz_ext, ServerAccept,
 };
-use nfrp_common::frp::msg::{FrpMessage, LoginResp, NfrpCaps};
-use nfrp_common::frp::WireVersion;
-use nfrp_common::security::{AuthProvider, Credential, Role};
+use frpx_common::frp::msg::{FrpMessage, FrpxCaps, LoginResp};
+use frpx_common::frp::WireVersion;
+use frpx_common::security::{AuthProvider, Credential, Role};
 
 fn verifier() -> Arc<OidcVerifier> {
     OidcVerifier::new(ServerOidcConfig {
@@ -56,7 +56,7 @@ async fn handshake(
             &client_user,
             &HashMap::new(),
             0,
-            NfrpCaps::default(),
+            FrpxCaps::default(),
             None,
             None,
         )

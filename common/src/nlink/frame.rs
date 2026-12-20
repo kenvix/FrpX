@@ -10,7 +10,7 @@
 //!   TLV*                 每个：u16 tag + u32 len + len 字节
 //!
 //! preamble（客户端 -> 服务端，紧贴在第一条协议消息之前）
-//!   [8]  magic          b"NFRPLNK1"
+//!   [8]  magic          b"FRPXLNK1"
 //!   u8   version
 //!   u64  caps
 //!   u8   flags          FLAG_ENABLED / FLAG_RESUME / FLAG_QUIC
@@ -306,7 +306,7 @@ pub const COMMIT_CHUNK_BUDGET: usize = MAX_FRAME - 4 - (6 + 2) * 2 - 6 - 16;
 const COMMIT_SINGLE_FRAME_BUDGET: usize = MAX_FRAME - 4 - 6;
 
 /// v2 名单载荷的魔数（含版本号）。
-const COMMIT_V2_MAGIC: &[u8; 8] = b"NFRPCMT2";
+const COMMIT_V2_MAGIC: &[u8; 8] = b"FRPXCMT2";
 
 /// `ResumeCommit` 名单载荷的编码。
 ///

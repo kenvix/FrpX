@@ -1652,7 +1652,7 @@ mod tests {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
-                "nfrp-dns-hosts-{}-{}-{tag}.txt",
+                "frpx-dns-hosts-{}-{}-{tag}.txt",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
@@ -2611,7 +2611,7 @@ mod tests {
         assert_eq!(cfg.ndots, 3);
 
         let missing = std::env::temp_dir().join(format!(
-            "nfrp-dns-resolv-missing-{}.conf",
+            "frpx-dns-resolv-missing-{}.conf",
             std::process::id()
         ));
         let fallback = SearchConfig::from_resolv_conf_file(&missing, Some("host.hostname.example"));
@@ -2634,7 +2634,7 @@ mod tests {
             return;
         };
         let suffix = suffix.trim_end_matches('.');
-        let short = format!("nfrp-search-probe-{}", std::process::id());
+        let short = format!("frpx-search-probe-{}", std::process::id());
         let fqdn = format!("{short}.{suffix}");
         let (dns_addr, seen) =
             spawn_named_mock_dns(mock_answers(&[(fqdn.as_str(), "198.51.100.61")])).await;

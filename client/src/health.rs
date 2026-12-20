@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use nfrp_common::config::{ClientConfig, ProxyConfig};
+use frpx_common::config::{ClientConfig, ProxyConfig};
 use tokio::{io::AsyncWriteExt, sync::watch, task::AbortHandle, time::Instant};
 use tracing::{info, warn};
 
@@ -492,14 +492,14 @@ fn local_addr_port(addr: &str) -> Option<u16> {
 /// TCP 探测：能连上就算活着（不发送任何数据，避免污染服务）。
 ///
 /// 整个探测（**含 DNS 解析**）共享同一个 `timeout` 截止时刻；多地址交给
-/// [`nfrp_common::httpc::connect_happy_eyeballs`] 错峰拨号：首地址立即尝试，
+/// [`frpx_common::httpc::connect_happy_eyeballs`] 错峰拨号：首地址立即尝试，
 /// 之后每 250ms 补下一个，任一成功即返回。原先串行 `for addr { connect }`
 /// 时，首个黑洞地址会把整份 timeout 耗尽，后面明明可用的 A/AAAA 永远没机会。
 async fn probe_tcp(addr: &str, timeout: Duration, dns_server: &str) -> bool {
     let deadline = Instant::now() + timeout;
     let addrs = match tokio::time::timeout_at(
         deadline,
-        nfrp_common::dns::resolve_all_with(dns_server, addr),
+        frpx_common::dns::resolve_all_with(dns_server, addr),
     )
     .await
     {
@@ -510,7 +510,7 @@ async fn probe_tcp(addr: &str, timeout: Duration, dns_server: &str) -> bool {
     if addrs.is_empty() {
         return false;
     }
-    nfrp_common::httpc::connect_happy_eyeballs(&addrs, Some(deadline))
+    frpx_common::httpc::connect_happy_eyeballs(&addrs, Some(deadline))
         .await
         .is_ok()
 }
@@ -531,14 +531,14 @@ async fn probe_tcp(addr: &str, timeout: Duration, dns_server: &str) -> bool {
 async fn probe_http(
     addr: &str,
     path: &str,
-    headers: &[nfrp_common::config::HttpHeader],
+    headers: &[frpx_common::config::HttpHeader],
     timeout: Duration,
     dns_server: &str,
 ) -> bool {
     let deadline = Instant::now() + timeout;
     let addrs = match tokio::time::timeout_at(
         deadline,
-        nfrp_common::dns::resolve_all_with(dns_server, addr),
+        frpx_common::dns::resolve_all_with(dns_server, addr),
     )
     .await
     {
@@ -559,7 +559,7 @@ async fn probe_http(
     let mut remaining = addrs;
     while !remaining.is_empty() {
         let Ok(mut s) =
-            nfrp_common::httpc::connect_happy_eyeballs(&remaining, Some(deadline)).await
+            frpx_common::httpc::connect_happy_eyeballs(&remaining, Some(deadline)).await
         else {
             // 剩余地址全部连不上，或 deadline 已到。
             return false;
@@ -609,9 +609,9 @@ async fn probe_http(
 async fn probe_http_stream(
     s: &mut tokio::net::TcpStream,
     path: &str,
-    headers: &[nfrp_common::config::HttpHeader],
+    headers: &[frpx_common::config::HttpHeader],
 ) -> bool {
-    use nfrp_common::http_relay::{HeadParts, HttpIo};
+    use frpx_common::http_relay::{HeadParts, HttpIo};
 
     let req = build_probe_request(path, headers);
     if s.write_all(req.as_bytes()).await.is_err() {
@@ -679,7 +679,7 @@ fn normalize_probe_path(path: &str) -> String {
 /// 变成多条请求，等于给本机 HTTP 管理面一个盲写入口（Round 27 finding）。
 /// 三个位置统一走 `strip_probe_controls`，路径再经 `normalize_probe_path`
 /// 补成 origin-form。
-fn build_probe_request(path: &str, headers: &[nfrp_common::config::HttpHeader]) -> String {
+fn build_probe_request(path: &str, headers: &[frpx_common::config::HttpHeader]) -> String {
     let path = normalize_probe_path(path);
     let mut req = format!("GET {path} HTTP/1.1\r\n");
     let mut host_written = false;
@@ -709,7 +709,7 @@ fn build_probe_request(path: &str, headers: &[nfrp_common::config::HttpHeader]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::config::ProxyConfig;
+    use frpx_common::config::ProxyConfig;
     use std::net::Ipv4Addr;
 
     /// 极端并发（多份客户端单测并行 + 高 test-threads）下的兜底等待上限。
@@ -723,8 +723,8 @@ mod tests {
     // 探测请求构造（对齐官方 HTTPHeaders）
     // ------------------------------------------------------------------
 
-    fn hdr(name: &str, value: &str) -> nfrp_common::config::HttpHeader {
-        nfrp_common::config::HttpHeader {
+    fn hdr(name: &str, value: &str) -> frpx_common::config::HttpHeader {
+        frpx_common::config::HttpHeader {
             name: name.into(),
             value: value.into(),
         }
@@ -747,11 +747,11 @@ mod tests {
     fn probe_request_includes_configured_headers() {
         let req = build_probe_request(
             "/healthz",
-            &[hdr("Authorization", "Bearer t0ken"), hdr("X-Src", "nfrp")],
+            &[hdr("Authorization", "Bearer t0ken"), hdr("X-Src", "frpx")],
         );
         assert!(req.starts_with("GET /healthz HTTP/1.1\r\n"), "{req:?}");
         assert!(req.contains("Authorization: Bearer t0ken\r\n"), "{req:?}");
-        assert!(req.contains("X-Src: nfrp\r\n"), "{req:?}");
+        assert!(req.contains("X-Src: frpx\r\n"), "{req:?}");
         // 没配 Host 时仍要有兜底
         assert!(req.contains("Host: healthcheck\r\n"), "{req:?}");
     }

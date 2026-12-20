@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Loopback TCP relay throughput benchmark (nfrp, optionally against official frp).
+"""Loopback TCP relay throughput benchmark (FrpX, optionally against official frp).
 
 Measures one TCP proxy end to end on 127.0.0.1:
 
@@ -30,19 +30,19 @@ same host, binaries, options and repeat count; the median is more useful than a
 single run.
 
 Usage:
-    # nfrp only (nfrp-server / nfrp-client in the directory)
-    python3 scripts/bench_relay.py --nfrp-bin-dir target/release
+    # frpx only (frpx-server / frpx-client in the directory)
+    python3 scripts/bench_relay.py --frpx-bin-dir target/release
 
-    # nfrp vs official frps + frpc on the same host
-    python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+    # frpx vs official frps + frpc on the same host
+    python3 scripts/bench_relay.py --frpx-bin-dir target/release \
         --official-bin-dir /opt/frp_0.72.1_linux_amd64
 
     # Compare a release-profile change on the encrypted path
-    python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+    python3 scripts/bench_relay.py --frpx-bin-dir target/release \
         --encrypt --mib 256 --repeat 3 --json bench-encrypt.json
 
     # Active-transfer server RSS (Linux), 10 concurrent streams
-    python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+    python3 scripts/bench_relay.py --frpx-bin-dir target/release \
         --streams 10 --mib 32 --rss
 
 Exit codes: 0 success / 2 platform, argument or binary problem / 3 runtime failure.
@@ -78,7 +78,7 @@ MIB = 1024 * 1024
 CHUNK_SIZE = 64 * 1024
 SETTLE_SECONDS = 0.3
 # Fixed pseudo-random payload: incompressible, and identical across trials.
-PAYLOAD = random.Random(0x4E465250).randbytes(CHUNK_SIZE)
+PAYLOAD = random.Random(0x46525058).randbytes(CHUNK_SIZE)
 
 
 # ---------------------------------------------------------------------------
@@ -162,13 +162,13 @@ def resolve_pair(bin_dir: Path, official: bool, label: str) -> tuple[Path, Path]
         if not (server.is_file() and client.is_file()):
             raise ValueError(f"{label} 目录里找不到 frps{ext} / frpc{ext}：{bin_dir}")
         return server, client
-    for server_name, client_name in (("nfrp-server", "nfrp-client"), ("frps", "frpc")):
+    for server_name, client_name in (("frpx-server", "frpx-client"), ("frps", "frpc")):
         server = bin_dir / f"{server_name}{ext}"
         client = bin_dir / f"{client_name}{ext}"
         if server.is_file() and client.is_file():
             return server, client
     raise ValueError(
-        f"目录里找不到 nfrp-server/nfrp-client（或 frps/frpc）：{bin_dir}"
+        f"目录里找不到 frpx-server/frpx-client（或 frps/frpc）：{bin_dir}"
     )
 
 
@@ -571,10 +571,10 @@ def run_trial(
 # ---------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Loopback TCP relay throughput benchmark (nfrp vs official frp)"
+        description="Loopback TCP relay throughput benchmark (FrpX vs official frp)"
     )
-    ap.add_argument("--nfrp-bin-dir", required=True,
-                    help="directory containing nfrp-server/nfrp-client (or frps/frpc)")
+    ap.add_argument("--frpx-bin-dir", required=True,
+                    help="directory containing frpx-server/frpx-client (or frps/frpc)")
     ap.add_argument("--official-bin-dir",
                     help="optional directory containing official frps/frpc for comparison")
     ap.add_argument("--mib", type=int, default=256,
@@ -612,11 +612,11 @@ def main() -> int:
         return 2
 
     try:
-        nfrp_server, nfrp_client = resolve_pair(
-            Path(args.nfrp_bin_dir), official=False, label="--nfrp-bin-dir"
+        frpx_server, frpx_client = resolve_pair(
+            Path(args.frpx_bin_dir), official=False, label="--frpx-bin-dir"
         )
         impls = [
-            Impl("nfrp", nfrp_server, nfrp_client, official=False),
+            Impl("FrpX", frpx_server, frpx_client, official=False),
         ]
         if args.official_bin_dir:
             official_server, official_client = resolve_pair(
@@ -635,7 +635,7 @@ def main() -> int:
               file=sys.stderr)
         want_rss = False
 
-    work = Path(tempfile.mkdtemp(prefix="nfrp-bench-relay-"))
+    work = Path(tempfile.mkdtemp(prefix="frpx-bench-relay-"))
     host = {
         "platform": platform.platform(),
         "machine": platform.machine(),
@@ -650,8 +650,8 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         commit = ""
 
-    print(f"nfrp 服务端：{nfrp_server} ({nfrp_server.stat().st_size} B)")
-    print(f"nfrp 客户端：{nfrp_client} ({nfrp_client.stat().st_size} B)")
+    print(f"FrpX 服务端：{frpx_server} ({frpx_server.stat().st_size} B)")
+    print(f"FrpX 客户端：{frpx_client} ({frpx_client.stat().st_size} B)")
     if len(impls) > 1:
         print(f"官方服务端：{impls[1].server} ({impls[1].server.stat().st_size} B)")
         print(f"官方客户端：{impls[1].client} ({impls[1].client.stat().st_size} B)")
@@ -735,8 +735,8 @@ def main() -> int:
                 f"{item['min_mibps']:.2f} | {item['max_mibps']:.2f} |"
             )
     if len(impls) == 2:
-        ratio = summary["nfrp"]["median_mibps"] / summary["official"]["median_mibps"]
-        print(f"\nnfrp / official median throughput ratio: {ratio:.2f}x")
+        ratio = summary["FrpX"]["median_mibps"] / summary["official"]["median_mibps"]
+        print(f"\nFrpX / official median throughput ratio: {ratio:.2f}x")
 
     print(
         "\n口径：回环 TCP、Python 对端/后端、默认 v1 协议；耗时只算传输阶段，"

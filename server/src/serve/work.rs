@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{FrpConn, CONN_WRITE_TIMEOUT},
@@ -149,7 +149,7 @@ async fn handle_work_inner(
     // 会话协商了 `identity` 才要求令牌。令牌绑定 `run_id + user + 过期时间`，
     // 由服务端 HMAC 签发 —— 比"源 IP 相同"强得多：拿到 run_id 也伪造不出来，
     // 而且过期就作废。官方 frpc 不会协商这个能力，所以永远走不到这里。
-    if client.nlink_has(nfrp_common::nlink::CAP_IDENTITY) {
+    if client.nlink_has(frpx_common::nlink::CAP_IDENTITY) {
         let rt = registry.nlink();
         // `nlink` feature 关掉时 NewWorkConn 没有同名字段，只提供 `nlink()`
         // 只读访问器（恒为 None）；两种配置下都要能编译。
@@ -178,7 +178,7 @@ async fn handle_work_inner(
     // 可以拒绝（例如池被盗用）或改写 run_id / privilege_key。
     if !registry.plugins().is_empty() {
         let plugins = registry.plugins();
-        let user = nfrp_common::plugin::user_info(
+        let user = frpx_common::plugin::user_info(
             &Login {
                 user: client.user.clone(),
                 metas: client.login_metas(),
@@ -186,9 +186,9 @@ async fn handle_work_inner(
             },
             &client.run_id(),
         );
-        let content = nfrp_common::plugin::content_with_user(&msg, user)?;
+        let content = frpx_common::plugin::content_with_user(&msg, user)?;
         let new_content = plugins
-            .handle_mutable(nfrp_common::plugin::OP_NEW_WORK_CONN, content)
+            .handle_mutable(frpx_common::plugin::OP_NEW_WORK_CONN, content)
             .await
             .map_err(|e| anyhow!("HTTP 插件拒绝工作连接：{e}"))?;
         msg = serde_json::from_value(new_content).context("插件返回的 NewWorkConn 内容无法解析")?;
@@ -236,7 +236,7 @@ async fn handle_work_inner(
     // token 为空且未开 NewWorkConns：登录阶段本就不校验凭证（"空 token =
     // 不做认证"）。保持旧语义 —— 带不带凭证都只查同源 IP，避免误拒
     // "服务端关闭认证、客户端仍配了 token" 的部署。
-    let legacy_token_no_secret = sec.auth_method() == nfrp_common::security::AuthMethod::Token
+    let legacy_token_no_secret = sec.auth_method() == frpx_common::security::AuthMethod::Token
         && sec.auth().secret().is_empty();
 
     if nwc_required || (!msg.privilege_key.is_empty() && !legacy_token_no_secret) {
@@ -268,7 +268,7 @@ async fn handle_work_inner(
         );
         anyhow::bail!("该会话声明了工作连接凭证能力，但本次工作连接未携带凭证");
     } else if peer.ip() != client.peer_ip() {
-        // 没声明这个能力（官方 frpc、或老版 NFRP）：官方默认**不带凭证**，
+        // 没声明这个能力（官方 frpc、或老版 FrpX）：官方默认**不带凭证**，
         // 所以不能拦。退而求其次 —— 要求同源 IP。
         //
         // **把"可能是误拒"说清楚**。
@@ -458,7 +458,7 @@ pub(super) async fn reject_with(
 ///
 /// 短名逐字不变，因此普通长度代理的拒绝文案与旧版完全一致。
 fn shorten_visitor_error_name(shown: String, proxy_name: &str) -> String {
-    let short = nfrp_common::security::error_display_name(proxy_name);
+    let short = frpx_common::security::error_display_name(proxy_name);
     if short == proxy_name {
         shown
     } else {
@@ -472,8 +472,8 @@ fn shorten_visitor_error_name(shown: String, proxy_name: &str) -> String {
 /// v1 的消息体上限由控制会话协商决定（默认 10,240，`udp_large` 66,060）。
 fn visitor_resp_body_limit(conn: &FrpConn) -> usize {
     match conn.version() {
-        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
-        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+        frpx_common::frp::WireVersion::V2 => frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        frpx_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
     }
 }
 
@@ -830,8 +830,8 @@ pub(super) async fn handle_visitor(
         let (stream, leftover) = conn.into_stream();
         let key = msg
             .use_encryption
-            .then(|| nfrp_common::frp::v1::derive_key(entry.secret_key.as_bytes()));
-        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
+            .then(|| frpx_common::frp::v1::derive_key(entry.secret_key.as_bytes()));
+        let wrapped = frpx_common::frp::proxy_stream::ProxyStream::new(
             PrefixedStream::new(leftover, stream),
             key,
             msg.use_compression,
@@ -891,7 +891,7 @@ pub(super) async fn handle_visitor(
     let (stream, leftover) = conn.into_stream();
     let (use_encryption, use_compression) = entry.client.proxy_flags(&entry.proxy_name);
     let data_key = use_encryption
-        .then(|| nfrp_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes()));
+        .then(|| frpx_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes()));
     let user = PendingUser {
         proxy: entry.proxy_name.clone(),
         proxy_type: entry.proxy_type.clone(),
@@ -932,7 +932,7 @@ mod tests {
 
     use super::*;
     use crate::{pool::WorkItem, visitor::VisitorEntry};
-    use nfrp_common::{
+    use frpx_common::{
         config::{HttpPluginConfig, ServerConfig},
         frp::{
             msg::{auth_key, NewVisitorConn, NewVisitorConnResp, StartWorkConn},
@@ -951,7 +951,7 @@ mod tests {
             run_id,
             user,
             registry,
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             false,
         )
     }
@@ -960,7 +960,7 @@ mod tests {
         run_id: &str,
         user: &str,
         registry: &Registry,
-        caps: nfrp_common::frp::msg::NfrpCaps,
+        caps: frpx_common::frp::msg::FrpxCaps,
         udp_binary: bool,
     ) -> Arc<ClientState> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1048,7 +1048,7 @@ mod tests {
             peer,
             registry,
             provider,
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             false,
             false,
         )
@@ -1063,7 +1063,7 @@ mod tests {
         peer: SocketAddr,
         registry: Arc<Registry>,
         provider: Arc<ClientState>,
-        visitor_caps: nfrp_common::frp::msg::NfrpCaps,
+        visitor_caps: frpx_common::frp::msg::FrpxCaps,
         visitor_udp_binary: bool,
         use_encryption: bool,
     ) -> VisitorRun {
@@ -1107,7 +1107,7 @@ mod tests {
         let server_visitor_conn = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
         let mut visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
 
-        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let ts = frpx_common::util::now_unix_secs() as i64;
         let msg = NewVisitorConn {
             run_id: visitor_run_id.into(),
             proxy_name: wire_name,
@@ -1146,9 +1146,9 @@ mod tests {
         // 测试侧同样要在读完明文 Resp 后包一层，才能与服务端解出的字节对齐。
         if use_encryption {
             let (stream, leftover) = visitor_conn.into_stream();
-            let key = nfrp_common::frp::v1::derive_key(b"visitor-secret");
-            let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
-                nfrp_common::frp::stream::PrefixedStream::new(leftover, stream),
+            let key = frpx_common::frp::v1::derive_key(b"visitor-secret");
+            let wrapped = frpx_common::frp::proxy_stream::ProxyStream::new(
+                frpx_common::frp::stream::PrefixedStream::new(leftover, stream),
                 Some(key),
                 false,
             );
@@ -1309,7 +1309,7 @@ mod tests {
         let (server_io, client_io) = tokio::io::duplex(256 * 1024);
         let server_conn = FrpConn::new(Box::pin(server_io), WireVersion::V2);
         let mut client_conn = FrpConn::new(Box::pin(client_io), WireVersion::V2);
-        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let ts = frpx_common::util::now_unix_secs() as i64;
         let msg = NewVisitorConn {
             run_id: "visitor-wire-run".into(),
             proxy_name: "bob.sudp".into(),
@@ -1366,7 +1366,7 @@ mod tests {
             name: "capture".into(),
             addr: plugin_url,
             path: String::new(),
-            ops: vec![nfrp_common::plugin::OP_NEW_WORK_CONN.into()],
+            ops: vec![frpx_common::plugin::OP_NEW_WORK_CONN.into()],
             tls_verify: false,
         }])
         .expect("构造插件管理器");
@@ -1374,7 +1374,7 @@ mod tests {
 
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let conn = FrpConn::new(Box::pin(server_io), WireVersion::V1);
-        let msg = nfrp_common::frp::msg::NewWorkConn {
+        let msg = frpx_common::frp::msg::NewWorkConn {
             run_id: "work-meta-run".into(),
             ..Default::default()
         };
@@ -1397,7 +1397,7 @@ mod tests {
             .split_once("\r\n\r\n")
             .expect("插件请求应含 HTTP 头与 JSON 体");
         let json: serde_json::Value = serde_json::from_str(body).expect("插件请求体不是 JSON");
-        assert_eq!(json["op"], nfrp_common::plugin::OP_NEW_WORK_CONN);
+        assert_eq!(json["op"], frpx_common::plugin::OP_NEW_WORK_CONN);
         assert_eq!(json["content"]["user"]["user"], "bob");
         assert_eq!(json["content"]["user"]["run_id"], "work-meta-run");
         assert_eq!(
@@ -1569,7 +1569,7 @@ mod tests {
     #[tokio::test]
     async fn work_conn_inherits_v1_udp_large_cap() {
         let registry = Arc::new(Registry::unlimited());
-        let caps = nfrp_common::frp::msg::NfrpCaps {
+        let caps = frpx_common::frp::msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             ..Default::default()
@@ -1598,17 +1598,17 @@ mod tests {
         assert!(work.conn.udp_large_cap(), "工作连接应继承 udp_large");
         assert_eq!(
             work.conn.v1_max_msg_len(),
-            nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH
+            frpx_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH
         );
 
         // 对端发 65,507 B 的二进制 UDP 帧：服务端工作连接必须完整收到。
         let mut peer = FrpConn::new(Box::pin(peer_io), WireVersion::V1);
         peer.set_v1_udp_binary(true);
         peer.set_udp_large(true);
-        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+        let payload: Vec<u8> = (0..frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
             .map(|i| (i % 251) as u8)
             .collect();
-        let pkt = nfrp_common::frp::msg::UdpPacket::new(
+        let pkt = frpx_common::frp::msg::UdpPacket::new(
             &payload,
             &"[2001:db8::1]:65535".parse().unwrap(),
         );
@@ -1632,7 +1632,7 @@ mod tests {
     #[tokio::test]
     async fn sudp_conns_inherit_v1_udp_large_and_relay_65507() {
         let registry = Arc::new(Registry::unlimited());
-        let caps = nfrp_common::frp::msg::NfrpCaps {
+        let caps = frpx_common::frp::msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             ..Default::default()
@@ -1649,11 +1649,11 @@ mod tests {
             c.set_v1_udp_binary(true);
             c.set_udp_large(true);
         }
-        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+        let payload: Vec<u8> = (0..frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
             .map(|i| (i % 251) as u8)
             .collect();
         let pkt =
-            nfrp_common::frp::msg::UdpPacket::new(&payload, &"203.0.113.9:40001".parse().unwrap());
+            frpx_common::frp::msg::UdpPacket::new(&payload, &"203.0.113.9:40001".parse().unwrap());
         visitor_conn
             .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
             .await
@@ -1667,7 +1667,7 @@ mod tests {
             FrpMessage::UdpPacket(got) => {
                 assert_eq!(
                     got.payload().len(),
-                    nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
+                    frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
                 );
                 assert_eq!(got, pkt);
             }
@@ -1684,7 +1684,7 @@ mod tests {
     #[tokio::test]
     async fn sudp_visitor_v1_udp_large_survives_encryption_wrap() {
         let registry = Arc::new(Registry::unlimited());
-        let caps = nfrp_common::frp::msg::NfrpCaps {
+        let caps = frpx_common::frp::msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             ..Default::default()
@@ -1702,11 +1702,11 @@ mod tests {
             c.set_v1_udp_binary(true);
             c.set_udp_large(true);
         }
-        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+        let payload: Vec<u8> = (0..frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
             .map(|i| (i % 247) as u8)
             .collect();
         let pkt =
-            nfrp_common::frp::msg::UdpPacket::new(&payload, &"203.0.113.10:40002".parse().unwrap());
+            frpx_common::frp::msg::UdpPacket::new(&payload, &"203.0.113.10:40002".parse().unwrap());
         visitor_conn
             .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
             .await
@@ -1720,7 +1720,7 @@ mod tests {
             FrpMessage::UdpPacket(got) => {
                 assert_eq!(
                     got.payload().len(),
-                    nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
+                    frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
                 );
                 assert_eq!(got, pkt);
             }
@@ -1737,7 +1737,7 @@ mod tests {
     #[tokio::test]
     async fn udp_proxy_session_v1_udp_large_relays_65507_end_to_end() {
         let registry = Arc::new(Registry::unlimited());
-        let caps = nfrp_common::frp::msg::NfrpCaps {
+        let caps = frpx_common::frp::msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             ..Default::default()
@@ -1759,7 +1759,7 @@ mod tests {
             "bob.udp-large".to_string(),
             provider.clone(),
             registry.security(),
-            nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE,
+            frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE,
             registry.metrics(),
         );
 
@@ -1780,7 +1780,7 @@ mod tests {
         // 访客发 65,507 B UDP 数据报（IPv4 UDP 最大载荷）。
         let visitor = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let visitor_addr = visitor.local_addr().unwrap();
-        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+        let payload: Vec<u8> = (0..frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
             .map(|i| (i % 251) as u8)
             .collect();
         visitor.send_to(&payload, udp_addr).await.unwrap();
@@ -1797,7 +1797,7 @@ mod tests {
         };
         assert_eq!(
             pkt.payload().len(),
-            nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
+            frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
         );
         assert_eq!(pkt.payload(), &payload[..]);
         assert_eq!(
@@ -1807,20 +1807,20 @@ mod tests {
         );
 
         // 客户端 → 访客：用服务端给出的 remote_addr 回 65,507 B，服务端原样回写。
-        let reply: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+        let reply: Vec<u8> = (0..frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
             .map(|i| (i % 249) as u8)
             .collect();
-        let mut reply_pkt = nfrp_common::frp::msg::UdpPacket::new(&reply, &visitor_addr);
+        let mut reply_pkt = frpx_common::frp::msg::UdpPacket::new(&reply, &visitor_addr);
         reply_pkt.remote_addr = pkt.remote_addr.clone();
         peer.send_msg(&FrpMessage::UdpPacket(reply_pkt))
             .await
             .unwrap();
-        let mut buf = vec![0u8; nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE];
+        let mut buf = vec![0u8; frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE];
         let (n, from) = tokio::time::timeout(Duration::from_secs(10), visitor.recv_from(&mut buf))
             .await
             .expect("等待访客收到 65,507 B 回包超时")
             .expect("访客读 UDP 回包失败");
-        assert_eq!(n, nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE);
+        assert_eq!(n, frpx_common::frp::msg::MAX_UDP_PAYLOAD_SIZE);
         assert_eq!(&buf[..n], &reply[..]);
         assert_eq!(from, udp_addr);
 
@@ -1856,7 +1856,7 @@ mod tests {
             tx,
             Duration::from_secs(60),
             user_conn_timeout,
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             false,
             WireVersion::V1,
             conn_limit,
@@ -1900,7 +1900,7 @@ mod tests {
         let server_conn = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
         let visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
 
-        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let ts = frpx_common::util::now_unix_secs() as i64;
         let msg = NewVisitorConn {
             run_id: visitor_run_id.into(),
             proxy_name: format!("bob.{proxy_type}"),
@@ -2217,17 +2217,17 @@ mod tests {
         for (wire, limit, name_bytes) in [
             (
                 WireVersion::V1,
-                nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+                frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
                 9_000usize,
             ),
             (
                 WireVersion::V1,
-                nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+                frpx_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
                 60_000usize,
             ),
             (
                 WireVersion::V2,
-                nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+                frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
                 60_000usize,
             ),
         ] {
@@ -2287,17 +2287,17 @@ mod tests {
     fn oidc_test_registry(
         scopes: &[&str],
         run_id: &str,
-        caps: nfrp_common::frp::msg::NfrpCaps,
-        verifier: &Arc<nfrp_common::auth::oidc::OidcVerifier>,
+        caps: frpx_common::frp::msg::FrpxCaps,
+        verifier: &Arc<frpx_common::auth::oidc::OidcVerifier>,
     ) -> Arc<Registry> {
         let mut cfg = ServerConfig::default();
-        cfg.auth.method = nfrp_common::security::AuthMethod::Oidc;
+        cfg.auth.method = frpx_common::security::AuthMethod::Oidc;
         cfg.auth.oidc.issuer = "https://idp.test".into();
         cfg.auth.additional_scopes = scopes.iter().map(|s| s.to_string()).collect();
         let registry = Arc::new(Registry::unlimited());
         let sec = crate::guard::SecurityContext::from_config(&cfg).expect("构造 OIDC 安全上下文");
         *sec.auth.write().unwrap_or_else(|e| e.into_inner()) =
-            nfrp_common::security::AuthProvider::Oidc(verifier.clone());
+            frpx_common::security::AuthProvider::Oidc(verifier.clone());
         registry.set_security(Arc::new(sec));
         let client = test_client_with_caps(run_id, "victim", &registry, caps, false);
         assert!(registry.insert(client).is_some(), "登记客户端");
@@ -2308,7 +2308,7 @@ mod tests {
         token: &str,
         scopes: &[&str],
         run_id: &str,
-        caps: nfrp_common::frp::msg::NfrpCaps,
+        caps: frpx_common::frp::msg::FrpxCaps,
     ) -> Arc<Registry> {
         let mut cfg = ServerConfig {
             token: token.into(),
@@ -2354,8 +2354,8 @@ mod tests {
     #[tokio::test]
     async fn round23_token_new_work_conns_scope_requires_proof_with_freshness() {
         let token = "r23-workconn-secret";
-        let now = nfrp_common::util::now_unix_secs() as i64;
-        let plain = nfrp_common::frp::msg::NfrpCaps::default();
+        let now = frpx_common::util::now_unix_secs() as i64;
+        let plain = frpx_common::frp::msg::FrpxCaps::default();
 
         // 空凭证：同源 IP、未声明能力位（官方 frpc 形态）也必须拒。
         for (run, peer) in [
@@ -2408,9 +2408,9 @@ mod tests {
     #[tokio::test]
     async fn round23_token_default_scope_keeps_official_interop_and_claim_gate() {
         let token = "r23-default-token";
-        let now = nfrp_common::util::now_unix_secs() as i64;
-        let plain = nfrp_common::frp::msg::NfrpCaps::default();
-        let cred = nfrp_common::frp::msg::NfrpCaps {
+        let now = frpx_common::util::now_unix_secs() as i64;
+        let plain = frpx_common::frp::msg::FrpxCaps::default();
+        let cred = frpx_common::frp::msg::FrpxCaps {
             work_conn_cred: true,
             ..Default::default()
         };
@@ -2464,7 +2464,7 @@ mod tests {
     #[tokio::test]
     async fn round23_oidc_default_forged_nonempty_credential_rejected() {
         let verifier =
-            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+            frpx_common::auth::oidc::OidcVerifier::new(frpx_common::auth::oidc::ServerOidcConfig {
                 issuer: "https://idp.test".into(),
                 ..Default::default()
             })
@@ -2473,7 +2473,7 @@ mod tests {
         let registry = oidc_test_registry(
             &[],
             "run-oidc-forged",
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             &verifier,
         );
         let err = handle_work_for_auth(
@@ -2497,12 +2497,12 @@ mod tests {
     #[tokio::test]
     async fn round23_oidc_default_empty_credential_requires_claim_or_same_source_ip() {
         let verifier =
-            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+            frpx_common::auth::oidc::OidcVerifier::new(frpx_common::auth::oidc::ServerOidcConfig {
                 issuer: "https://idp.test".into(),
                 ..Default::default()
             })
             .expect("构造 OIDC verifier");
-        let caps_cred = nfrp_common::frp::msg::NfrpCaps {
+        let caps_cred = frpx_common::frp::msg::FrpxCaps {
             work_conn_cred: true,
             ..Default::default()
         };
@@ -2523,7 +2523,7 @@ mod tests {
         let registry = oidc_test_registry(
             &[],
             "run-oidc-ip",
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             &verifier,
         );
         let err = handle_work_for_auth(&registry, "run-oidc-ip", "", 0, "198.51.100.7:45678")
@@ -2536,7 +2536,7 @@ mod tests {
         let registry = oidc_test_registry(
             &[],
             "run-oidc-official",
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             &verifier,
         );
         handle_work_for_auth(&registry, "run-oidc-official", "", 0, "127.0.0.1:40000")
@@ -2549,7 +2549,7 @@ mod tests {
         let registry = oidc_test_registry(
             &[],
             "run-oidc-valid",
-            nfrp_common::frp::msg::NfrpCaps::default(),
+            frpx_common::frp::msg::FrpxCaps::default(),
             &verifier,
         );
         handle_work_for_auth(&registry, "run-oidc-valid", &tok, 0, "198.51.100.7:45678")
@@ -2563,13 +2563,13 @@ mod tests {
     #[tokio::test]
     async fn round23_oidc_new_work_conns_scope_requires_nonempty_proof() {
         let verifier =
-            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+            frpx_common::auth::oidc::OidcVerifier::new(frpx_common::auth::oidc::ServerOidcConfig {
                 issuer: "https://idp.test".into(),
                 ..Default::default()
             })
             .expect("构造 OIDC verifier");
         let tok = verifier.issue_token_for_test("victim");
-        let plain = nfrp_common::frp::msg::NfrpCaps::default();
+        let plain = frpx_common::frp::msg::FrpxCaps::default();
 
         // 空凭证 + 同源 IP + 未声明能力位：scope 开启时必须拒。
         verifier.bind_subject_for_test("run-nwc-empty", "victim");

@@ -76,9 +76,9 @@ use crate::error::{Error, Result};
 ///
 /// * **段名保留原始拼写**（官方 `InsensitiveSections: false`）—— `[MyProxy]`
 ///   产出的代理名就是 `MyProxy`，`start` / `serverName` 也按原始大小写精确匹配；
-///   只有 `[common]` / `DEFAULT` 这两个特殊段名额外接受大小写变体（NFRP 兼容扩展）；
+///   只有 `[common]` / `DEFAULT` 这两个特殊段名额外接受大小写变体（FrpX 兼容扩展）；
 /// * **键名折叠为 ASCII 小写**后再查（官方 `InsensitiveKeys: false` 其实区分大小写，
-///   但 NFRP 一直把 `Server_Addr` 当 `server_addr`，是更宽容的兼容扩展）；
+///   但 FrpX 一直把 `Server_Addr` 当 `server_addr`，是更宽容的兼容扩展）；
 /// * `IgnoreInlineComment: true` —— **不**剥行内注释（`a = b # c` 的值就是 `b # c`）；
 /// * 段前的裸键归 `DEFAULT` 段（对齐 ini.v1），而 `DEFAULT` 段会被当成"不是代理"跳过；
 /// * 同名段/键重复出现时**合并/覆盖**（取最后一个），与 ini.v1 的 `KeysHash()` 一致。
@@ -174,7 +174,7 @@ impl Ini {
     /// 取 `[common]` 段。
     ///
     /// 先精确找小写 `common`（官方 `GetSection("common")` 只认这个写法）；
-    /// 没有时再按 ASCII 大小写不敏感找 `[Common]` / `[COMMON]`（NFRP 兼容扩展）。
+    /// 没有时再按 ASCII 大小写不敏感找 `[Common]` / `[COMMON]`（FrpX 兼容扩展）。
     /// 两种写法同时存在时，`[common]` 是 common 段，其它大小写变体仍是普通代理段
     /// （与官方只把精确小写 `common` 当公共段的语义一致）。
     pub fn common_section(&self) -> Option<&IniSection> {
@@ -241,7 +241,7 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 ///
 /// 判定规则对应 `pkg/config/load.go: DetectLegacyINIFormat`：能被 INI 解析，
 /// 且存在 `[common]` 段（官方精确匹配小写；只写 `[Common]` 时官方会落入 TOML
-/// 分支并报错，NFRP 作为兼容扩展仍按 legacy 解析）。
+/// 分支并报错，FrpX 作为兼容扩展仍按 legacy 解析）。
 ///
 /// 注意官方是**先嗅探 INI、再考虑 TOML**（`LoadClientConfigResult` 里第一个分支
 /// 就是它），所以一份"恰好有 `[common]` 段"的 TOML 也会被当成 INI —— 我们保持
@@ -298,8 +298,8 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
             return None;
         }
 
-        // **键名统一小写**（NFRP 兼容扩展；官方 `InsensitiveKeys: false` 其实
-        // 只认 `ini` tag 里的小写键名，但 `Server_Addr` 在 NFRP 历来可用）。
+        // **键名统一小写**（FrpX 兼容扩展；官方 `InsensitiveKeys: false` 其实
+        // 只认 `ini` tag 里的小写键名，但 `Server_Addr` 在 FrpX 历来可用）。
         // 而这里原先严格区分大小写，于是 `admin_addr` / `Admin_Addr` /
         // `ADMIN_ADDR` 只有一种写法能生效。
         //
@@ -369,7 +369,7 @@ fn put_str(out: &mut toml::Table, sec: &IniSection, ini_key: &str, native: &str)
 /// * `0x10` / `7_000` → `ParseInt` base 0（0x 十六进制、下划线）→ 16 / 7000；
 /// * `7000.5` → 截断成 7000（不是报错）。
 ///
-/// NFRP 原先直接 `str::parse::<i64>()`，只认纯十进制整数，上面这些官方
+/// FrpX 原先直接 `str::parse::<i64>()`，只认纯十进制整数，上面这些官方
 /// `frpc verify` 都过的写法会被拒。这里按 mapstructure WeakDecode 的顺序
 /// 复刻：base-0 整数 → 整值/浮点截断 → 否则 `None`（调用方报"需要整数"）。
 /// 非数字（`abc`）仍然报错、不会静默退回默认值。
@@ -720,7 +720,7 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     // `server/src/serve/register.rs` 都按 `tcpmux = "httpconnect"` 处理），
     // 但 INI 转换这里一直留着建项目初期的"尚未实现"硬拦截 —— 于是官方
     // `conf/legacy/frpc_legacy_full.ini` 的 `[tcpmuxhttpconnect]` 段被
-    // `nfrp-client verify` 拒掉（官方 rc0）。这里只做**结构映射**，真正的
+    // `frpx-client verify` 拒掉（官方 rc0）。这里只做**结构映射**，真正的
     // 必填约束（multiplexer / 域名）由随后统一的 TOML 结构化校验报，口径与
     // 官方一致，不会再出现"INI 说自己不支持、TOML 却能跑"的分叉。
     t.insert("type".to_string(), Value::String(ty));
@@ -1482,14 +1482,14 @@ remote_port = 27064
         assert_eq!(p.remote_port, 27064);
     }
 
-    /// INI 的**键名大小写不敏感**（NFRP 兼容扩展），但**段名保留原始大小写**
+    /// INI 的**键名大小写不敏感**（FrpX 兼容扩展），但**段名保留原始大小写**
     /// （官方 `InsensitiveSections: false`）。
     ///
     /// 旧实现把段名也折成小写，`[Web01]` 于是变成 `web01`：`start` / 访客
     /// `serverName` 匹配不上，线上注册名也跟着改名（Round 21）。
     #[test]
     fn ini_键名大小写不敏感且段名保留原始大小写() {
-        // 键名的大小写变体都要认（官方 legacy 其实只认小写 tag，NFRP 更宽容）
+        // 键名的大小写变体都要认（官方 legacy 其实只认小写 tag，FrpX 更宽容）
         for key in ["server_addr", "Server_Addr", "SERVER_ADDR", "sErVeR_aDdR"] {
             let text = format!("[common]\n{key} = example.com\n");
             let cfg = parse_client(&text).expect("应能解析");
@@ -1539,8 +1539,8 @@ remote_port = 27064
         assert_eq!(cfg.proxies[0].remote_port, 8080);
     }
 
-    /// `[Common]` 仅作为 NFRP 兼容扩展保留：官方 `GetSection("common")` 精确
-    /// 匹配小写，只写 `[Common]` 时官方会走 TOML 分支并报错；NFRP 没有小写
+    /// `[Common]` 仅作为 FrpX 兼容扩展保留：官方 `GetSection("common")` 精确
+    /// 匹配小写，只写 `[Common]` 时官方会走 TOML 分支并报错；FrpX 没有小写
     /// `[common]` 时仍把它当公共段。两种写法同时存在时，`[common]` 才是公共段，
     /// `[Common]` 按官方语义是一条普通代理，不能一并吞掉。
     #[test]
@@ -1632,7 +1632,7 @@ remote_port = 27064
 
     /// 混合大小写代理名经过 `enabled` 过滤后仍保持原名；被禁用的条目照常移除。
     ///
-    /// 说明：官方 legacy `BaseProxyConf` 没有 `enabled` 字段，NFRP 的 legacy
+    /// 说明：官方 legacy `BaseProxyConf` 没有 `enabled` 字段，FrpX 的 legacy
     /// 转换也未映射它（两者行为一致）；这里验证的是公共过滤路径不会把名字改小写。
     #[test]
     fn ini_混合大小写名字经过_enabled_过滤保持原名() {
@@ -2393,7 +2393,7 @@ remote_port = 6000,7000,8000
 
     /// 官方 legacy INI 的整数是 go-ini `MapTo` → mapstructure **弱类型**：
     /// `7000.0` / `1e3` / `7000.5`（截断）/ `0x10` / `7_000` / 带引号的
-    /// `"7000.0"` 官方 `frpc verify` 全部接受。NFRP 原先只认纯十进制整数。
+    /// `"7000.0"` 官方 `frpc verify` 全部接受。FrpX 原先只认纯十进制整数。
     #[test]
     fn ini_整数允许_mapstructure_弱类型写法() {
         for (raw, expected) in [

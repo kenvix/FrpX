@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use nfrp_common::frp::{conn, tls};
-use nfrp_common::security::{AuthProvider, Role};
+use frpx_common::frp::{conn, tls};
+use frpx_common::security::{AuthProvider, Role};
 use tokio::net::TcpListener;
 
 /// 工作区里真实构建出来的客户端二进制（Cargo 保证 build 先于测试）。
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 const TOKEN: &str = "round19-stack-overflow-token-1234567890";
 
@@ -32,7 +32,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-stack-overflow-{tag}-{}-{nanos}",
+        "frpx-stack-overflow-{tag}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -136,7 +136,7 @@ async fn windows_debug_tls_frp_v2_tcp_mux_off_does_not_overflow_main_stack() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("启动 nfrp-client");
+        .expect("启动 frpx-client");
 
     let handshake = tokio::time::timeout(Duration::from_secs(20), handshake_rx)
         .await

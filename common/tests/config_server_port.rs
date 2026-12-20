@@ -5,10 +5,10 @@
 //! * 范围错误在 `net.Dial` 才暴露（`dial tcp: address -1: invalid port`），
 //!   由 `client/src/dial.rs` 的运行期校验负责。
 //!
-//! NFRP 原先用 `u16`，这三个值在反序列化时就被拒（`expected u16`）。
+//! FrpX 原先用 `u16`，这三个值在反序列化时就被拒（`expected u16`）。
 //! 现在用 `i64` 接收：解析/verify 通过，越界值运行期报错。
 
-use nfrp_common::config::{parse_client, parse_client_toml};
+use frpx_common::config::{parse_client, parse_client_toml};
 
 #[test]
 fn server_port_accepts_official_int_values_at_parse_time() {

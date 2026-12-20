@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nfrp_common::{
+use frpx_common::{
     frp::msg::{FrpMessage, NatHoleClient, NatHoleDetectBehavior, NatHoleResp, NatHoleVisitor},
     p2p::{self, Packet, Role},
 };
@@ -99,7 +99,7 @@ struct Session {
     /// 牵线用的 UDP HELLO 是零鉴权的：谁先发到谁就是这个角色，`sid` 又在
     /// 报文里明文携带。攻击者只要在链路上读到一次 HELLO，就能抢先以
     /// provider 身份登记，把 visitor 的直连引到自己的地址上（随后用固定
-    /// 应答骗过 visitor —— 见 `nfrp_common::p2p::handshake_ack` 的注释）。
+    /// 应答骗过 visitor —— 见 `frpx_common::p2p::handshake_ack` 的注释）。
     ///
     /// 控制连接是过了 token 鉴权的，所以这里把角色的来源钉死在控制连接
     /// 的 IP 上：**不同主机的 HELLO 一律拒收**。同一 NAT 后的攻击者
@@ -798,8 +798,8 @@ pub async fn handle_nat_hole_visitor(
         crate::nathole_official::send_error(client, txn, err);
     }
 
-    // 1) provider 必须已经注册了这个 xtcp 代理（兼容官方 / NFRP OIDC 混用的
-    //    线上名：官方 visitor 常发无前缀 `name`，NFRP visitor 发 `{sub}.{name}`，
+    // 1) provider 必须已经注册了这个 xtcp 代理（兼容官方 / FrpX OIDC 混用的
+    //    线上名：官方 visitor 常发无前缀 `name`，FrpX visitor 发 `{sub}.{name}`，
     //    而 provider 注册名取决于 provider 的客户端类型；见 `get_for_visitor`）。
     let Some(entry) = registry
         .visitors
@@ -817,7 +817,7 @@ pub async fn handle_nat_hole_visitor(
     // 官方 frps 的 NatHoleController 只为 xtcp 代理注册（`XTCPProxy.Run` 里
     // `ListenClient`）；stcp / sudp 只进 `VisitorManager`，对它们发
     // `NatHoleVisitor` 时官方 precheck 会直接回 "xtcp server for [..] doesn't
-    // exist"。NFRP 的 `visitors` 表包含全部类型，不挡的话会回预检成功，随后
+    // exist"。FrpX 的 `visitors` 表包含全部类型，不挡的话会回预检成功，随后
     // provider 的 stcp 工作连接不识别 `NatHoleSid`（只有 xtcp 分支会 peek），
     // 把 SID 当业务字节转发给内网服务，visitor 白等 10 秒才超时回退。
     if entry.proxy_type != "xtcp" {
@@ -922,12 +922,12 @@ pub async fn handle_nat_hole_visitor(
             registry,
             visitor_client,
             &m.transaction_id,
-            "nat hole is not enabled on this nfrp-server (set p2p_port to enable xtcp)",
+            "nat hole is not enabled on this frpx-server (set p2p_port to enable xtcp)",
         );
         return Ok(());
     };
 
-    let sid = nfrp_common::util::new_run_id();
+    let sid = frpx_common::util::new_run_id();
     // 5) 先按 provider 当前控制连接的消息体上限收缩 `NatHoleClient`，
     //    放不下就拒绝，不能等下发后才让 `CtrlCmd::Send` 报错。
     //
@@ -1023,7 +1023,7 @@ mod tests {
 
     fn client_with_wire(
         user: &str,
-        wire: nfrp_common::frp::WireVersion,
+        wire: frpx_common::frp::WireVersion,
         udp_large: bool,
     ) -> (
         Arc<ClientState>,
@@ -1039,7 +1039,7 @@ mod tests {
                 tx,
                 Duration::from_secs(60),
                 Duration::from_secs(10),
-                nfrp_common::frp::msg::NfrpCaps {
+                frpx_common::frp::msg::FrpxCaps {
                     udp_large,
                     ..Default::default()
                 },
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     fn client(user: &str) -> Arc<ClientState> {
-        let (client, rx) = client_with_wire(user, nfrp_common::frp::WireVersion::V1, false);
+        let (client, rx) = client_with_wire(user, frpx_common::frp::WireVersion::V1, false);
         std::mem::forget(rx);
         client
     }
@@ -1064,13 +1064,13 @@ mod tests {
     /// 用真实的对端 `FrpConn`（同一线协议与同一协商上限）验证一条下行消息
     /// 确实能被 `send_msg` 写出 —— 这正是 `CtrlCmd::Send` 失败的判据。
     async fn assert_control_msg_fits(
-        wire: nfrp_common::frp::WireVersion,
+        wire: frpx_common::frp::WireVersion,
         udp_large: bool,
         msg: &FrpMessage,
         what: &str,
     ) {
         let (local, _remote) = tokio::io::duplex(128 * 1024);
-        let mut conn = nfrp_common::frp::conn::FrpConn::new(Box::pin(local), wire);
+        let mut conn = frpx_common::frp::conn::FrpConn::new(Box::pin(local), wire);
         if udp_large {
             conn.set_udp_large(true);
         }
@@ -1088,7 +1088,7 @@ mod tests {
     ///
     ///   要测"过期"请用 [`nat_hole_visitor_at`] 显式传时间。
     fn nat_hole_visitor(proxy_name: &str, sk: &str) -> NatHoleVisitor {
-        nat_hole_visitor_at(proxy_name, sk, nfrp_common::util::now_unix_secs() as i64)
+        nat_hole_visitor_at(proxy_name, sk, frpx_common::util::now_unix_secs() as i64)
     }
 
     /// 指定时间戳的版本（用于测**过期必须被拒**）。
@@ -1096,7 +1096,7 @@ mod tests {
         NatHoleVisitor {
             transaction_id: "txn-1".into(),
             proxy_name: proxy_name.into(),
-            sign_key: nfrp_common::frp::msg::auth_key(sk, ts),
+            sign_key: frpx_common::frp::msg::auth_key(sk, ts),
             timestamp: ts,
             ..Default::default()
         }
@@ -1500,7 +1500,7 @@ mod tests {
         registry.attach_p2p(hub.clone());
 
         let visitor = client("bob");
-        let now = nfrp_common::util::now_unix_secs() as i64;
+        let now = frpx_common::util::now_unix_secs() as i64;
 
         // 对照组：**新鲜**时间戳 + 正确密钥 ⇒ 必须创建会话。
         // 没有这一条，"过期被拒"可能只是因为别的原因（比如密钥没对上）。
@@ -1576,7 +1576,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -1609,7 +1609,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             vconn,
             vbacklog,
             0,
@@ -1704,7 +1704,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             vconn,
             vbacklog,
             0,
@@ -1819,7 +1819,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -1858,7 +1858,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             vconn,
             vbacklog,
             0,
@@ -1896,7 +1896,7 @@ mod tests {
     /// 同一 sid 的重复/矛盾回报与未知 sid 不再计数。
     #[tokio::test]
     async fn 私有打洞终态回报按_sid_只计一次() {
-        use nfrp_common::frp::msg::NatHoleReport;
+        use frpx_common::frp::msg::NatHoleReport;
 
         let registry = Arc::new(Registry::unlimited());
         let provider = client("bob");
@@ -2250,7 +2250,7 @@ mod tests {
     /// 正是 `CtrlCmd::Send` 的失败判据。
     #[tokio::test]
     async fn round24_long_transaction_id_fits_each_provider_frame() {
-        use nfrp_common::frp::WireVersion;
+        use frpx_common::frp::WireVersion;
         let long_txn = "x".repeat(20_000);
         for (wire, udp_large, limit, keeps_full_txn) in [
             (WireVersion::V1, false, 10_240usize, false),
@@ -2337,10 +2337,10 @@ mod tests {
     }
 
     /// Round 24 F1：v1 会话上“长但合法”（仍在 10,240 内）的 transaction_id
-    /// 仍原样往返：修复不能对正常官方 / NFRP ID 做无谓截断。
+    /// 仍原样往返：修复不能对正常官方 / FrpX ID 做无谓截断。
     #[tokio::test]
     async fn round24_v1_long_but_fitting_transaction_id_is_preserved() {
-        use nfrp_common::frp::WireVersion;
+        use frpx_common::frp::WireVersion;
         let registry = Arc::new(Registry::unlimited());
         let (provider, mut prx) = client_with_wire("bob", WireVersion::V1, false);
         let (visitor, mut vrx) = client_with_wire("bob", WireVersion::V1, false);
@@ -2406,7 +2406,7 @@ mod tests {
     /// 拒绝访客，不向 provider 下发超限 NatHoleClient，也不留下半条 hub 会话。
     #[tokio::test]
     async fn round24_huge_proxy_name_fits_or_refuses_before_notifying_provider() {
-        use nfrp_common::frp::WireVersion;
+        use frpx_common::frp::WireVersion;
 
         // (a) 9,800 字节的代理名 + 512 字节 txn：完整组合放不下 v1 默认上限，
         //     但只截 transaction_id 就放得下 -> 仍通知 provider，body 不超限。
@@ -2510,7 +2510,7 @@ mod tests {
 
     /// Round 29：官方 frps 的 NatHoleController 只为 xtcp 代理注册；对
     /// stcp / sudp 代理发 `NatHoleVisitor`，官方 precheck 会直接回
-    /// "xtcp server for [..] doesn't exist"。NFRP 的 visitors 表是混合的，
+    /// "xtcp server for [..] doesn't exist"。FrpX 的 visitors 表是混合的，
     /// 修复前会回预检成功、随后 provider 的 stcp 工作连接把 NatHoleSid 帧
     /// 当业务字节转给内网服务，visitor 白等 10 秒超时才回退。
     #[tokio::test]
@@ -2532,7 +2532,7 @@ mod tests {
             let hub = P2PHub::new();
             registry.attach_p2p(hub.clone());
             let (visitor, mut vrx) =
-                client_with_wire("bob", nfrp_common::frp::WireVersion::V1, false);
+                client_with_wire("bob", frpx_common::frp::WireVersion::V1, false);
             let mut m = nat_hole_visitor("p2p", "real-key");
             m.pre_check = true;
             handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())

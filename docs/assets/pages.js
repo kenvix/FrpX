@@ -44,14 +44,14 @@ token = "shared secret"
 
 # In OIDC mode:
 # issuer = "https://idp.example.com"
-# audience = "nfrp"
+# audience = "frpx"
 # additionalScopes = ["groups"]</code></pre>
 
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>OIDC trust and wire-name compatibility</strong>
-<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an FrpX OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_nfrp</code>), proxy wire names fall back to the configured <code>user</code>; against FrpX frps the subject namespace remains.</p>
+<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an FrpX OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_frpx</code>), proxy wire names fall back to the configured <code>user</code>; against FrpX frps the subject namespace remains.</p>
 </div>
 </div>
 
@@ -129,7 +129,7 @@ maxProxies = 50</code></pre>
 <h2>Audit log</h2>
 <pre><code>[audit]
 enable = true
-path = "/var/log/nfrp/audit.jsonl"
+path = "/var/log/frpx/audit.jsonl"
 maxEntries = 1000
 maxFileMB = 64</code></pre>
 <p>Off by default. When enabled it records logins, proxy registration, admin actions (add, remove, kick), config reloads and VNet events. See <a href="#/audit-log">Audit log</a>.</p>
@@ -143,11 +143,11 @@ vhostHTTPSPort = 443    # https proxy entry
 [transport]
 # TLS wrapper
 tls.force = true
-tls.certFile = "/etc/nfrp/server.crt"
-tls.keyFile  = "/etc/nfrp/server.key"</code></pre>
+tls.certFile = "/etc/frpx/server.crt"
+tls.keyFile  = "/etc/frpx/server.key"</code></pre>
 
 <h2>Resource limits</h2>
-<p><strong>Numeric and CLI parity (Round 28):</strong> Go <code>int64</code> fields accept negative values at parse/verify and keep upstream runtime semantics (including QUIC fields); integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted while <code>7000.5</code> is rejected. <code>serverPort</code> is an <code>int64</code>: <code>-1</code> / <code>65536</code> pass verify and fail at dial time; <code>0</code> becomes 7000. <code>remotePort</code> remains an early-validated <code>u16</code>. <code>nfrp-server verify</code> without <code>-c</code> prints “the configuration file is not specified” and exits 0; usage errors exit 1 while <code>--help</code> / <code>-v</code> exit 0.</p>
+<p><strong>Numeric and CLI parity (Round 28):</strong> Go <code>int64</code> fields accept negative values at parse/verify and keep upstream runtime semantics (including QUIC fields); integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted while <code>7000.5</code> is rejected. <code>serverPort</code> is an <code>int64</code>: <code>-1</code> / <code>65536</code> pass verify and fail at dial time; <code>0</code> becomes 7000. <code>remotePort</code> remains an early-validated <code>u16</code>. <code>frpx-server verify</code> without <code>-c</code> prints “the configuration file is not specified” and exits 0; usage errors exit 1 while <code>--help</code> / <code>-v</code> exit 0.</p>
 <p><strong>Round 29 config parity:</strong> legacy INI <code>includes</code> parse as INI even without <code>[common]</code> (glob, last one wins); TOML includes remain strict TOML. Omitted <code>localIP</code> defaults to <code>127.0.0.1</code> and omitted/empty <code>localPort</code> stays 0. <code>proxyProtocolVersion</code> accepts exactly <code>""</code> / <code>"v1"</code> / <code>"v2"</code> and belongs in <code>[proxies.transport]</code> (legacy proxy-top-level form still accepted). <code>allowPorts</code> follows Go zero-value semantics: <code>single &gt; 0</code> wins, reversed ranges / missing end / empty objects allow nothing. <code>-c ""</code> means no config file: <code>verify</code> prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path.</p>
 <div class="table-wrap">
 <table>
@@ -213,7 +213,7 @@ vnet_port = 7003
 [vnet]
 subnet = "100.64.0.0/24"   # address pool; required when vnet_port is enabled
 network = "default"        # virtual-network name; same name = same network</code></pre>
-<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and FrpX's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be FrpX. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the FrpX client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
+<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>frpx-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and FrpX's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be FrpX. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the FrpX client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
 `;
 
 /* ======================== Client configuration ======================== */
@@ -257,7 +257,7 @@ protocol = "tcp"           # tcp | kcp | quic | websocket | wss | http-upgrade |
 [transport.tls]
 enable = true
 # verifyServerCert = true  # defaults to false, same as the official frpc
-# trustedCaFile = "/etc/nfrp/ca.crt"
+# trustedCaFile = "/etc/frpx/ca.crt"
 # useSystemCa = true       # v0.72: verify against OS roots (trustedCaFile is appended)
 
 [transport.httpUpgrade]    # FrpX-only HTTP Upgrade transport
@@ -313,7 +313,7 @@ addr = "127.0.0.1"
 port = 7400
 user = "admin"
 password = "strong password"</code></pre>
-<p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Browser-originated writes require a loopback <code>Origin</code> and <code>X-Nfrp-Client: 1</code>; non-browser Basic-auth CLI/SDK requests may omit the header. The local listener allows 128 concurrent connections with a 10 s whole-request read timeout. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>, GET-only with HEAD 405); <code>pprofEnable</code> exposes the same anonymous Go-compatible pprof endpoints as the server <code>webServer</code>.</p>
+<p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Browser-originated writes require a loopback <code>Origin</code> and <code>X-Frpx-Client: 1</code>; non-browser Basic-auth CLI/SDK requests may omit the header. The local listener allows 128 concurrent connections with a 10 s whole-request read timeout. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>, GET-only with HEAD 405); <code>pprofEnable</code> exposes the same anonymous Go-compatible pprof endpoints as the server <code>webServer</code>.</p>
 
 <h3>Diagnostics in the UI</h3>
 <p>A "last error" banner at the top records the raw reason for the most recent failed login or dropped control connection. Every proxy entry carries its registration result (<code>registered</code> / <code>register_error</code>), so a server refusal shows its cause directly - port already taken, duplicate name, or ACL denial. When the list is empty, the UI states which step you are at: not logged in, logged in with no proxies defined, or proxies defined but rejected.</p>
@@ -344,7 +344,7 @@ password = "strong password"</code></pre>
 
 <h2>Persisting dynamic tunnels</h2>
 <pre><code>[store]
-path = "/var/lib/nfrp/proxies.json"</code></pre>
+path = "/var/lib/frpx/proxies.json"</code></pre>
 <p>Tunnels added from the local UI are stored on disk and restored on restart. The file is official frpc JSON (<code>proxies</code> + <code>visitors</code> with camelCase <code>localIP</code> / <code>localPort</code>), with <code>.bak</code> backups before migration or rewrite; official frpc can read it and FrpX can read official stores. <strong>The path comes from the config file and cannot be set remotely by the server</strong>. The admin API supports <code>/api/store/proxies*</code> and <code>/api/store/visitors*</code>; on restore, dangerous fields (plugin arguments, local resource paths) are validated and offending entries are dropped.</p>
 
 <h2>Command line</h2>
@@ -352,12 +352,12 @@ path = "/var/lib/nfrp/proxies.json"</code></pre>
 <table>
 <thead><tr><th>Command</th><th>Effect</th></tr></thead>
 <tbody>
-<tr><td><code>nfrp-client -c frpc.toml</code></td><td>Start</td></tr>
-<tr><td><code>nfrp-client verify -c frpc.toml</code></td><td>Validate the config without starting</td></tr>
-<tr><td><code>nfrp-client reload</code></td><td>Reload config in a running instance</td></tr>
-<tr><td><code>nfrp-client status</code></td><td>Query runtime status</td></tr>
-<tr><td><code>nfrp-client stop</code></td><td>Stop the running instance</td></tr>
-<tr><td><code>nfrp-client nathole</code></td><td>Print nathole help and exit 0</td></tr>
+<tr><td><code>frpx-client -c frpc.toml</code></td><td>Start</td></tr>
+<tr><td><code>frpx-client verify -c frpc.toml</code></td><td>Validate the config without starting</td></tr>
+<tr><td><code>frpx-client reload</code></td><td>Reload config in a running instance</td></tr>
+<tr><td><code>frpx-client status</code></td><td>Query runtime status</td></tr>
+<tr><td><code>frpx-client stop</code></td><td>Stop the running instance</td></tr>
+<tr><td><code>frpx-client nathole</code></td><td>Print nathole help and exit 0</td></tr>
 </tbody>
 </table>
 </div>
@@ -422,7 +422,7 @@ locations = ["/api", "/static"]
 http_user = "visitor"
 http_pwd  = "secret"
 host_header_rewrite = "127.0.0.1:8080"
-request_headers.set = { X-From = "nfrp" }
+request_headers.set = { X-From = "frpx" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>Routes on the <code>Host</code> header. Under one domain, <code>locations</code> splits traffic by prefix.</p>
 
@@ -543,8 +543,8 @@ type = "tcp"
 remote_port = 8080
 plugin = "https2http"
 plugin_local_addr = "127.0.0.1:8080"
-plugin_crt_path = "/etc/nfrp/site.crt"
-plugin_key_path = "/etc/nfrp/site.key"
+plugin_crt_path = "/etc/frpx/site.crt"
+plugin_key_path = "/etc/frpx/site.key"
 plugin_host_header_rewrite = "127.0.0.1:8080"</code></pre>
 
 <h2>Security constraint</h2>
@@ -1067,7 +1067,7 @@ PAGES['audit'] = `
 <h2>Enabling it</h2>
 <pre><code>[audit]
 enable = true
-path = "/var/log/nfrp/audit.jsonl"
+path = "/var/log/frpx/audit.jsonl"
 maxEntries = 1000      # entries kept in memory for dashboard queries
 maxFileMB = 64         # rotation threshold, 0 disables</code></pre>
 <p>Off by default. When it is off, none of this code produces any output.</p>
@@ -1185,8 +1185,8 @@ The fix caps the session table at 1024 entries. What kept this from being high s
 <p>This caught a class of problem more insidious than an ineffective fix: <strong>a test that measures the wrong thing</strong>. For example a test dropping the handle of the very object it needed to observe, or a revert that failed to compile due to a brace mismatch and was misread as a pass.</p>
 
 <h2>Full records</h2>
-<p>The per-round reports are consolidated in <a href="https://github.com/kenvix/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
-<p><a href="https://github.com/kenvix/Rust-Frp" target="_blank" rel="noopener">View on GitHub</a></p>
+<p>The per-round reports are consolidated in <a href="https://github.com/kenvix/FrpX/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
+<p><a href="https://github.com/kenvix/FrpX" target="_blank" rel="noopener">View on GitHub</a></p>
 `;
 
 /* ======================== HTTP API ======================== */
@@ -1225,7 +1225,7 @@ PAGES['api'] = `
 <thead><tr><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td><code>/api/v2/status</code></td><td>State summary</td></tr>
-<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing (official envelope by default; native shape via <code>?format=nfrp&amp;all=1</code>)</td></tr>
+<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing (official envelope by default; native shape via <code>?format=frpx&amp;all=1</code>)</td></tr>
 <tr><td><code>/api/v2/audit</code></td><td>Audit event queries</td></tr>
 </tbody>
 </table>
@@ -1235,7 +1235,7 @@ PAGES['api'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
 <strong>Official-compatible list envelopes, with the native v2 shape still available</strong>
-<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other FrpX v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native FrpX list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other FrpX v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native FrpX list shape instead, add <code>?format=frpx</code> (or <code>?envelope=frpx</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
 </div>
 </div>
 
@@ -1262,7 +1262,7 @@ PAGES['api'] = `
 <thead><tr><th>Method</th><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td><code>/</code></td><td>Web page</td></tr>
-<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; FrpX rich state with <code>last_error</code> / registration state via <code>?format=nfrp</code></td></tr>
+<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; FrpX rich state with <code>last_error</code> / registration state via <code>?format=frpx</code></td></tr>
 <tr><td>GET</td><td><code>/api/proxies</code></td><td>Current tunnels; each entry carries <code>registered</code> / <code>register_error</code> (server-side registration result)</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>Add, body is the proxy JSON</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>Remove, body is the proxy name</td></tr>
@@ -1274,7 +1274,7 @@ PAGES['api'] = `
 
 <h2>Two CSRF checks on write endpoints</h2>
 <pre><code>curl -u admin:password -X POST http://127.0.0.1:7400/api/proxies/add \\
-  -H 'X-Nfrp-Client: 1' \\
+  -H 'X-Frpx-Client: 1' \\
   -H 'Content-Type: application/json' \\
   -d '{"name":"web","type":"tcp","local_addr":"127.0.0.1:8080","remote_port":6000}'</code></pre>
 <div class="table-wrap">
@@ -1282,11 +1282,11 @@ PAGES['api'] = `
 <thead><tr><th>Check</th><th>Rule</th><th>Why</th></tr></thead>
 <tbody>
 <tr><td><code>Origin</code></td><td>If present it must be a loopback origin; <strong>all headers of that name are inspected</strong></td><td>Blocks a malicious page blind-firing the local API, and DNS rebinding</td></tr>
-<tr><td><code>X-Nfrp-Client</code></td><td>Required for browser-shaped writes (must be <code>1</code>); non-browser Basic-auth CLI/SDK writes may omit it</td><td>A custom header forces a CORS preflight, which this UI never answers, so cross-site browser writes cannot be sent</td></tr>
+<tr><td><code>X-Frpx-Client</code></td><td>Required for browser-shaped writes (must be <code>1</code>); non-browser Basic-auth CLI/SDK writes may omit it</td><td>A custom header forces a CORS preflight, which this UI never answers, so cross-site browser writes cannot be sent</td></tr>
 </tbody>
 </table>
 </div>
-<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Nfrp-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>nfrp-client nathole</code> prints help and exits 0, while usage errors exit 1. Percent-encoded DELETE paths still pass the CSRF check; HEAD on API routes returns 405 and an unknown <code>/api/v2/*</code> path returns plain-text 404.</p>
+<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Frpx-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>frpx-client nathole</code> prints help and exits 0, while usage errors exit 1. Percent-encoded DELETE paths still pass the CSRF check; HEAD on API routes returns 405 and an unknown <code>/api/v2/*</code> path returns plain-text 404.</p>
 `;
 
 /* ======================== Library ======================== */
@@ -1299,16 +1299,17 @@ PAGES['library'] = `
 <table>
 <thead><tr><th>crate</th><th>Purpose</th></tr></thead>
 <tbody>
-<tr><td><code>nfrp-common</code></td><td><strong>Protocol, config, crypto, ACL, logging</strong>, usable as a library</td></tr>
-<tr><td><code>nfrp-server</code></td><td>Server executable</td></tr>
-<tr><td><code>nfrp-client</code></td><td>Client executable</td></tr>
+<tr><td><code>frpx-common</code></td><td><strong>Protocol, config, crypto, ACL, logging</strong>, usable as a library</td></tr>
+<tr><td><code>frpx-server</code></td><td>Server executable</td></tr>
+<tr><td><code>frpx-client</code></td><td>Client executable</td></tr>
 </tbody>
 </table>
 </div>
 
 <h2>Installation</h2>
+<p>The <code>frpx-*</code> crates are not yet published on crates.io. The dependency below becomes available after publication; until then, download binaries from <a href="https://github.com/kenvix/FrpX/releases" target="_blank" rel="noopener">Releases</a>.</p>
 <pre><code>[dependencies]
-nfrp-common = "0.7"</code></pre>
+frpx-common = "1.4"</code></pre>
 
 <h2>Module guide</h2>
 <div class="table-wrap">
@@ -1330,7 +1331,7 @@ nfrp-common = "0.7"</code></pre>
 </div>
 
 <h2>Example: parse an frps config</h2>
-<pre><code>use nfrp_common::config::ServerConfig;
+<pre><code>use frpx_common::config::ServerConfig;
 
 let cfg: ServerConfig = toml::from_str(r#"
     bind_port = 7000
@@ -1350,13 +1351,13 @@ assert_eq!(cfg.effective_auth().token, "secret");</code></pre>
 </div>
 
 <h2>Example: v1 key derivation, byte-identical to the official one</h2>
-<pre><code>use nfrp_common::frp::v1::derive_key;
+<pre><code>use frpx_common::frp::v1::derive_key;
 
 let key = derive_key(b"my-token");
 assert_eq!(key.len(), 16);   // AES-128</code></pre>
 
 <h2>Example: ACL evaluation</h2>
-<pre><code>use nfrp_common::security::AclConfig;
+<pre><code>use frpx_common::security::AclConfig;
 
 // A compiled ACL evaluates in a single pass
 let acl = AclConfig {
@@ -1370,8 +1371,8 @@ let acl = AclConfig {
 
 <h2>Links</h2>
 <ul>
-<li><a href="https://crates.io/crates/nfrp-common" target="_blank" rel="noopener">crates.io</a></li>
-<li><a href="https://docs.rs/nfrp-common" target="_blank" rel="noopener">docs.rs</a> for the full API reference</li>
+<li><a href="https://crates.io/crates/frpx-common" target="_blank" rel="noopener">crates.io</a> (available after publication)</li>
+<li><a href="https://docs.rs/frpx-common" target="_blank" rel="noopener">docs.rs</a> for the full API reference (available after publication)</li>
 </ul>
 `;
 

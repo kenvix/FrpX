@@ -7,8 +7,8 @@
 //!
 //! 因此这里的断言全是**字面量**，改坏时 diff 会直接指出差在哪几个字节。
 
-use nfrp_common::frp::msg::{FrpMessage, Login, LoginResp};
-use nfrp_common::frp::{v1, wire};
+use frpx_common::frp::msg::{FrpMessage, Login, LoginResp};
+use frpx_common::frp::{v1, wire};
 
 fn login_msg() -> FrpMessage {
     FrpMessage::Login(Login {
@@ -23,7 +23,7 @@ fn login_msg() -> FrpMessage {
         client_id: "c".into(),
         metas: Default::default(),
         pool_count: 0,
-        nfrp: None,
+        frpx: None,
     })
 }
 
@@ -62,7 +62,7 @@ fn v1_frame_is_type_byte_plus_i64_length() {
     assert!(buf.is_empty(), "整帧应当被消费干净");
 
     // 未知类型字节必须报错，而不是被当成某个已知消息。
-    // 注意别用 'Z'：那是 NFRp 自己的 ServerCmd 类型字节，**是已知的**。
+    // 注意别用 'Z'：那是 FrpX 自己的 ServerCmd 类型字节，**是已知的**。
     let mut bad = v1::encode_msg(b'X', b"{}");
     assert!(v1::take_msg(&mut bad).is_err(), "未知类型字节必须被拒绝");
 }
@@ -74,7 +74,7 @@ fn v1_login_resp_omits_empty_optional_fields() {
         run_id: "r".into(),
         error: String::new(),
         user: None,
-        nfrp: None,
+        frpx: None,
         #[cfg(feature = "nlink")]
         nlink: None,
     });

@@ -455,7 +455,7 @@ pub fn reload_log_level(handle: &LogFilterHandle, level: &str) -> bool {
 /// 用 32 KiB + 内核零拷贝能到 1.6 Gbps：这些数字**没有保留原始记录，是未复现的
 /// 轶事**；pinned golib v0.8.2 实际用池化 16 KiB 缓冲 + `io.CopyBuffer`（wrapper
 /// 的 ReaderFrom 快路径另说）。可核对的口径：round-11 一次 4 CPU WSL2 回环
-/// （256 MiB、默认 tcpMux）nfrp 中位数 87.8、官方 0.72.1 85.3 MiB/s；round-12
+/// （256 MiB、默认 tcpMux）frpx 中位数 87.8、官方 0.72.1 85.3 MiB/s；round-12
 /// Windows 加密单流合并中位数 z 56.4 / 54.6、官方 69.1 / 68.5 MiB/s（tcpMux 开 /
 /// 关），都远低于 1.6 Gbps。round-24 本机 Windows 回环 A/B sweep（旧形状、
 /// 64 MiB 往返、8 样本合并中位数，双向合计）：8/16/32/64/128/256 KiB 分别
@@ -652,14 +652,14 @@ where
                 let n = match read {
                     Ok(n) => n,
                     Err(e) => {
-                        tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay read failed: {e}");
+                        tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay read failed: {e}");
                         dir.buf = None;
                         dir.phase = RelayPhase::Finished;
                         return Poll::Ready(Err(e));
                     }
                 };
                 if n == 0 {
-                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay direction EOF");
+                    tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay direction EOF");
                     dir.phase = RelayPhase::ShuttingDown;
                     continue;
                 }
@@ -676,14 +676,14 @@ where
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Poll::Ready(Err(e)) => {
-                        tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, bytes = dir.filled, "relay write failed: {e}");
+                        tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, bytes = dir.filled, "relay write failed: {e}");
                         dir.buf = None;
                         dir.phase = RelayPhase::Finished;
                         return Poll::Ready(Err(e));
                     }
                     Poll::Ready(Ok(0)) => {
                         let e = std::io::Error::from(std::io::ErrorKind::WriteZero);
-                        tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, bytes = dir.filled, "relay write failed: {e}");
+                        tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, bytes = dir.filled, "relay write failed: {e}");
                         dir.buf = None;
                         dir.phase = RelayPhase::Finished;
                         return Poll::Ready(Err(e));
@@ -701,7 +701,7 @@ where
             RelayPhase::Flushing => match Pin::new(&mut *writer).poll_flush(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
-                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay flush failed: {e}");
+                    tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay flush failed: {e}");
                     dir.buf = None;
                     dir.phase = RelayPhase::Finished;
                     return Poll::Ready(Err(e));
@@ -711,13 +711,13 @@ where
             RelayPhase::ShuttingDown => match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
-                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay shutdown failed: {e}");
+                    tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay shutdown failed: {e}");
                     dir.buf = None;
                     dir.phase = RelayPhase::Finished;
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Ok(())) => {
-                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay direction finished");
+                    tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay direction finished");
                     dir.buf = None;
                     dir.phase = RelayPhase::Finished;
                     return Poll::Ready(Ok(dir.copied));
@@ -847,14 +847,14 @@ fn relay_outcome(
 ///
 /// # Linux io_uring 快路径（可选）
 ///
-/// 用 `--features nfrp-common/io-uring` 编译，并在运行期设置
-/// `NFRP_IO_URING=1`（或 `auto` / `require`）后，如果两端都是裸
+/// 用 `--features frpx-common/io-uring` 编译，并在运行期设置
+/// `FRPX_IO_URING=1`（或 `auto` / `require`）后，如果两端都是裸
 /// `tokio::net::TcpStream`（允许隔着已消费前缀的 `PrefixedStream` 和
 /// `BoxStream`），会改走 [`crate::io_uring_relay`] 的 io_uring 后端。
 ///
-/// 未设置 `NFRP_IO_URING_SPLICE` 时，保持原来的固定缓冲
+/// 未设置 `FRPX_IO_URING_SPLICE` 时，保持原来的固定缓冲
 /// `IORING_OP_READ_FIXED`/`WRITE_FIXED` 路径。设置
-/// `NFRP_IO_URING_SPLICE=1`（或 `on` / `true` / `auto`）后，优先用
+/// `FRPX_IO_URING_SPLICE=1`（或 `on` / `true` / `auto`）后，优先用
 /// `IORING_OP_SPLICE` 做 `socket -> pipe -> socket` 零拷贝转发（每方向 1–2 个
 /// 管道，不经过用户态缓冲、不注册固定缓冲）；安装时探测内核是否支持，不支持
 /// （`EINVAL`/`ENOSYS`/`EOPNOTSUPP` 等）会在**同一条 ring** 内退回固定缓冲
@@ -896,7 +896,7 @@ where
                 match crate::io_uring_relay::relay_raw_fds(a_fd, b_fd, config, &mut stats).await {
                     Ok(counts) => {
                         tracing::debug!(
-                            target: "nfrp::io_uring",
+                            target: "frpx::io_uring",
                             a_to_b = counts.0,
                             b_to_a = counts.1,
                             read_ops = stats.read_ops,
@@ -918,7 +918,7 @@ where
                     Err(UringRelayError::Setup(e)) if mode == IoUringMode::Auto => {
                         // 安装阶段失败：还没从 socket 读走任何字节，回退 epoll 安全。
                         tracing::debug!(
-                            target: "nfrp::io_uring",
+                            target: "frpx::io_uring",
                             error = %e,
                             "io_uring 安装失败，回退到 epoll 中继"
                         );
@@ -929,7 +929,7 @@ where
                 // require 只约束「能用的裸 TCP 连接」；TLS/yamux/限流等包装层本来
                 // 就必须走用户态，仍由 epoll 路径处理。
                 tracing::debug!(
-                    target: "nfrp::io_uring",
+                    target: "frpx::io_uring",
                     "端点不是可拆出的裸 TcpStream，require 下仍走 epoll"
                 );
             }
@@ -1023,7 +1023,7 @@ pub fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
 /// * 其余（字母 / 标记 / 数字 / 标点 / 符号）放行，保留中文等合法 Unicode。
 ///
 /// 已知近似：未分配码位（Cn）在 Rust 标准库里拿不到类别，这里会放行，而
-/// Go 的 IsPrint 会拒绝；影响仅是"官方拒绝、NFRP 接受"的边界。
+/// Go 的 IsPrint 会拒绝；影响仅是"官方拒绝、FrpX 接受"的边界。
 pub fn is_go_printable(c: char) -> bool {
     if c == ' ' {
         return true;

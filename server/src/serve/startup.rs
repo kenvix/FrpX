@@ -27,8 +27,8 @@ use std::{
 
 use anyhow::{Context, Result};
 #[cfg(feature = "kcp")]
-use nfrp_common::frp::stream::BoxStream;
-use nfrp_common::{
+use frpx_common::frp::stream::BoxStream;
+use frpx_common::{
     config::{is_quic, ServerConfig, WebTlsConfig},
     frp::{self, stream::PrefixedStream},
     util,
@@ -70,7 +70,7 @@ use super::conn::{handle_conn, serve_quic_connection};
 /// 取 1 条/秒、突发 2 条：正常部署里"每秒一条同类连接失败"本身就值得注意，
 /// 而汇总信息保证运维不会误以为风平浪静。
 /// ⇒ 磁盘增长上界 ≈ 1 条/秒 × 125 B ≈ **0.4 MiB/小时**（修复前是 274 MiB/小时）。
-static CONN_END_LOG: nfrp_common::util::FoldedLog = nfrp_common::util::FoldedLog::new(1.0, 2.0);
+static CONN_END_LOG: frpx_common::util::FoldedLog = frpx_common::util::FoldedLog::new(1.0, 2.0);
 
 /// 由 [`ServerConfig`] 里的上限字段折算出来的结构体。
 pub fn limits_from(cfg: &ServerConfig) -> ServerLimits {
@@ -142,7 +142,7 @@ pub struct ServeExtras {
     /// 配置文件路径：填了才会启用热重载。
     pub config_path: Option<PathBuf>,
     /// 日志热重载句柄：填了才能热改 `log_level`。
-    pub log_handle: Option<nfrp_common::util::LogFilterHandle>,
+    pub log_handle: Option<frpx_common::util::LogFilterHandle>,
     /// 启动时的 `--strict-config` 模式：热重载重读配置文件时必须沿用同一口径。
     pub strict_config: bool,
     /// 启动 CLI 覆盖的重新应用函数：热重载 diff 前把它应用到新读到的文件配置，
@@ -269,14 +269,14 @@ pub async fn serve_with(
     // 官方 `natholeAnalysisDataReserveHours`（默认 168）是进程级策略，
     // 在监听前安装，避免首批 xtcp 会话仍用默认值。
     // 官方字段是 int64：负数在 analyzer 的 `now.Sub(last) > reserve` 里
-    // 等于"全部立即过期"；NFRP 按 `max(0)` 折成 0 小时（清空分析缓存）。
+    // 等于"全部立即过期"；FrpX 按 `max(0)` 折成 0 小时（清空分析缓存）。
     crate::nathole_official::configure_analysis_reserve(
         cfg.nathole_analysis_data_reserve_hours.max(0) as u64,
     );
     // 直接调用 `serve_with` 的测试 / 嵌入方可能没在 Registry 上装插件，
     // 这里兜底一次；main 已装过则等价覆盖。
     if !cfg.http_plugins.is_empty() {
-        registry.set_plugins(Arc::new(nfrp_common::plugin::PluginManager::from_config(
+        registry.set_plugins(Arc::new(frpx_common::plugin::PluginManager::from_config(
             &cfg.http_plugins,
         )?));
     }
@@ -362,7 +362,7 @@ const HTTP_SYS_DRAIN_GRACE: Duration = Duration::from_secs(5);
 ///
 /// 官方 frp v0.72.1 收到 SIGINT 时**并不排空**：`cmd/frps/root.go` 用
 /// `svr.Run(context.Background())` 启动，进程随后被 Go 运行时默认信号处理器
-/// 直接终止；`Service.Close` 也只是关监听器 / 控制器。NFRP 在 Round 27 已给
+/// 直接终止；`Service.Close` 也只是关监听器 / 控制器。FrpX 在 Round 27 已给
 /// Windows HTTP.sys 加了 5s drain，但 raw TCP / vhost / SSH 仍会在主 accept
 /// 循环退出后被 `StartupTasks::shutdown` 的 abort 立刻打断在途连接。
 ///
@@ -690,14 +690,14 @@ where
 async fn read_main_head_for_ws<R>(
     stream: &mut R,
     timeout: Duration,
-    websocket: &nfrp_common::ws::WebSocketConfig,
-    http_upgrade: &nfrp_common::http_upgrade::HttpUpgradeConfig,
+    websocket: &frpx_common::ws::WebSocketConfig,
+    http_upgrade: &frpx_common::http_upgrade::HttpUpgradeConfig,
 ) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    use nfrp_common::http_upgrade::RequestLineMatch as HttpUpgradeMatch;
-    use nfrp_common::ws::RequestLineMatch;
+    use frpx_common::http_upgrade::RequestLineMatch as HttpUpgradeMatch;
+    use frpx_common::ws::RequestLineMatch;
     use tokio::io::AsyncReadExt;
 
     let max = mux_head_need(&websocket.request_prefix(), &http_upgrade.request_prefix());
@@ -1112,7 +1112,7 @@ where
             if nlink_rt
                 .features
                 .active()
-                .contains(nfrp_common::nlink::CAP_RESUME)
+                .contains(frpx_common::nlink::CAP_RESUME)
                 && !cfg.effective_tls_force()
             {
                 warn!(
@@ -1130,15 +1130,15 @@ where
 
     // ---- NLink QUIC 监听 ----
     //
-    // 独立 UDP 端口 + 独立 ALPN（`nfrp-nlink`）：与标准 QUIC 传输
-    // （`nfrp-frp`）互不干扰，一条流就是一条 frp 连接。
+    // 独立 UDP 端口 + 独立 ALPN（`frpx-nlink`）：与标准 QUIC 传输
+    // （`frp`）互不干扰，一条流就是一条 frp 连接。
     //
     // 没开 `quic` 能力或 `quic_listen` 留空时这一段完全不执行。
     if nlink_rt.enabled()
         && nlink_rt
             .features
             .active()
-            .contains(nfrp_common::nlink::CAP_QUIC)
+            .contains(frpx_common::nlink::CAP_QUIC)
         && !cfg.nlink.quic_listen.trim().is_empty()
     {
         // 与 `main.rs::nlink_quic_listen_addr`（预检）同口径：先 trim 再解析。
@@ -1156,10 +1156,10 @@ where
             cfg.quic_max_incoming_streams.max(0) as u64,
         );
         let endpoint =
-            frp::quic::listen_with_options(&addr, nfrp_common::nlink::ALPN, quic_opts).await?;
+            frp::quic::listen_with_options(&addr, frpx_common::nlink::ALPN, quic_opts).await?;
         info!(
             addr = %endpoint.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.to_string()),
-            alpn = "nfrp-nlink",
+            alpn = "frpx-nlink",
             "NLink QUIC 监听已启动"
         );
         let cfg_q = cfg.clone();
@@ -1220,7 +1220,7 @@ where
         );
     }
 
-    info!("nfrp-server 已启动：frp v2 协议，监听 {addr}");
+    info!("frpx-server 已启动：frp v2 协议，监听 {addr}");
     // 这份清单必须与 `register_proxy` 的 match 分支一一对应。
     //   tcpmux 加进来时漏过一次：代理类型真能用，但启动日志里没有它，
     //   用户按日志判断"这个版本支不支持 tcpmux"会得到相反的结论。
@@ -1234,7 +1234,7 @@ where
         } else {
             "已设置"
         },
-        if eff.method == nfrp_common::security::AuthMethod::Token && eff.token.is_empty() {
+        if eff.method == frpx_common::security::AuthMethod::Token && eff.token.is_empty() {
             "不安全：任何人都能连"
         } else {
             "已启用"
@@ -1427,8 +1427,8 @@ where
     //   否则"用户名非空 + 密码为空"会初始化出 `Some(("admin", ""))`，
     //   而 `dashboard.rs` 会拿它去比 `"admin:"` —— 鉴权形同虚设。
     let (dash_user, dash_pwd) = cfg.effective_dashboard_creds();
-    let has_dash_creds = nfrp_common::config::has_dashboard_creds(&dash_user, &dash_pwd);
-    let auth_enabled = nfrp_common::config::dashboard_auth_enabled(&dash_user, &dash_pwd);
+    let has_dash_creds = frpx_common::config::has_dashboard_creds(&dash_user, &dash_pwd);
+    let auth_enabled = frpx_common::config::dashboard_auth_enabled(&dash_user, &dash_pwd);
     let dashboard_auth: dashboard::DashboardAuth = Arc::new(RwLock::new(if auth_enabled {
         Some((dash_user, dash_pwd))
     } else {
@@ -1442,7 +1442,7 @@ where
         // 同样要判**密码**，不能只看用户名。
         let dash_host = cfg.effective_dashboard_addr();
         if !has_dash_creds
-            && !nfrp_common::util::is_loopback_addr(dash_host)
+            && !frpx_common::util::is_loopback_addr(dash_host)
             && !cfg.allow_insecure_dashboard
         {
             anyhow::bail!(
@@ -1623,7 +1623,7 @@ where
             // 超大规模部署应该拆实例或改用 TCP/QUIC 承载控制连接，
             // 而不是无限调大这个值。
             let max_sess = if cfg.kcp_max_sessions == 0 {
-                nfrp_common::frp::kcp::MAX_KCP_SESSIONS
+                frpx_common::frp::kcp::MAX_KCP_SESSIONS
             } else {
                 cfg.kcp_max_sessions
             };
@@ -1642,13 +1642,13 @@ where
                     // Windows 服务暂停：KCP 是主协议的独立 UDP 入口，同样
                     // 在暂停期间挂起新会话的 accept（已有会话继续）。
                     #[cfg(windows)]
-                    nfrp_common::windows_service::wait_while_paused().await;
+                    frpx_common::windows_service::wait_while_paused().await;
                     match listener.accept().await {
                         Ok((stream, peer)) => {
                             // accept 挂起期间到达 PAUSE：等 continue（或退出）
                             // 再启动这节新会话的 TLS / yamux 流程。
                             #[cfg(windows)]
-                            nfrp_common::windows_service::wait_while_paused().await;
+                            frpx_common::windows_service::wait_while_paused().await;
                             let cfg = cfg2.clone();
                             let registry = registry2.clone();
                             tokio::spawn(async move {
@@ -1705,10 +1705,10 @@ where
             .with_context(|| format!("解析 metricsServer 地址 {ms_addr}:{} 失败", ms.port))?;
         let tls_acceptor = https_tls_acceptor(&ms.tls, "加载 metricsServer HTTPS 证书失败")?;
         let reg = registry.clone();
-        let metrics: nfrp_common::metrics_http::MetricsHandler = Arc::new(move || {
+        let metrics: frpx_common::metrics_http::MetricsHandler = Arc::new(move || {
             // 与 webServer `/metrics` 同源：带上当前在线代理表，输出官方
-            // `frp_server_*` 别名 + 旧 `nfrp_*` 指标。
-            crate::observability::encode_prometheus(&reg.metrics_snapshot(), "nfrp")
+            // `frp_server_*` 别名 + 旧 `frpx_*` 指标。
+            crate::observability::encode_prometheus(&reg.metrics_snapshot(), "frpx")
         });
         #[cfg(target_os = "windows")]
         let offloaded = if cfg.http_sys.enable && tls_acceptor.is_none() {
@@ -1741,7 +1741,7 @@ where
             // metricsServer 同样生效 `[acl]`；HTTP.sys offload 路径在 bridge 里
             // 已检查 ACL，这里覆盖 raw 监听的回退路径。
             let acl_registry = registry.clone();
-            let metrics_acl: nfrp_common::metrics_http::MetricsAcl =
+            let metrics_acl: frpx_common::metrics_http::MetricsAcl =
                 Arc::new(move |ip| match acl_registry.security().check_ip(ip) {
                     Ok(()) => true,
                     Err(reason) => {
@@ -1753,7 +1753,7 @@ where
                         false
                     }
                 });
-            tasks.spawn(nfrp_common::metrics_http::run_with_tls_and_acl(
+            tasks.spawn(frpx_common::metrics_http::run_with_tls_and_acl(
                 listener,
                 Arc::new(ms),
                 Some(metrics),
@@ -1892,7 +1892,7 @@ where
     tokio::select! {
         biased;
         _ = shutdown.as_mut() => true,
-        _ = nfrp_common::windows_service::wait_while_paused() => false,
+        _ = frpx_common::windows_service::wait_while_paused() => false,
     }
 }
 
@@ -1903,7 +1903,7 @@ async fn wait_while_paused_or_registry_shutdown(shutdown: &Option<Arc<Shutdown>>
     tokio::select! {
         biased;
         _ = Shutdown::wait_opt(shutdown) => true,
-        _ = nfrp_common::windows_service::wait_while_paused() => false,
+        _ = frpx_common::windows_service::wait_while_paused() => false,
     }
 }
 
@@ -2050,7 +2050,7 @@ fn log_limits(registry: &Registry, cfg: &ServerConfig) {
     {
         // 对外监听时把后果说具体：这条 warn 原来只说"能耗尽配额"，
         // 用户看不出它跟"我把端口开在公网上"有什么关系。
-        if nfrp_common::util::is_loopback_addr(&cfg.bind_addr) {
+        if frpx_common::util::is_loopback_addr(&cfg.bind_addr) {
             warn!("未配置任何资源上限：单个客户端即可耗尽服务端连接/代理配额");
         } else {
             warn!(
@@ -2102,7 +2102,7 @@ fn load_not_found_page(path: &str) -> Option<Arc<Vec<u8>>> {
 /// 同时服务两种客户端 —— 这一项对服务端而言只是"别配错"。官方 frps 也是这样：
 /// 它的 `transport.wireProtocol` 在接收侧实际上不参与判断。
 ///
-/// 只有 `nfrp` 自研协议还没实现，必须显式拒绝（否则用户会以为配了就生效）。
+/// 只有 `frpx` 自研协议还没实现，必须显式拒绝（否则用户会以为配了就生效）。
 pub fn ensure_protocol(cfg: &ServerConfig) -> Result<()> {
     if cfg.protocol.wire_version().is_none() {
         anyhow::bail!(
@@ -2462,7 +2462,7 @@ mod tests {
             b"PO",
             b"TR ",
             b"FRP\x00\x02\r\n",
-            b"NFRPLNK1",
+            b"FRPXLNK1",
             &[0x16, 0x03, 0x01],
             &[0x00, 0x00, 0x00],
         ] {
@@ -2918,12 +2918,12 @@ mod tests {
         );
 
         for path in ["/w", "/a", "/"] {
-            let ws = nfrp_common::ws::WebSocketConfig {
+            let ws = frpx_common::ws::WebSocketConfig {
                 path: path.into(),
                 ..Default::default()
             }
             .request_prefix();
-            let http = nfrp_common::http_upgrade::HttpUpgradeConfig {
+            let http = frpx_common::http_upgrade::HttpUpgradeConfig {
                 path: path.into(),
                 ..Default::default()
             }
@@ -2935,7 +2935,7 @@ mod tests {
             );
         }
         for path in ["/custom", "/custom/ws/path", "/~!frp/custom"] {
-            let ws = nfrp_common::ws::WebSocketConfig {
+            let ws = frpx_common::ws::WebSocketConfig {
                 path: path.into(),
                 ..Default::default()
             }
@@ -2950,7 +2950,7 @@ mod tests {
             );
         }
         for path in ["/custom", "/custom/http/upgrade/path"] {
-            let http = nfrp_common::http_upgrade::HttpUpgradeConfig {
+            let http = frpx_common::http_upgrade::HttpUpgradeConfig {
                 path: path.into(),
                 ..Default::default()
             }
@@ -2990,7 +2990,7 @@ mod tests {
                 bind_port: Some(port),
                 vhost_http_port: Some(port),
                 tcp_mux: false,
-                websocket: nfrp_common::ws::WebSocketConfig {
+                websocket: frpx_common::ws::WebSocketConfig {
                     path: path.unwrap_or_default().into(),
                     ..Default::default()
                 },
@@ -3008,13 +3008,13 @@ mod tests {
                 std::future::pending::<()>(),
             ));
 
-            let effective_path = path.unwrap_or(nfrp_common::ws::FRP_WS_PATH);
+            let effective_path = path.unwrap_or(frpx_common::ws::FRP_WS_PATH);
             let tcp = TcpStream::connect(("127.0.0.1", port))
                 .await
                 .expect("连接共享主端口");
             let ws = tokio::time::timeout(
                 Duration::from_secs(3),
-                nfrp_common::ws::connect(tcp, "127.0.0.1", effective_path, &[]),
+                frpx_common::ws::connect(tcp, "127.0.0.1", effective_path, &[]),
             )
             .await
             .unwrap_or_else(|_| panic!("path={effective_path:?}: WebSocket 升级超时"))
@@ -3077,7 +3077,7 @@ mod tests {
                 bind_port: Some(port),
                 vhost_http_port: Some(port),
                 tcp_mux: false,
-                websocket: nfrp_common::ws::WebSocketConfig {
+                websocket: frpx_common::ws::WebSocketConfig {
                     path: ws_path.into(),
                     ..Default::default()
                 },
@@ -3189,7 +3189,7 @@ mod tests {
 
     fn metrics_tls_dir(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("nfrp-metrics-tls-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-metrics-tls-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -3211,7 +3211,7 @@ mod tests {
     fn metrics_cfg(port: u16, cert: &str, key: &str) -> ServerConfig {
         ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            metrics_server: nfrp_common::config::MetricsServerConfig {
+            metrics_server: frpx_common::config::MetricsServerConfig {
                 port,
                 tls: WebTlsConfig {
                     present: true,
@@ -3306,7 +3306,7 @@ mod tests {
         let bad = bad.to_string_lossy().into_owned();
         let cfg = ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            web_server: nfrp_common::config::WebServerConfig {
+            web_server: frpx_common::config::WebServerConfig {
                 port: 18443,
                 tls: WebTlsConfig {
                     present: true,
@@ -3368,7 +3368,7 @@ mod tests {
         ServerConfig {
             bind_addr: "127.0.0.1".into(),
             vnet_port: Some(17020),
-            vnet: nfrp_common::vnet::VirtualNetConfig {
+            vnet: frpx_common::vnet::VirtualNetConfig {
                 subnet: subnet.into(),
                 gateway: gateway.into(),
                 mtu,
@@ -3505,11 +3505,11 @@ mod tests {
         ServerConfig {
             bind_addr: "127.0.0.1".into(),
             vhost_http_port: Some(vhost_port),
-            http_sys: nfrp_common::config::HttpSysConfig {
+            http_sys: frpx_common::config::HttpSysConfig {
                 enable: http_sys,
                 ..Default::default()
             },
-            metrics_server: nfrp_common::config::MetricsServerConfig {
+            metrics_server: frpx_common::config::MetricsServerConfig {
                 addr: "127.0.0.1".into(),
                 port: blocked_metrics_port,
                 ..Default::default()

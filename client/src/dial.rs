@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 #[cfg(feature = "kcp")]
-use nfrp_common::frp;
-use nfrp_common::{
+use frpx_common::frp;
+use frpx_common::{
     config::{is_kcp, ClientConfig},
     frp::{stream::BoxStream, tls},
     http_upgrade, util, ws,
@@ -48,7 +48,7 @@ pub(crate) async fn outbound_ip(server: std::net::SocketAddr) -> Option<std::net
 pub(crate) async fn quic_server_addr(cfg: &ClientConfig) -> Result<std::net::SocketAddr> {
     let s = format!("{}:{}", cfg.server_addr, cfg.server_port);
     // 走 `dnsServer` 感知的解析器；没配就退回系统 resolver（行为不变）。
-    nfrp_common::dns::resolve_addr_with(&cfg.dns_server, &s)
+    frpx_common::dns::resolve_addr_with(&cfg.dns_server, &s)
         .await
         .with_context(|| format!("解析服务端 QUIC 地址 {s} 失败"))
 }
@@ -59,9 +59,9 @@ pub(crate) async fn quic_server_addr(cfg: &ClientConfig) -> Result<std::net::Soc
 /// `util.EmptyOr` 语义回落默认值。HTTP.sys/TCP 路径不使用它。
 pub(crate) fn quic_transport_options(
     cfg: &ClientConfig,
-) -> nfrp_common::frp::quic::QuicTransportOptions {
-    nfrp_common::frp::quic::QuicTransportOptions::from_secs(
-        // 官方 QUICOptions 三个字段是 Go int（verify 接受负值）；NFRP 对
+) -> frpx_common::frp::quic::QuicTransportOptions {
+    frpx_common::frp::quic::QuicTransportOptions::from_secs(
+        // 官方 QUICOptions 三个字段是 Go int（verify 接受负值）；FrpX 对
         // `<= 0` 统一当"未设置"回落默认（from_secs 的 0 语义）。
         cfg.quic_keepalive_period.max(0) as u64,
         cfg.quic_max_idle_timeout.max(0) as u64,
@@ -76,7 +76,7 @@ pub(crate) async fn nlink_quic_server_addr(cfg: &ClientConfig) -> Result<std::ne
     } else {
         cfg.nlink.quic_addr.trim().to_string()
     };
-    nfrp_common::dns::resolve_addr_with(&cfg.dns_server, &s)
+    frpx_common::dns::resolve_addr_with(&cfg.dns_server, &s)
         .await
         .with_context(|| format!("解析 NLink QUIC 地址 {s} 失败（检查 [nlink] quic_addr）"))
 }
@@ -101,7 +101,7 @@ fn dial_budget(total: Duration) -> Duration {
 
 /// 由配置算出整组地址共享的拨号 deadline。
 ///
-/// * `0` = 不设超时（NFRP 既有约定；官方把 0 折算成默认 10 秒）；
+/// * `0` = 不设超时（FrpX 既有约定；官方把 0 折算成默认 10 秒）；
 /// * 负值 = 立即到期 —— 与官方 `int64 dialServerTimeout` 经
 ///   `libnet.WithTimeout(负数)` 交给 Go `net.Dialer` 的语义一致：deadline
 ///   立刻过期，拨号马上报 `i/o timeout`（官方实测 `-1` 不建连、直接失败）；
@@ -170,7 +170,7 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
     // （`libnet.WithKeepAlive`）上，控制连接与每条新拨的工作连接都过这里，
     // 所以放在 `dial_server` 出口处一次覆盖。`0` = 不打开（项目约定）。
     // 官方字段是 `int64`，负数 = 关闭（Go `net.Dialer.KeepAlive < 0`）；
-    // NFRP 只对 `> 0` 打开，0 与负数都保持内核默认（不显式开）。
+    // FrpX 只对 `> 0` 打开，0 与负数都保持内核默认（不显式开）。
     if cfg.dial_server_keepalive > 0 {
         if let Err(e) = util::set_tcp_keepalive(&stream, cfg.dial_server_keepalive as u64) {
             warn!(
@@ -305,7 +305,7 @@ pub(crate) async fn connect_resolved(
     dns_server: &str,
     deadline: Option<Instant>,
 ) -> Result<(std::net::SocketAddr, TcpStream)> {
-    let addrs = nfrp_common::dns::resolve_all_with(dns_server, addr)
+    let addrs = frpx_common::dns::resolve_all_with(dns_server, addr)
         .await
         .with_context(|| {
             if dns_server.trim().is_empty() {
@@ -317,7 +317,7 @@ pub(crate) async fn connect_resolved(
     let first = *addrs
         .first()
         .ok_or_else(|| anyhow!("解析内网地址 {addr} 没有返回任何地址"))?;
-    let stream = nfrp_common::httpc::connect_happy_eyeballs(&addrs, deadline)
+    let stream = frpx_common::httpc::connect_happy_eyeballs(&addrs, deadline)
         .await
         .with_context(|| format!("连接内网地址 {addr} 失败（全部解析地址均不可达）"))?;
     stream.set_nodelay(true).ok();
@@ -460,7 +460,7 @@ fn client_tls_options(cfg: &ClientConfig) -> (bool, tls::ClientTlsOptions<'_>) {
     // —— `verify` 参数在 `enable == false` 时被完全忽略。用户配了
     // `verifyServerCert = true` 却以为既加密又校验时，实际两个都没有。
     // 官方 0.72.1：只要 `useSystemCa` 或 `trustedCaFile` 有配置就校验对端证书；
-    // 旧的 NFRp `verifyServerCert` 也仍然生效。默认全关 ⇒ 与官方一致不校验。
+    // 旧的 FrpX `verifyServerCert` 也仍然生效。默认全关 ⇒ 与官方一致不校验。
     let verify_tls = cfg.tls_verify_server_cert
         || cfg.tls_use_system_ca
         || !cfg.tls_trusted_ca_file.trim().is_empty();
@@ -516,7 +516,7 @@ fn client_tls_options(cfg: &ClientConfig) -> (bool, tls::ClientTlsOptions<'_>) {
 pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 官方 `serverPort` 是 Go `int`：`verify` 接受 -1 / 65536 / 70000，
     // 直到真正拨号时由 `net.Dial` 报 `dial tcp: address -1: invalid port`。
-    // NFRP 的 `server_port` 也是 i64，这里在运行期（而非反序列化）校验范围，
+    // FrpX 的 `server_port` 也是 i64，这里在运行期（而非反序列化）校验范围，
     // 报错口径与官方一致属于"拨号失败"（登录循环照常重试）。
     if !(0..=i64::from(u16::MAX)).contains(&cfg.server_port) {
         anyhow::bail!(
@@ -560,7 +560,7 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         // 走 proxyURL 时**不**在本地解析 serverAddr：目标主机名交给代理
         // （HTTP CONNECT / SOCKS5 域名）解析，与官方 `libnet` 一致；否则
         // 只对代理可见的内网域名会在客户端解析失败。
-        let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, &server)
+        let addrs = frpx_common::dns::resolve_all_with(&cfg.dns_server, &server)
             .await
             .with_context(|| {
                 if cfg.dns_server.trim().is_empty() {
@@ -598,14 +598,14 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         };
         // 上面已校验过范围；这里只是把 i64 收窄给只收 u16 的代理拨号 API。
         let proxy_target_port = cfg.server_port as u16;
-        nfrp_common::net_proxy::connect_with_deadline_and_tcp_options(
+        frpx_common::net_proxy::connect_with_deadline_and_tcp_options(
             &cfg.proxy_url,
             &cfg.server_addr,
             proxy_target_port,
             None,
             &cfg.dns_server,
             dial_by,
-            nfrp_common::net_proxy::TcpDialConfig {
+            frpx_common::net_proxy::TcpDialConfig {
                 local_bind,
                 // 官方负数 = 关闭 keepalive；这里只把 >0 的秒数传下去。
                 keepalive_secs: cfg.dial_server_keepalive.max(0) as u64,
@@ -647,7 +647,7 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     }
 
     if cfg.http_upgrade_enabled() {
-        // HTTP Upgrade 是 NFRP 扩展：约定 TLS 层（http-upgrade-tls，或
+        // HTTP Upgrade 是 FrpX 扩展：约定 TLS 层（http-upgrade-tls，或
         // http-upgrade + transport.tls.enable）先完成，服务端先终结 TLS 再
         // 嗅探 `GET {path}`，所以不会出现 WebSocket 那种首字节歧义。
         let stream = tls::connect_client(stream, &tls_opts).await?;
@@ -680,7 +680,7 @@ async fn kcp_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
     // 与 TCP / QUIC 一样走 `dnsServer` 感知的**全答案**解析器：原先 KCP 在
     // `raw_connect` 的 dns_server 分支之前就 early-return，`dnsServer` 完全被忽略。
-    let all = nfrp_common::dns::resolve_all_with(&cfg.dns_server, &server)
+    let all = frpx_common::dns::resolve_all_with(&cfg.dns_server, &server)
         .await
         .with_context(|| format!("解析服务端 KCP 地址 {server} 失败"))?;
     let first = *all
@@ -984,7 +984,7 @@ mod tests {
 
     /// 官方 `dialServerTimeout` 是 `int64`：`-1` 在 `verify` 通过，运行期
     /// Go `net.Dialer{Timeout: -1s}` 的 deadline 立即过期 → 不建连、立刻
-    /// `i/o timeout`（实测官方 0 个连接被 accept）。NFRP 用同一个口径：
+    /// `i/o timeout`（实测官方 0 个连接被 accept）。FrpX 用同一个口径：
     /// `dial_deadline` 返回已到期的 deadline，`dial_any` 不再等满默认预算。
     #[test]
     fn negative_dial_server_timeout_is_immediately_expired() {
@@ -997,7 +997,7 @@ mod tests {
             deadline <= Instant::now(),
             "负的 dialServerTimeout 必须立刻到期，实际 deadline 在未来"
         );
-        // 0 仍保持 NFRP 的“不设超时”约定。
+        // 0 仍保持 FrpX 的“不设超时”约定。
         let cfg_zero = ClientConfig {
             dial_server_timeout: 0,
             ..Default::default()
@@ -1033,7 +1033,7 @@ mod tests {
     }
 
     /// 官方 `serverPort` 是 Go `int`：`-1` / `65536` / `70000` 通过 `verify`，
-    /// 直到 `net.Dial` 才报 `invalid port`。NFRP 解析期接受 i64，运行期在
+    /// 直到 `net.Dial` 才报 `invalid port`。FrpX 解析期接受 i64，运行期在
     /// `raw_connect` 开头校验范围（与官方同属“拨号失败”，不是解析失败）。
     #[tokio::test]
     async fn out_of_range_server_port_fails_at_dial_time() {
@@ -1552,7 +1552,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let acceptor = tokio_rustls::TlsAcceptor::from(
-                    nfrp_common::frp::tls::server_config().expect("测试 TLS 服务端配置"),
+                    frpx_common::frp::tls::server_config().expect("测试 TLS 服务端配置"),
                 );
                 let mut tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
                     .await

@@ -34,21 +34,21 @@
 //!   collector 报的是当前线程数。其它平台退化为 `available_parallelism()`。
 //! * `go_sched_gomaxprocs_threads`：`available_parallelism()`，近似
 //!   `runtime.GOMAXPROCS`。
-//! * `go_info{version}`：版本 label 是 `rust-nfrp-<crate version>`，不是
-//!   `go1.x`（明确的近似标识；`nfrpclient_build_info` 也保留同一版本）。
+//! * `go_info{version}`：版本 label 是 `rust-frpx-<crate version>`，不是
+//!   `go1.x`（明确的近似标识；`frpxclient_build_info` 也保留同一版本）。
 //! * 非 Linux / Windows 平台拿不到线程数 / 虚拟内存时分别回退到
 //!   `available_parallelism()` / 仅已分配字节。
 //!
-//! 额外保留 NFRP 自己的族：`process_start_time_seconds`（官方 frpc 不输出
+//! 额外保留 FrpX 自己的族：`process_start_time_seconds`（官方 frpc 不输出
 //! `process_*`；这里是从首次抓取时间近似，与旧版行为一致）、
-//! `nfrpclient_uptime_seconds` 与 `nfrpclient_build_info`。它们不属于官方的
+//! `frpxclient_uptime_seconds` 与 `frpxclient_build_info`。它们不属于官方的
 //! 31 个样本名，追加在官方族之后。
 
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const NFRP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GO_INFO_VERSION: &str = concat!("rust-nfrp-", env!("CARGO_PKG_VERSION"));
+const FRPX_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GO_INFO_VERSION: &str = concat!("rust-frpx-", env!("CARGO_PKG_VERSION"));
 
 static STARTED_UNIX: OnceLock<u64> = OnceLock::new();
 
@@ -61,7 +61,7 @@ fn unix_now() -> u64 {
 
 /// 渲染 `metricsServer` 的 `/metrics` 响应体（Prometheus text exposition）。
 ///
-/// 官方 frpc 只暴露 Go runtime 族；NFRP 在其后追加自身的扩展族。每次抓取都
+/// 官方 frpc 只暴露 Go runtime 族；FrpX 在其后追加自身的扩展族。每次抓取都
 /// 重新采集线程数 / Tokio 存活任务数 / 分配器计数。
 pub fn render() -> String {
     let started = *STARTED_UNIX.get_or_init(unix_now);
@@ -457,7 +457,7 @@ fn labeled_sample(metric: &str, labels: &[(&str, &str)], value: impl std::fmt::D
     line
 }
 
-/// 写一个带 label 的 metric family（目前只用于 `go_info` 与 `nfrpclient_build_info`）。
+/// 写一个带 label 的 metric family（目前只用于 `go_info` 与 `frpxclient_build_info`）。
 fn push_labeled_family(out: &mut String, name: &str, help: &str, kind: &str, samples: &[String]) {
     if samples.is_empty() {
         return;
@@ -663,7 +663,7 @@ fn encode_go_runtime_metrics(out: &mut String, stats: &RuntimeStats) {
     );
 }
 
-/// NFRP 自己的扩展族（官方 frpc 的 31 个样本名里没有它们）。
+/// FrpX 自己的扩展族（官方 frpc 的 31 个样本名里没有它们）。
 fn encode_client_extension_metrics(out: &mut String, started_unix: u64, now_unix: u64) {
     push_plain(
         out,
@@ -674,20 +674,20 @@ fn encode_client_extension_metrics(out: &mut String, started_unix: u64, now_unix
     );
     push_plain(
         out,
-        "nfrpclient_uptime_seconds",
+        "frpxclient_uptime_seconds",
         "Process uptime in seconds.",
         "gauge",
         now_unix.saturating_sub(started_unix),
     );
     let build = [labeled_sample(
-        "nfrpclient_build_info",
-        &[("version", NFRP_VERSION)],
+        "frpxclient_build_info",
+        &[("version", FRPX_VERSION)],
         1u64,
     )];
     push_labeled_family(
         out,
-        "nfrpclient_build_info",
-        "NFRp client build information.",
+        "frpxclient_build_info",
+        "FrpX client build information.",
         "gauge",
         &build,
     );
@@ -775,14 +775,14 @@ mod tests {
             "Start time of the process since unix epoch in seconds.",
         ),
         (
-            "nfrpclient_uptime_seconds",
+            "frpxclient_uptime_seconds",
             "gauge",
             "Process uptime in seconds.",
         ),
         (
-            "nfrpclient_build_info",
+            "frpxclient_build_info",
             "gauge",
-            "NFRp client build information.",
+            "FrpX client build information.",
         ),
     ];
 
@@ -967,10 +967,10 @@ mod tests {
     }
 
     /// 渲染结果必须完整包含官方 31 个样本名（29 个 HELP/TYPE 块）、逐字对齐
-    /// 官方 HELP/TYPE，且保留既有 nfrpclient_* 与 process_start_time_seconds。
+    /// 官方 HELP/TYPE，且保留既有 frpxclient_* 与 process_start_time_seconds。
     /// 同时整份 output 通过 exposition 语法自检（无 malformed / 重复行）。
     #[test]
-    fn renders_official_go_runtime_families_and_preserves_nfrpclient_extensions() {
+    fn renders_official_go_runtime_families_and_preserves_frpxclient_extensions() {
         let out = render();
         assert_prometheus_exposition_well_formed(&out);
         assert_official_go_families(&out);
@@ -987,23 +987,23 @@ mod tests {
             .collect();
         assert_eq!(
             extensions, expected_extensions,
-            "除官方 go_* 外只应保留 NFRP 已有扩展族"
+            "除官方 go_* 外只应保留 FrpX 已有扩展族"
         );
 
-        // 既有的 NFRP 构建 / 存活信息不能丢。
-        let version = NFRP_VERSION;
+        // 既有的 FrpX 构建 / 存活信息不能丢。
+        let version = FRPX_VERSION;
         assert!(
-            out.contains(&format!("go_info{{version=\"rust-nfrp-{version}\"}} 1\n")),
-            "go_info 的版本 label 应明确标出 rust-nfrp 近似：\n{out}"
+            out.contains(&format!("go_info{{version=\"rust-frpx-{version}\"}} 1\n")),
+            "go_info 的版本 label 应明确标出 rust-frpx 近似：\n{out}"
         );
         assert!(
             out.contains(&format!(
-                "nfrpclient_build_info{{version=\"{version}\"}} 1\n"
+                "frpxclient_build_info{{version=\"{version}\"}} 1\n"
             )),
             "{out}"
         );
         assert!(
-            out.contains("nfrpclient_uptime_seconds "),
+            out.contains("frpxclient_uptime_seconds "),
             "uptime 族丢了：\n{out}"
         );
         assert!(
@@ -1032,7 +1032,7 @@ mod tests {
         );
 
         // 官方 frpc 只输出 go_*：不应出现 server 侧才有的 process_* / promhttp_*，
-        // 也不能有 frp_ 业务指标（nfrpclient_ 不含 "frp_" 子串）。
+        // 也不能有 frp_ 业务指标（frpxclient_ 不含 "frp_" 子串）。
         for unexpected in [
             "frp_",
             "promhttp_",
@@ -1241,7 +1241,7 @@ mod tests {
 
     /// 走真实的 `metricsServer` HTTP 监听路径（回环 + 明文）抓 `/metrics`：
     /// 响应 200、Content-Type 对齐官方 frpc、body 是完整且合法的 31 个官方
-    /// 样本名 + NFRP 扩展，且重复抓取保持结构稳定。
+    /// 样本名 + FrpX 扩展，且重复抓取保持结构稳定。
     #[tokio::test]
     async fn metrics_http_endpoint_renders_well_formed_official_families() {
         use std::sync::Arc;
@@ -1253,14 +1253,14 @@ mod tests {
             .await
             .expect("绑定临时 metrics 监听");
         let addr = listener.local_addr().expect("取监听地址");
-        let cfg = Arc::new(nfrp_common::config::MetricsServerConfig {
+        let cfg = Arc::new(frpx_common::config::MetricsServerConfig {
             addr: "127.0.0.1".to_string(),
             port: addr.port(),
             ..Default::default()
         });
-        let handler: nfrp_common::metrics_http::MetricsHandler = Arc::new(render);
+        let handler: frpx_common::metrics_http::MetricsHandler = Arc::new(render);
         let server = tokio::spawn(async move {
-            nfrp_common::metrics_http::run(listener, cfg, Some(handler)).await;
+            frpx_common::metrics_http::run(listener, cfg, Some(handler)).await;
         });
 
         let request =

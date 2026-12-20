@@ -31,7 +31,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use nfrp_common::{config::ServerConfig, security::ServerAuthConfig, util::LogFilterHandle};
+use frpx_common::{config::ServerConfig, security::ServerAuthConfig, util::LogFilterHandle};
 use tracing::{info, warn};
 
 use crate::dashboard::DashboardAuth;
@@ -75,7 +75,7 @@ pub fn apply_dynamic(
     // ---- 可热生效 ----
     if old.log_level != new.log_level {
         match log {
-            Some(h) if nfrp_common::util::reload_log_level(h, &new.log_level) => {
+            Some(h) if frpx_common::util::reload_log_level(h, &new.log_level) => {
                 info!("日志级别已热更新：{} -> {}", old.log_level, new.log_level);
                 out.applied.push("log_level");
             }
@@ -651,7 +651,7 @@ fn mtime(path: &Path) -> Option<u128> {
 /// 免得两处口径漂移 —— 早先的 bug 正是「只在启动时校验过一次」。
 /// **唯一判据**：这对面板凭据能不能用来鉴权。
 ///
-/// 真正的实现在 `nfrp_common::config::has_dashboard_creds()` ——
+/// 真正的实现在 `frpx_common::config::has_dashboard_creds()` ——
 ///   服务端与客户端共用同一份语义（客户端 `[webServer]` 的校验也用它），
 ///   这里只是转出，避免两端口径漂移。
 ///
@@ -669,7 +669,7 @@ fn mtime(path: &Path) -> Option<u128> {
 ///   `dashboard.rs` 的鉴权是 `format!("{}:{}", user, pwd)` 然后比 Basic 头。
 ///   密码为空时期望值是 `"admin:"` —— 攻击者随手就能构造，
 ///   等于**鉴权退化成"知道用户名就能进"**。
-pub use nfrp_common::config::{dashboard_auth_enabled, has_dashboard_creds};
+pub use frpx_common::config::{dashboard_auth_enabled, has_dashboard_creds};
 
 /// 面板是否处于"对外暴露且无鉴权"的危险状态。
 ///
@@ -682,7 +682,7 @@ pub fn dashboard_is_exposed(cfg: &ServerConfig) -> bool {
             let (u, p) = cfg.effective_dashboard_creds();
             !has_dashboard_creds(&u, &p)
         }
-        && !nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr())
+        && !frpx_common::util::is_loopback_addr(cfg.effective_dashboard_addr())
         && !cfg.allow_insecure_dashboard
 }
 
@@ -769,7 +769,7 @@ fn live_view(live: &ServerConfig, new: &ServerConfig) -> ServerConfig {
 fn reject_reason(live: &ServerConfig) -> String {
     format!(
         "面板在非回环地址 {:?} 上监听（端口 {:?}）却没有凭据 —— \
-         匿名者可以读面板、踢掉任意客户端、并（对 nfrp 客户端）直接开公网端口。",
+         匿名者可以读面板、踢掉任意客户端、并（对 FrpX 客户端）直接开公网端口。",
         live.bind_addr, live.dashboard_port
     )
 }
@@ -836,7 +836,7 @@ fn load_reloaded_config(
     strict_config: bool,
     cli_overrides: Option<&CliOverrideReapply>,
 ) -> anyhow::Result<ServerConfig> {
-    let mut new = nfrp_common::config::load_server_config(path, strict_config)?;
+    let mut new = frpx_common::config::load_server_config(path, strict_config)?;
     if let Some(reapply) = cli_overrides {
         reapply(&mut new)?;
     }
@@ -1405,7 +1405,7 @@ mod tests {
 
     #[test]
     fn mtime_of_existing_file_is_stable() {
-        let dir = std::env::temp_dir().join("nfrp-reload-test");
+        let dir = std::env::temp_dir().join("frpx-reload-test");
         std::fs::create_dir_all(&dir).ok();
         let p = dir.join("c.toml");
         std::fs::write(&p, "bind_port = 7000\n").unwrap();
@@ -1431,8 +1431,8 @@ mod tests {
     /// 顺序与 [`restart_required_fields`] 的报告顺序一致；同一顶层字段有多个
     /// 子字段时逐项列出（结构体配置段走序列化比较，多个子字段都要证明能触发）。
     fn restart_only_mutations() -> Vec<Mutation> {
-        use nfrp_common::config::{HttpPluginConfig, PortRange, Protocol};
-        use nfrp_common::security::{FileSource, RoleConfig, ValueSource};
+        use frpx_common::config::{HttpPluginConfig, PortRange, Protocol};
+        use frpx_common::security::{FileSource, RoleConfig, ValueSource};
 
         vec![
             ("bind_addr", |c| c.bind_addr = "127.0.0.1".into()),
@@ -1442,7 +1442,7 @@ mod tests {
             ("nlink", |c| c.nlink.quic_listen = "127.0.0.1:7900".into()),
             ("nlink", |c| c.nlink.batch_work_conn = 9),
             ("nlink", |c| {
-                c.nlink.knock.push(nfrp_common::nlink::knock::KnockRule {
+                c.nlink.knock.push(frpx_common::nlink::knock::KnockRule {
                     port: 9000,
                     secret: "s".into(),
                     window: 30,
@@ -1539,12 +1539,12 @@ mod tests {
             ("auth", |c| {
                 c.auth.oidc.issuer = "https://idp.example".into()
             }),
-            ("auth", |c| c.auth.oidc.audience = "nfrp".into()),
+            ("auth", |c| c.auth.oidc.audience = "frpx".into()),
             ("auth", |c| {
                 c.auth.additional_scopes.push("NewWorkConns".into())
             }),
             ("auth", |c| {
-                c.auth.method = nfrp_common::security::AuthMethod::Oidc
+                c.auth.method = frpx_common::security::AuthMethod::Oidc
             }),
             ("auth", |c| c.auth.token = "auth-token".into()),
             ("auth", |c| {
@@ -1883,7 +1883,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let path = std::env::temp_dir().join(format!(
-                "nfrp-reload-token-source-{tag}-{}-{nanos}",
+                "frpx-reload-token-source-{tag}-{}-{nanos}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&path).expect("创建临时目录");
@@ -2040,7 +2040,7 @@ mod tests {
             .as_mut()
             .expect("配置 A 含 tokenSource");
         source.kind = "exec".into();
-        source.exec = Some(nfrp_common::security::ExecSource {
+        source.exec = Some(frpx_common::security::ExecSource {
             command: "token-helper".into(),
             args: vec!["--rotate".into()],
             env: Vec::new(),
@@ -2065,7 +2065,7 @@ mod tests {
 
         // 去掉 tokenSource、改成直接 token ⇒ auth 需重启。
         let removed = ServerConfig {
-            auth: nfrp_common::security::ServerAuthConfig {
+            auth: frpx_common::security::ServerAuthConfig {
                 token: "new-static-token".into(),
                 ..Default::default()
             },
@@ -2123,10 +2123,10 @@ mod tests {
         cfg
     }
 
-    fn file_token_source(path: &str) -> nfrp_common::security::ValueSource {
-        nfrp_common::security::ValueSource {
+    fn file_token_source(path: &str) -> frpx_common::security::ValueSource {
+        frpx_common::security::ValueSource {
             kind: "file".into(),
-            file: Some(nfrp_common::security::FileSource { path: path.into() }),
+            file: Some(frpx_common::security::FileSource { path: path.into() }),
             exec: None,
         }
     }
@@ -2190,7 +2190,7 @@ mod tests {
 
         // ④ 文件用 tokenSource、CLI 仍是最高优先级：tokenSource 未变 ⇒ 不报。
         let mut raw = cfg();
-        raw.auth.token_source = Some(file_token_source("/tmp/nfrp-token"));
+        raw.auth.token_source = Some(file_token_source("/tmp/frpx-token"));
         let live = with_cli_token(raw.clone(), "cli-token");
         let pending = apply_dynamic(&live, &raw, None, &auth);
         assert!(
@@ -2208,7 +2208,7 @@ mod tests {
 
         // ① auth.method 变化 ⇒ auth 需重启。
         let mut new = cfg();
-        new.auth.method = nfrp_common::security::AuthMethod::Oidc;
+        new.auth.method = frpx_common::security::AuthMethod::Oidc;
         assert_eq!(
             apply_dynamic(&live, &new, None, &auth).fields,
             vec!["auth"],
@@ -2226,7 +2226,7 @@ mod tests {
 
         // ③ 新增 tokenSource ⇒ auth 需重启。
         let mut new = cfg();
-        new.auth.token_source = Some(file_token_source("/tmp/nfrp-token"));
+        new.auth.token_source = Some(file_token_source("/tmp/frpx-token"));
         assert_eq!(
             apply_dynamic(&live, &new, None, &auth).fields,
             vec!["auth"],
@@ -2405,7 +2405,7 @@ log_level = "info"
 "#;
         std::fs::write(&path, file_base).expect("写入测试配置");
 
-        let raw = nfrp_common::config::load_server_config(&path, true).expect("加载原始配置");
+        let raw = frpx_common::config::load_server_config(&path, true).expect("加载原始配置");
         let mut live = raw.clone();
         live.bind_port = Some(7100);
         live.log_level = "debug".into();
@@ -2468,7 +2468,7 @@ log_level = "info"
 "#;
         std::fs::write(&path, file).expect("写入无凭据配置");
 
-        let raw = nfrp_common::config::load_server_config(&path, true).expect("加载原始配置");
+        let raw = frpx_common::config::load_server_config(&path, true).expect("加载原始配置");
         let mut live = raw.clone();
         live.dashboard_user = "cliuser".into();
         live.dashboard_pwd = "clipw".into();

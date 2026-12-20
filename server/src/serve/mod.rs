@@ -20,7 +20,7 @@
 //! 安全上下文 / 插件 / nlink / 指标只取短锁或原子量快照；`ClientState` 的
 //! 代理表 / 队列锁在其后获取；`VhostTable` 锁再后。任何路径都不反向获取。
 //!
-//! 不变量：`nfrp_server::serve::{limits_from, ServeExtras, serve, preflight,
+//! 不变量：`frpx_server::serve::{limits_from, ServeExtras, serve, preflight,
 //! serve_with, serve_on, serve_on_with, admit_user, spawn_bridge, bridge,
 //! ensure_protocol}` 是外部唯一依赖的公开路径；子模块之间只放宽到
 //! `pub(super)` / `pub(crate)`，不新增 `pub` 项。

@@ -1,11 +1,11 @@
-//! Round 23：`nfrp-server --check` 的 `auth.tokenSource` 语义对齐官方
+//! Round 23：`frpx-server --check` 的 `auth.tokenSource` 语义对齐官方
 //! `frps verify` —— 只校验形状 / 安全门，**不读取文件、不执行命令**；
 //! 真正启动（不带 `--check`）仍然要 `resolve()`。
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-server");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-server");
 
 struct TempDir(PathBuf);
 
@@ -16,7 +16,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-check-token-source-{tag}-{}-{nanos}",
+            "frpx-check-token-source-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -54,7 +54,7 @@ fn check_is_shape_only_for_token_source() {
     let dir = TempDir::new("missing-file");
     let cfg = dir.write(
         "server.toml",
-        "[auth.tokenSource]\ntype = \"file\"\n[auth.tokenSource.file]\npath = \"C:/nfrp-no-such-server-token-file.txt\"\n",
+        "[auth.tokenSource]\ntype = \"file\"\n[auth.tokenSource.file]\npath = \"C:/frpx-no-such-server-token-file.txt\"\n",
     );
 
     let out = Command::new(BIN)
@@ -62,7 +62,7 @@ fn check_is_shape_only_for_token_source() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("运行 nfrp-server --check");
+        .expect("运行 frpx-server --check");
     let text = output_text(&out);
     assert_eq!(
         out.status.code(),
@@ -75,7 +75,7 @@ fn check_is_shape_only_for_token_source() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("运行 nfrp-server -c");
+        .expect("运行 frpx-server -c");
     let started_text = output_text(&started);
     assert_eq!(started.status.code(), Some(1), "{started_text}");
     assert!(
@@ -91,7 +91,7 @@ fn check_enforces_unsafe_gate_without_running_exec() {
     let dir = TempDir::new("exec-gate");
     let cfg = dir.write(
         "server.toml",
-        "[auth.tokenSource]\ntype = \"exec\"\n[auth.tokenSource.exec]\ncommand = \"C:/nfrp-no-such-server-token-command.exe\"\n",
+        "[auth.tokenSource]\ntype = \"exec\"\n[auth.tokenSource.exec]\ncommand = \"C:/frpx-no-such-server-token-command.exe\"\n",
     );
 
     let denied = Command::new(BIN)
@@ -99,7 +99,7 @@ fn check_enforces_unsafe_gate_without_running_exec() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("运行 nfrp-server --check");
+        .expect("运行 frpx-server --check");
     let text = output_text(&denied);
     assert_eq!(denied.status.code(), Some(1), "{text}");
     assert!(text.contains("TokenSourceExec"), "{text}");
@@ -108,7 +108,7 @@ fn check_enforces_unsafe_gate_without_running_exec() {
         .args(["--allow-unsafe", "TokenSourceExec", "--check", "-c"])
         .arg(&cfg)
         .output()
-        .expect("运行 nfrp-server --allow-unsafe ... --check");
+        .expect("运行 frpx-server --allow-unsafe ... --check");
     let text = output_text(&allowed);
     assert_eq!(
         allowed.status.code(),
@@ -127,7 +127,7 @@ fn check_rejects_invalid_token_source_shape() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("运行 nfrp-server --check");
+        .expect("运行 frpx-server --check");
     let text = output_text(&out);
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("auth.tokenSource"), "{text}");

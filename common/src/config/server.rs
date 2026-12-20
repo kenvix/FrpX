@@ -107,7 +107,7 @@ impl std::fmt::Debug for HttpPluginConfig {
 ///
 /// 官方字段是 Go `int`（不是 `uint16`）：`verify` 接受 `-1`（`> 0` 不成立，
 /// 等于不启用）、`65536` / `70000`（`> 0` 成立，启动时 `net.Listen` 报
-/// `invalid port`）。NFRP 用 `i64` 保留这些值：解析/`--check` 与官方一样放行，
+/// `invalid port`）。FrpX 用 `i64` 保留这些值：解析/`--check` 与官方一样放行，
 /// 范围错误留到真正监听时（ssh_gateway 的 bind 路径）再报。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct SshTunnelGatewayConfig {
@@ -231,7 +231,7 @@ pub struct ServerConfig {
     /// 就没法区分这两种情形 ——
     ///
     /// * 用户**主动**把监听地址改成对外地址却没配 token ⇒ 明显是搞错了，该拦；
-    /// * 用户**什么都没写**、直接 `nfrp-server` 起来 ⇒ 这是出厂默认，
+    /// * 用户**什么都没写**、直接 `frpx-server` 起来 ⇒ 这是出厂默认，
     ///   拦住会让"默认配置无法启动"，比漏洞本身更糟。
     ///
     /// `#[serde(skip)]`：它不进配置文件、也不参与序列化，只作为**解析副产品**
@@ -296,7 +296,7 @@ pub struct ServerConfig {
     ///
     /// 官方 `GetWorkConn()`：池里没有空闲工作连接时向客户端要一条，最多等
     /// `userConnTimeout` 秒，超时就关掉这条用户连接（`timeout trying to get
-    /// work connection`）。nfrp 的对应路径：TCP 用户连接的排队回收 + vhost /
+    /// work connection`）。frpx 的对应路径：TCP 用户连接的排队回收 + vhost /
     /// UDP / visitor 的 `acquire_work_conn`，全部由它决定。
     ///
     /// `0` 按官方 `Complete()` 的 `util.EmptyOr(..., 10)` 口径**折算为 10 秒**
@@ -304,7 +304,7 @@ pub struct ServerConfig {
     ///
     /// 官方字段是 `int64`：`-1` 也通过 `verify`。官方 `control.go` 把它交给
     /// `time.After(负数 * time.Second)` —— 立即到期，等于"不等工作连接"。
-    /// NFRP 用 `i64` 保留负值，`user_conn_timeout()` 对负数返回零时长。
+    /// FrpX 用 `i64` 保留负值，`user_conn_timeout()` 对负数返回零时长。
     /// 取值入口见 [`ServerConfig::user_conn_timeout`]。
     #[serde(default = "default_user_conn_timeout")]
     pub user_conn_timeout: i64,
@@ -313,7 +313,7 @@ pub struct ServerConfig {
     ///
     /// 官方语义（`server/control.go`）：`effectivePoolCount = min(客户端
     /// Login.poolCount, 本项)`，空闲池容量 = 该值 + 10 的余量，超出即拒。
-    /// nfrp 把它落到空闲池闸门上（C-2 修的 `idle_work_limit`），与
+    /// frpx 把它落到空闲池闸门上（C-2 修的 `idle_work_limit`），与
     /// `max_pending_per_client` 同口径**取更小者**。
     ///
     /// 官方 `ServerTransportConfig.Complete()` 把 `0` / 缺省折成默认 **5**
@@ -328,7 +328,7 @@ pub struct ServerConfig {
     ///
     /// 官方把该值交给 Go yamux：每 `interval` 秒向对端发一个 Ping，超时收不到
     /// Pong 就关会话。rust-yamux **没有** keepalive API（0.13 / 0.14 均无），
-    /// nfrp 落成等价看门狗：驱动器持续轮询，让 crate 自带的 yamux Ping/Pong
+    /// frpx 落成等价看门狗：驱动器持续轮询，让 crate 自带的 yamux Ping/Pong
     /// 保持流动，同时盯载体流**有没有从对端读到任何字节** —— 静默超过
     /// `interval + 10` 秒（10 秒对齐官方 yamux 的 Pong 超时
     /// `ConnectionWriteTimeout`）、且不低于 30 秒，即判定会话已死并关闭
@@ -342,7 +342,7 @@ pub struct ServerConfig {
     /// "0 = 关掉这项"；官方把 0 折算成 30，这里不复刻。
     ///
     /// 官方字段是 `int64`：负数在 `verify` 通过（Go yamux 的
-    /// `time.After(负数)` 会立刻到期）；NFRP 保留负值并在运行期按 `<= 0`
+    /// `time.After(负数)` 会立刻到期）；FrpX 保留负值并在运行期按 `<= 0`
     /// 当"关闭"。
     ///
     /// 只在 `tcp_mux = true` 时有意义（官方注释同）。
@@ -353,7 +353,7 @@ pub struct ServerConfig {
     ///
     /// 仅 QUIC 监听使用；0 按官方 `util.EmptyOr` 语义回落默认值 10。
     /// 官方 `QUICOptions` 三个字段都是 Go `int`（`verify` 接受负值）；
-    /// NFRP 用 `i64` 保留，运行期按 `<= 0` 当未设置回落默认。
+    /// FrpX 用 `i64` 保留，运行期按 `<= 0` 当未设置回落默认。
     #[serde(default = "default_quic_keepalive_period")]
     pub quic_keepalive_period: i64,
 
@@ -375,13 +375,13 @@ pub struct ServerConfig {
     /// `tcpKeepalive`，官方默认 7200）。
     ///
     /// 官方在 `bind_port` 主监听器上 `SetKeepAlive` —— 即**所有从主端口接下的
-    /// TCP 连接**（控制连接、v1 协议下客户端拨入的工作连接等）。nfrp 在
+    /// TCP 连接**（控制连接、v1 协议下客户端拨入的工作连接等）。frpx 在
     /// accept 之后对每条连接做同样的事（`SO_KEEPALIVE` + 空闲时长）。
     ///
     /// `0` 表示**不打开**（内核默认行为）；官方把 0 折算成 7200，这里不复刻。
     ///
     /// 官方是 `int64`，注释明确**负数 = 关闭 keep-alive**（golib mux 对
-    /// `keepAlive < 0` 调 `SetKeepAlive(false)`）。NFRP 用 `i64` 保留负值，
+    /// `keepAlive < 0` 调 `SetKeepAlive(false)`）。FrpX 用 `i64` 保留负值，
     /// 运行期只对 `> 0` 打开。
     ///
     /// 只作用于 TCP 主端口；vhost / dashboard 端口与 KCP / QUIC 不受影响
@@ -396,7 +396,7 @@ pub struct ServerConfig {
 
     /// 线协议。服务端**按魔术字自动识别**对端走 v1 还是 v2（与官方 frps 一致），
     /// 所以这一项只是为了"原版 frps 的配置能直接喂进来"；同一端口可以同时
-    /// 服务两种客户端。只有 `nfrp` 自研协议尚未实现，会被直接拒绝。
+    /// 服务两种客户端。只有 `frpx` 自研协议尚未实现，会被直接拒绝。
     #[serde(default)]
     pub protocol: Protocol,
 
@@ -472,7 +472,7 @@ pub struct ServerConfig {
     /// 内网服务连上了却迟迟不回响应头时，服务端不会一直挂着这条用户连接。
     ///
     /// 官方字段是 `int64`：`-1` 也能通过 `verify`。官方
-    /// `NewHTTPReverseProxy` 对 `<= 0` 的取值会回落默认 60 秒；NFRP 保留
+    /// `NewHTTPReverseProxy` 对 `<= 0` 的取值会回落默认 60 秒；FrpX 保留
     /// 0 = 不限的既有约定，负值则按官方回落默认 60 秒（见
     /// [`ServerConfig::vhost_http_timeout`]）。
     #[serde(default = "default_vhost_http_timeout")]
@@ -490,7 +490,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub subdomain_host: String,
 
-    /// 日志级别，形如 `info` / `debug` / `nfrp_server=debug`。
+    /// 日志级别，形如 `info` / `debug` / `frpx_server=debug`。
     #[serde(default = "default_log_level")]
     pub log_level: String,
 
@@ -725,7 +725,7 @@ pub struct ServerConfig {
     /// * 想把行为对齐官方的部署，显式配 `udpPacketSize = 1500` 即可。
     ///
     /// 官方字段是 `int64`：`-1` 也能通过 `verify`。运行期经
-    /// [`super::clamp_udp_packet_size`] 把 `<= 0` 当未设置（退回 NFRP 默认
+    /// [`super::clamp_udp_packet_size`] 把 `<= 0` 当未设置（退回 FrpX 默认
     /// 65507），超限夹到 65507；不会像 Go 的负长度那样 panic。
     #[serde(
         default = "default_udp_packet_size",
@@ -773,7 +773,7 @@ pub struct ServerConfig {
     ///
     /// 官方字段是 `int64`：`-1` 也能通过 `verify`。官方 analyzer 用
     /// `now.Sub(last) > reserve` 判定过期 —— 负数等于全部立即过期；
-    /// NFRP 保留负值并在安装时按 `max(0)` 处理（0 小时 = 清空分析缓存）。
+    /// FrpX 保留负值并在安装时按 `max(0)` 处理（0 小时 = 清空分析缓存）。
     #[serde(
         default = "default_nathole_analysis_reserve_hours",
         rename = "natholeAnalysisDataReserveHours",
@@ -983,7 +983,7 @@ impl ServerConfig {
     ///
     /// 上游 `pkg/config/v1/server.go:112`：
     /// `c.BindAddr = util.EmptyOr(c.BindAddr, "0.0.0.0")`。
-    /// NFRP 原先只靠 `#[serde(default = "default_bind_addr")]`，它只在键**不存在**
+    /// FrpX 原先只靠 `#[serde(default = "default_bind_addr")]`，它只在键**不存在**
     /// 时生效；显式写 `bindAddr = ""` 会保留空串 → `--check` 放过，Linux 启动时
     /// `resolve_addr(":port")` 失败；Windows 则把它解析成一个链路本地主机名地址，
     /// 只绑一张网卡（IPv4 客户端连不上）。
@@ -1194,7 +1194,7 @@ impl ServerConfig {
 
     /// vhost HTTP 等待内网响应头的超时；0 表示不限。
     ///
-    /// 官方 `NewHTTPReverseProxy` 把 `<= 0` 折算成默认 60 秒；NFRP 保留
+    /// 官方 `NewHTTPReverseProxy` 把 `<= 0` 折算成默认 60 秒；FrpX 保留
     /// `0 = 不限` 的既有约定，因此只有**负值**走官方的默认值回落。
     pub fn vhost_http_timeout(&self) -> Option<std::time::Duration> {
         if self.vhost_http_timeout < 0 {
@@ -1295,7 +1295,7 @@ pub fn has_dashboard_creds(user: &str, pwd: &str) -> bool {
 /// 官方 `NewHTTPAuthMiddleware` 的开关判据：`user` 与 `password` **两项都空**
 /// 才关闭鉴权；只配了一项时仍按完整的 `user:password` 比较（空的一半按空串）。
 ///
-/// 与 [`has_dashboard_creds`] 区分：后者是 NFRp 更严格的“对外监听时必须两项
+/// 与 [`has_dashboard_creds`] 区分：后者是 FrpX 更严格的“对外监听时必须两项
 /// 都配”的安全启动门槛；本函数只决定已启用的监听器是否进行 Basic Auth。
 pub fn dashboard_auth_enabled(user: &str, pwd: &str) -> bool {
     !user.is_empty() || !pwd.is_empty()
@@ -1459,9 +1459,9 @@ impl ServerConfig {
     /// 于是 P2P、面板、资源上限这些"默认关闭但很重要"的能力在示例里根本看不见，
     /// 用户也就永远不知道它们存在。
     pub fn example_toml() -> String {
-        r##"# nfrp-server 示例配置
-# 用法：nfrp-server -c server.toml
-# 生成：nfrp-server --gen-config server.toml
+        r##"# frpx-server 示例配置
+# 用法：frpx-server -c server.toml
+# 生成：frpx-server --gen-config server.toml
 
 # ---- 基础 ----
 bind_addr = "0.0.0.0"
@@ -1472,7 +1472,7 @@ log_level = "info"
 # ---- 线协议 ----
 # 不需要配：服务端和官方 frps 一样，靠**魔术字自动识别**对端是 v1 还是 v2
 # （读 8 字节比对，不是 v2 魔术字就回填当 v1 的消息前缀）。
-# 所以同一个端口上，官方 frpc（默认 v1）和 nfrp（可配 v2）都能连。
+# 所以同一个端口上，官方 frpc（默认 v1）和 FrpX（可配 v2）都能连。
 # 这一项留着只是为了"原版 frps 的配置文件能直接喂进来"。
 # protocol = "frp-v1"
 
@@ -1515,7 +1515,7 @@ max_ports_per_client = 20
 
 # ---- 虚拟主机行为 ----
 vhost_http_timeout = 60          # 等内网服务**响应头**的秒数（0 = 不限）
-# custom_404_page = "/etc/nfrp/404.html"   # 没有代理匹配时返回这个文件
+# custom_404_page = "/etc/frpx/404.html"   # 没有代理匹配时返回这个文件
 
 # ---- HTTP Upgrade 传输（服务端自动嗅探，无需开关）----
 # 客户端 protocol = "http-upgrade" / "http-upgrade-tls" 时，101 之后直接跑裸字节流。
@@ -1543,7 +1543,7 @@ vhost_http_timeout = 60          # 等内网服务**响应头**的秒数（0 = �
 # ---- 日志 ----
 # log_level 也可以写在下面这个 [log] 段里（与官方 frps.toml 一致）：
 # [log]
-# to = "/var/log/nfrps.log"   # 默认 console；配了文件就写文件，按天轮转
+# to = "/var/log/frpxs.log"   # 默认 console；配了文件就写文件，按天轮转
 # maxDays = 3                 # 备份日志保留天数（0/未写 = 默认 3，官方同款；负数 = 不清理）
 # level = "info"
 "##

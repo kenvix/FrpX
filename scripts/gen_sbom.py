@@ -17,7 +17,7 @@
   serialNumber**，便于比对两次构建的 SBOM 有没有漂移。
 
 用法：
-    python scripts/gen_sbom.py --out dist/nfrp-0.7.11.cdx.json
+    python scripts/gen_sbom.py --out dist/frpx-1.4.0.cdx.json
     python scripts/gen_sbom.py --check          # 只校验能生成、不写文件
 
 退出码：0 成功 / 1 生成失败（缺 cargo、锁文件与 metadata 不一致等）。
@@ -108,9 +108,9 @@ def build_sbom(version: str) -> dict:
             "tools": [{"vendor": "FrpX", "name": "scripts/gen_sbom.py", "version": "1"}],
             "component": {
                 "type": "application",
-                "name": "nfrp",
+                "name": "frpx",
                 "version": version,
-                "purl": purl("nfrp", version),
+                "purl": purl("frpx", version),
                 "licenses": [{"license": {"expression": "Apache-2.0"}}],
             },
         },
@@ -130,7 +130,7 @@ def main() -> int:
     ap.add_argument(
         "--out-dir",
         default=str(ROOT / "dist"),
-        help="输出目录，文件名固定为 nfrp-<version>.cdx.json",
+        help="输出目录，文件名固定为 frpx-<version>.cdx.json",
     )
     ap.add_argument("--check", action="store_true", help="只生成并校验，不写文件")
     args = ap.parse_args()
@@ -145,7 +145,7 @@ def main() -> int:
         print(f"SBOM 可生成：{len(sbom['components'])} 个组件，serialNumber={sbom['serialNumber']}")
         return 0
 
-    out = Path(args.out) if args.out else Path(args.out_dir) / f"nfrp-{version}.cdx.json"
+    out = Path(args.out) if args.out else Path(args.out_dir) / f"frpx-{version}.cdx.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(sbom, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"SBOM：{out}（{len(sbom['components'])} 个组件）")

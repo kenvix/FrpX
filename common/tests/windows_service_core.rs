@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! Round 32：`nfrp_common::windows_service` 的纯逻辑 / 集成测试。
+//! Round 32：`frpx_common::windows_service` 的纯逻辑 / 集成测试。
 //!
 //! 覆盖：
 //! * `ServiceKind` / `ServiceStartMode` / 默认服务名、显示名、描述、
@@ -22,7 +22,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nfrp_common::windows_service::{
+use frpx_common::windows_service::{
     __test_reset_globals, __test_set_paused, __test_trigger_shutdown, build_service_command_line,
     canonicalize_config_path, ensure_service_file_access, install, is_paused,
     plan_service_file_access, query, shutdown_requested, validate_description,
@@ -44,7 +44,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r32-core-{tag}-{}-{nanos}-{id}",
+            "frpx-r32-core-{tag}-{}-{nanos}-{id}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建测试临时目录");
@@ -73,7 +73,7 @@ impl Drop for TempDir {
 
 fn unique_name(tag: &str) -> String {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    format!("nfrp-r32-{tag}-{}-{id}", std::process::id())
+    format!("frpx-r32-{tag}-{}-{id}", std::process::id())
 }
 
 fn is_elevated() -> bool {
@@ -103,7 +103,7 @@ fn sc_query(name: &str) -> (i32, String) {
 
 /// 只写一个普通文件作为 ACL 测试专用“可执行文件”（内容不重要）。
 fn fake_exe(dir: &TempDir) -> PathBuf {
-    let exe = dir.path().join("bin").join("nfrp-service-test.exe");
+    let exe = dir.path().join("bin").join("frpx-service-test.exe");
     std::fs::create_dir_all(exe.parent().unwrap()).expect("创建 exe 目录");
     std::fs::write(&exe, b"MZ fake executable for round 32 ACL tests").expect("写 fake exe");
     exe
@@ -210,8 +210,8 @@ fn service_kind_defaults_display_and_account_contract() {
         "服务账号必须是 NETWORK SERVICE，而不是 LocalSystem"
     );
 
-    assert_eq!(ServiceKind::Server.default_name(), "nfrp-server");
-    assert_eq!(ServiceKind::Client.default_name(), "nfrp-client");
+    assert_eq!(ServiceKind::Server.default_name(), "frpx-server");
+    assert_eq!(ServiceKind::Client.default_name(), "frpx-client");
     assert_eq!(ServiceKind::Server.default_display_name(), "FrpX Server");
     assert_eq!(ServiceKind::Client.default_display_name(), "FrpX Client");
 
@@ -221,7 +221,7 @@ fn service_kind_defaults_display_and_account_contract() {
     assert!(!client_desc.is_empty(), "客户端默认描述不能为空");
     assert!(
         server_desc.contains("FrpX") && client_desc.contains("FrpX"),
-        "默认描述应提到产品名 NFRp：server={server_desc:?} client={client_desc:?}"
+        "默认描述应提到产品名 FrpX：server={server_desc:?} client={client_desc:?}"
     );
     assert_ne!(server_desc, client_desc, "server/client 默认描述应区分");
 
@@ -230,11 +230,11 @@ fn service_kind_defaults_display_and_account_contract() {
     assert_eq!(ServiceKind::Client.to_string(), "client");
     for (raw, want) in [
         ("server", ServiceKind::Server),
-        ("nfrp-server", ServiceKind::Server),
+        ("frpx-server", ServiceKind::Server),
         ("Server", ServiceKind::Server),
-        ("NFRP-SERVER", ServiceKind::Server),
+        ("FrpX-SERVER", ServiceKind::Server),
         ("client", ServiceKind::Client),
-        ("nfrp-client", ServiceKind::Client),
+        ("frpx-client", ServiceKind::Client),
         ("Client", ServiceKind::Client),
     ] {
         assert_eq!(raw.parse::<ServiceKind>().unwrap(), want, "parse {raw:?}");
@@ -305,9 +305,9 @@ fn timing_and_exit_code_constants_contract() {
 #[test]
 fn validate_service_name_accepts_valid_names_and_rejects_bad_ones() {
     let valid = [
-        "nfrp-server".to_string(),
-        "nfrp-client".to_string(),
-        "my nfrp service".to_string(),
+        "frpx-server".to_string(),
+        "frpx-client".to_string(),
+        "my frpx service".to_string(),
         "FrpX.Service_1@prod".to_string(),
         "a".to_string(),
         "a".repeat(256),
@@ -385,41 +385,41 @@ fn build_service_command_line_always_quotes_and_preserves_special_chars() {
     // 不经过 shell 解析，所以只做双引号包裹、不做其他转义。
     assert_eq!(
         build_service_command_line(
-            Path::new(r"C:\Program Files (x86)\FrpX & Co\nfrp-server.exe"),
+            Path::new(r"C:\Program Files (x86)\FrpX & Co\frpx-server.exe"),
             "FrpX Server (prod) & Co",
             Path::new(r"C:\ProgramData\FrpX Test\server config (prod).toml"),
         ),
-        r#""C:\Program Files (x86)\FrpX & Co\nfrp-server.exe" service run --name "FrpX Server (prod) & Co" --config "C:\ProgramData\FrpX Test\server config (prod).toml""#
+        r#""C:\Program Files (x86)\FrpX & Co\frpx-server.exe" service run --name "FrpX Server (prod) & Co" --config "C:\ProgramData\FrpX Test\server config (prod).toml""#
     );
 
     // 没有空格的路径 / 名字也必须加双引号（规范化输出，不是有条件 quoting）。
     assert_eq!(
         build_service_command_line(
-            Path::new(r"C:\nfrp\nfrp-client.exe"),
+            Path::new(r"C:\frpx\frpx-client.exe"),
             "svc",
             Path::new(r"C:\cfg\a.toml"),
         ),
-        r#""C:\nfrp\nfrp-client.exe" service run --name "svc" --config "C:\cfg\a.toml""#
+        r#""C:\frpx\frpx-client.exe" service run --name "svc" --config "C:\cfg\a.toml""#
     );
 
     // 单引号在双引号参数内部是普通字符，不需要转义，也不能被吞掉。
     assert_eq!(
         build_service_command_line(
-            Path::new(r"C:\Users\O'Brien\bin\nfrp-client.exe"),
-            "Bob's NFRP",
+            Path::new(r"C:\Users\O'Brien\bin\frpx-client.exe"),
+            "Bob's FrpX",
             Path::new(r"C:\Users\O'Brien\client config.toml"),
         ),
-        r#""C:\Users\O'Brien\bin\nfrp-client.exe" service run --name "Bob's NFRP" --config "C:\Users\O'Brien\client config.toml""#
+        r#""C:\Users\O'Brien\bin\frpx-client.exe" service run --name "Bob's FrpX" --config "C:\Users\O'Brien\client config.toml""#
     );
 
     // 参数顺序固定，且每个值恰好被一对双引号包裹。
     let line = build_service_command_line(
-        Path::new(r"C:\a b\nfrp-server.exe"),
+        Path::new(r"C:\a b\frpx-server.exe"),
         "svc name",
         Path::new(r"C:\c d\s.toml"),
     );
     assert!(line.starts_with(
-        r#""C:\a b\nfrp-server.exe" service run --name "svc name" --config "C:\c d\s.toml""#
+        r#""C:\a b\frpx-server.exe" service run --name "svc name" --config "C:\c d\s.toml""#
     ));
     assert_eq!(line.matches('"').count(), 6, "应恰好有 3 对双引号：{line}");
     assert_eq!(line.matches(" service run --name ").count(), 1);
@@ -437,7 +437,7 @@ fn install_spec_new_uses_defaults_current_exe_and_canonical_config() {
     let spec = InstallSpec::new(ServiceKind::Server, &cfg).expect("InstallSpec::new");
 
     assert_eq!(spec.kind(), ServiceKind::Server);
-    assert_eq!(spec.name(), "nfrp-server");
+    assert_eq!(spec.name(), "frpx-server");
     assert_eq!(spec.display_name(), "FrpX Server");
     assert_eq!(
         spec.description(),
@@ -457,18 +457,18 @@ fn install_spec_new_uses_defaults_current_exe_and_canonical_config() {
     );
     assert!(spec
         .command_line()
-        .contains(r#" service run --name "nfrp-server" --config ""#));
+        .contains(r#" service run --name "frpx-server" --config ""#));
     assert_eq!(spec.command_line().matches('"').count(), 6);
 
     let client = InstallSpec::new(ServiceKind::Client, &cfg).expect("client spec");
     assert_eq!(client.kind(), ServiceKind::Client);
-    assert_eq!(client.name(), "nfrp-client");
+    assert_eq!(client.name(), "frpx-client");
     assert_eq!(client.display_name(), "FrpX Client");
     assert_eq!(
         client.description(),
         ServiceKind::Client.default_description()
     );
-    assert!(client.command_line().contains(r#"--name "nfrp-client""#));
+    assert!(client.command_line().contains(r#"--name "frpx-client""#));
 
     // 配置缺失 / 目录：构造 InstallSpec 时即失败（不是等到 install）。
     let missing = dir.path().join("missing.toml");
@@ -486,16 +486,16 @@ fn install_spec_builders_setters_and_validate_contract() {
 
     // with_name 会更新 command_line；显示名 / 描述 / 启动类型不影响命令行。
     let spec = base()
-        .with_name("My NFRP Service")
+        .with_name("My FrpX Service")
         .expect("合法名字")
         .with_display_name("My Display")
         .with_description("My Description")
         .with_start_mode(ServiceStartMode::Demand);
-    assert_eq!(spec.name(), "My NFRP Service");
+    assert_eq!(spec.name(), "My FrpX Service");
     assert_eq!(spec.display_name(), "My Display");
     assert_eq!(spec.description(), "My Description");
     assert_eq!(spec.start_mode(), ServiceStartMode::Demand);
-    assert!(spec.command_line().contains(r#"--name "My NFRP Service""#));
+    assert!(spec.command_line().contains(r#"--name "My FrpX Service""#));
     assert!(spec.validate().is_ok(), "合法 spec 应通过 validate()");
 
     // with_name 拒绝非法名字，返回错误且不改变原 spec。
@@ -504,8 +504,8 @@ fn install_spec_builders_setters_and_validate_contract() {
     let mut spec = base();
     let err = spec.set_name("bad\\name").expect_err("非法名字");
     assert_err_starts_with(&err, "服务名不合法：");
-    assert_eq!(spec.name(), "nfrp-server", "失败的 set_name 不应改名字");
-    assert!(spec.command_line().contains(r#"--name "nfrp-server""#));
+    assert_eq!(spec.name(), "frpx-server", "失败的 set_name 不应改名字");
+    assert!(spec.command_line().contains(r#"--name "frpx-server""#));
     spec.set_name("renamed-svc").expect("合法 set_name");
     assert_eq!(spec.name(), "renamed-svc");
     assert!(spec.command_line().contains(r#"--name "renamed-svc""#));
@@ -579,7 +579,7 @@ fn display_name_and_description_validation_contract() {
         .validate()
         .is_err());
     assert!(base()
-        .with_display_name("My NFRP")
+        .with_display_name("My FrpX")
         .with_description("line1\nline2")
         .validate()
         .is_ok());
@@ -953,7 +953,7 @@ fn query_missing_service_reports_clear_not_found() {
 #[test]
 fn acl_helper_only_adds_network_service_read_and_execute() {
     let dir = TempDir::new("acl-add");
-    let spec = temp_spec(&dir, "nfrp-r32-acl-add");
+    let spec = temp_spec(&dir, "frpx-r32-acl-add");
     let (cfg, exe) = plain_paths(&spec);
     let cfg_parent = cfg.parent().unwrap().to_path_buf();
     let exe_parent = exe.parent().unwrap().to_path_buf();
@@ -1063,7 +1063,7 @@ fn acl_helper_only_adds_network_service_read_and_execute() {
 #[test]
 fn acl_helper_cancels_on_explicit_deny_without_any_change() {
     let dir = TempDir::new("acl-explicit-deny");
-    let spec = temp_spec(&dir, "nfrp-r32-acl-deny");
+    let spec = temp_spec(&dir, "frpx-r32-acl-deny");
     let (cfg, exe) = plain_paths(&spec);
     run_icacls(&[cfg.to_str().unwrap(), "/deny", "*S-1-5-20:(R)"]);
     let before_cfg = acl_entries(&cfg);
@@ -1110,7 +1110,7 @@ fn acl_helper_cancels_on_explicit_deny_without_any_change() {
 #[test]
 fn acl_helper_cancels_on_exe_deny_before_granting_config() {
     let dir = TempDir::new("acl-exe-deny");
-    let spec = temp_spec(&dir, "nfrp-r32-acl-exe-deny");
+    let spec = temp_spec(&dir, "frpx-r32-acl-exe-deny");
     let (cfg, exe) = plain_paths(&spec);
     run_icacls(&[exe.to_str().unwrap(), "/deny", "*S-1-5-20:(RX)"]);
     let before_cfg = acl_entries(&cfg);
@@ -1153,7 +1153,7 @@ fn acl_helper_cancels_on_broad_trustee_deny() {
     ];
     for (sid, label) in trustees {
         let dir = TempDir::new("acl-broad-deny");
-        let spec = temp_spec(&dir, "nfrp-r32-acl-broad");
+        let spec = temp_spec(&dir, "frpx-r32-acl-broad");
         let (cfg, exe) = plain_paths(&spec);
         let deny = format!("{sid}:(R)");
         run_icacls(&[cfg.to_str().unwrap(), "/deny", &deny]);
@@ -1189,7 +1189,7 @@ fn acl_helper_cancels_on_inherited_deny() {
     let spec = InstallSpec::new(ServiceKind::Server, &raw_cfg)
         .unwrap()
         .with_executable(&raw_exe)
-        .with_name("nfrp-r32-acl-inherited")
+        .with_name("frpx-r32-acl-inherited")
         .unwrap();
     let (cfg, exe) = plain_paths(&spec);
     let deny_dir = cfg.parent().unwrap().to_path_buf();
@@ -1229,13 +1229,13 @@ fn acl_helper_cancels_on_inherited_deny() {
 fn acl_helper_cancels_on_ancestor_traverse_deny_without_changing_dirs() {
     let dir = TempDir::new("acl-ancestor-deny");
     let raw_cfg = dir.write("anc/cfg/service.toml", "bindPort = 7000\n");
-    let raw_exe = dir.path().join("anc/bin/nfrp-service-test.exe");
+    let raw_exe = dir.path().join("anc/bin/frpx-service-test.exe");
     std::fs::create_dir_all(raw_exe.parent().unwrap()).unwrap();
     std::fs::write(&raw_exe, b"fake").unwrap();
     let spec = InstallSpec::new(ServiceKind::Server, &raw_cfg)
         .unwrap()
         .with_executable(&raw_exe)
-        .with_name("nfrp-r32-acl-ancestor")
+        .with_name("frpx-r32-acl-ancestor")
         .unwrap();
     let (cfg, exe) = plain_paths(&spec);
     let anc = cfg.parent().unwrap().parent().unwrap().to_path_buf();
@@ -1272,7 +1272,7 @@ fn acl_helper_cancels_on_ancestor_traverse_deny_without_changing_dirs() {
 #[test]
 fn acl_helper_ignores_deny_that_does_not_overlap_required_access() {
     let dir = TempDir::new("acl-non-overlap");
-    let spec = temp_spec(&dir, "nfrp-r32-acl-non-overlap");
+    let spec = temp_spec(&dir, "frpx-r32-acl-non-overlap");
     let (cfg, exe) = plain_paths(&spec);
     // NEED_CONFIG/NEED_EXE 是完整的 FILE_GENERIC_READ（含 SYNCHRONIZE /
     // READ_CONTROL），所以 DENY `(W)` 仍会与 SYNCHRONIZE 重叠而取消。
@@ -1328,7 +1328,7 @@ fn acl_helper_ignores_deny_that_does_not_overlap_required_access() {
 fn acl_helper_missing_file_failure_paths_do_not_grant() {
     // 配置在 spec 构造后被删除：plan 阶段即失败；不新增任何 grant。
     let dir = TempDir::new("acl-missing-config");
-    let spec = temp_spec(&dir, "nfrp-r32-acl-missing-cfg");
+    let spec = temp_spec(&dir, "frpx-r32-acl-missing-cfg");
     let (cfg, exe) = plain_paths(&spec);
     let before_exe = acl_entries(&exe);
     std::fs::remove_file(&cfg).expect("删除临时配置以测试失败路径");
@@ -1352,7 +1352,7 @@ fn acl_helper_missing_file_failure_paths_do_not_grant() {
     let spec = InstallSpec::new(ServiceKind::Server, &cfg)
         .unwrap()
         .with_executable(&missing_exe)
-        .with_name("nfrp-r32-acl-missing-exe")
+        .with_name("frpx-r32-acl-missing-exe")
         .unwrap();
     let before_cfg = acl_entries(&cfg);
     let err = ensure_service_file_access(&spec).expect_err("exe 不存在应报错");
@@ -1375,7 +1375,7 @@ fn acl_helper_missing_file_failure_paths_do_not_grant() {
 #[test]
 fn plan_service_file_access_lists_config_exe_and_ancestors_without_duplicates() {
     let dir = TempDir::new("acl-plan");
-    let spec = temp_spec(&dir, "nfrp-r32-acl-plan");
+    let spec = temp_spec(&dir, "frpx-r32-acl-plan");
     let plan = plan_service_file_access(&spec).expect("plan 应成功");
 
     // plan 返回的是去掉 `\\?\` 前缀的普通路径；canonicalize 后应与 spec 一致。

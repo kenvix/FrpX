@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icons/nfrp-icon-256.png" alt="FrpX Logo" width="120">
+  <img src="assets/icons/frpx-icon-256.png" alt="FrpX Logo" width="120">
   <h1>FrpX</h1>
   <p><b>A Rust reimplementation of frp, wire-compatible with upstream</b></p>
 </div>
@@ -11,17 +11,17 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
 </p>
 
 <p align="center">
-  <a href="https://crates.io/crates/nfrp-common"><img src="https://img.shields.io/crates/v/nfrp-common.svg?label=nfrp-common" alt="nfrp-common"></a>
-  <a href="https://crates.io/crates/nfrp-server"><img src="https://img.shields.io/crates/v/nfrp-server.svg?label=nfrp-server" alt="nfrp-server"></a>
-  <a href="https://crates.io/crates/nfrp-client"><img src="https://img.shields.io/crates/v/nfrp-client.svg?label=nfrp-client" alt="nfrp-client"></a>
-  <a href="https://docs.rs/nfrp-common"><img src="https://docs.rs/nfrp-common/badge.svg" alt="docs.rs"></a>
+  <a href="https://crates.io/crates/frpx-common"><img src="https://img.shields.io/crates/v/frpx-common.svg?label=frpx-common" alt="frpx-common"></a>
+  <a href="https://crates.io/crates/frpx-server"><img src="https://img.shields.io/crates/v/frpx-server.svg?label=frpx-server" alt="frpx-server"></a>
+  <a href="https://crates.io/crates/frpx-client"><img src="https://img.shields.io/crates/v/frpx-client.svg?label=frpx-client" alt="frpx-client"></a>
+  <a href="https://docs.rs/frpx-common"><img src="https://docs.rs/frpx-common/badge.svg" alt="docs.rs"></a>
 </p>
 
 ---
@@ -33,9 +33,9 @@ both endpoints.
 
 Memory footprint is small, but load-dependent: on one WSL2 benchmark host
 (32 logical CPUs), a bare server with no client connected used about 3.5 MB resident
-(3,528 KiB); with the nfrp-client connected and 100 tunnels it used
+(3,528 KiB); with the frpx-client connected and 100 tunnels it used
 7.4–11.5 MiB. Official frps 0.72.1 measured 17.6 MiB bare and 21.2–24.3 MiB at
-100 tunnels on the same host (the official arm uses nfrp-client), i.e. 2.1–5.1×
+100 tunnels on the same host (the official arm uses frpx-client), i.e. 2.1–5.1×
 less, not an order of magnitude. These are round-11 figures measured at commit
 `493e35d` and not re-run after Round 26; single binary, no runtime dependencies.
 Method and caveats: [QUALITY.md](QUALITY.md).
@@ -46,7 +46,7 @@ rate limiting, port knocking). It is **disabled by default**, negotiated
 bilaterally, and fully reversible — zero impact on official frp. See
 [NLink v1](#nlink-v1-negotiated-extension-layer-disabled-by-default).
 
-> **Full documentation**: <https://nu0vo1212.github.io/Rust-Frp/>
+> **Full documentation**: <https://kenvix.github.io/FrpX/>
 > Covers installation, the configuration reference (including the v0.72.1
 > additions), the eight proxy types, the v1/v2 wire protocols, ACL / RBAC,
 > audit logging, the HTTP API, and the security fix history. Sources live in [`docs/`](docs/); preview locally with
@@ -60,48 +60,46 @@ bilaterally, and fully reversible — zero impact on official frp. See
 
 ### Option 1: crates.io (recommended for Rust users)
 
-All three crates are published. You can also depend on the protocol library
-alone and **skip the tunnel server entirely**:
+The three `frpx-*` crates use workspace version `1.4.0` and are **not yet
+published on crates.io**; they will become available after the release is
+published there. Until then, download the binaries from
+[Releases](https://github.com/kenvix/FrpX/releases) (Option 2). Once the
+crates are published, you can also depend on the protocol library alone and
+**skip the tunnel server entirely**:
 
 ```bash
-# Install both executables
-cargo install nfrp-server nfrp-client
+# Once the frpx-* crates are published on crates.io:
+cargo install frpx-server frpx-client
 ```
 
 ```toml
-# Or: use protocol / config / crypto as a library
+# Or, after publication: use protocol / config / crypto as a library
 [dependencies]
-nfrp-common = "0.7"
+frpx-common = "1.4"
 ```
+
+The crates.io and docs.rs links below go live after publication.
 
 | crate | Purpose | Links |
 |---|---|---|
-| **nfrp-common** | Protocol, config, crypto, ACL/RBAC, logging, transport abstractions | [crates.io](https://crates.io/crates/nfrp-common) · [docs.rs](https://docs.rs/nfrp-common) |
-| **nfrp-server** | Server executable (equivalent to official `frps`) | [crates.io](https://crates.io/crates/nfrp-server) |
-| **nfrp-client** | Client executable (equivalent to official `frpc`) | [crates.io](https://crates.io/crates/nfrp-client) |
+| **frpx-common** | Protocol, config, crypto, ACL/RBAC, logging, transport abstractions | [crates.io](https://crates.io/crates/frpx-common) · [docs.rs](https://docs.rs/frpx-common) |
+| **frpx-server** | Server executable (equivalent to official `frps`) | [crates.io](https://crates.io/crates/frpx-server) |
+| **frpx-client** | Client executable (equivalent to official `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
-> **About version numbers**: crates.io versions and the Release versions on
-> this page are **independent**. For example, a Release might be `v0.7.1`
-> while crates.io is already `0.7.2` — crates.io does not allow republishing
-> the same version number, so even a README fix forces a version bump.
-> **Use the Release as the reference for code behaviour**; `cargo install`
-> always gives you the latest published version of that crate.
+> **Version and availability**: `frpx-*` are new crate names and are not yet
+> published on crates.io; they use workspace version `1.4.0`. Releases before
+> 1.4.0 used the `nfrp-*` crate names, which remain on crates.io (latest
+> `0.7.11`). For reproducible artifacts, use
+> [Option 2: download binaries](#option-2-download-binaries).
 >
-> ★ **A binary from `cargo install` is not the same build as the same version
-> in a Release.** Take `0.6.6`: the crates.io build was cut before the Release,
-> and a few more changes landed before `v0.6.6` was tagged (the version number
-> was already taken, so it could not be re-published). So
-> **`cargo install nfrp-server@0.6.6` and the `frps` in the Release package may
-> behave differently**. For reproducible artifacts you can cite in an issue,
-> use [Option 2: download binaries](#option-2-download-binaries).
-> From `0.7.8` on the release order is meant to be fixed: **publish to
-> crates.io first, then package the Release from that same build**. In
-> practice `0.7.8` and `0.7.10` shipped as GitHub Releases only and
-> crates.io is still at `0.7.7`, because no publishing token was available
-> at the time. So for the MIPS packages and for anything newer than `0.7.7`,
-> use [Option 2: download binaries](#option-2-download-binaries).
+> **Historical note (pre-1.4.0)**: `nfrp-server@0.6.6` on crates.io was cut
+> before the `v0.6.6` GitHub Release, so the two builds could behave
+> differently. From `0.7.8` on, the release order is meant to be: publish to
+> crates.io first, then package the Release from that same build. In
+> practice `0.7.8` and `0.7.10` shipped as GitHub Releases only; the old
+> `nfrp-*` crates later reached `0.7.11`.
 
-Module map for `nfrp-common`:
+Module map for `frpx-common`:
 
 | You want to | Start from |
 |---|---|
@@ -118,7 +116,7 @@ Module map for `nfrp-common`:
 ### Option 2: download binaries
 
 Grab the package for your platform from
-[Releases](https://github.com/kenvix/Rust-Frp/releases)
+[Releases](https://github.com/kenvix/FrpX/releases)
 (Windows / Linux amd64 / Linux arm64 / Android, plus a source tarball).
 
 ## Features
@@ -258,7 +256,7 @@ files remain. Later changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 - Built-in web dashboard plus Prometheus `/metrics` (opt-in via `enablePrometheus = true`, off by default) plus an unauthenticated health endpoint; password login with an eight-hour session cookie
 - Add or remove proxies and kick clients from the dashboard, with no config edit or restart
 - Dashboard API v2 (`/api/v2/*`): uniform error envelope, pagination, stable ordering; v1 endpoints behave exactly as before
-- Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies. `GET /api/status` defaults to the official `{proxyType: [...]}` map; use `?format=nfrp` for the rich FrpX state. Browser-originated writes need a loopback `Origin` and `X-Nfrp-Client: 1`, while non-browser Basic-auth CLI/SDK writes may omit the header.
+- Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies. `GET /api/status` defaults to the official `{proxyType: [...]}` map; use `?format=frpx` for the rich FrpX state. Browser-originated writes need a loopback `Origin` and `X-Frpx-Client: 1`, while non-browser Basic-auth CLI/SDK writes may omit the header.
 - CPU profiling: with `pprofEnable = true`, both the server dashboard and the client's local web UI expose the Go-compatible `/debug/pprof/*` endpoints. `profile` defaults to **30 s**; positive waits are capped at 300 s, while Go-style `int64` Go 1.26 duration overflow ends immediately (raw listeners close with zero bytes; HTTP.sys returns 200 empty). Native sampling runs on 64-bit Unix x86_64/aarch64, and a structurally valid synthetic pprof (200) is returned elsewhere including Windows. `trace` returns a valid synthetic Go 1.26 execution trace v2 (200; opens in `go tool trace`). `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` return valid synthetic pprof. Long-waiting pprof requests share a separate 16-slot gate and get 503 when full. `webServer` pprof is anonymous; `metricsServer` pprof requires its Basic Auth.
 - Static assets: `assetsDir` on server and client `webServer` uses the official layout (`/` → 301 `/static/`, files under `/static/*`), is GET-only (HEAD returns 405), and blocks traversal/symlink escape; missing paths return 404.
 - SSH tunnel gateway (`sshTunnelGateway`): an SSH server embedded in the server, so OpenSSH's
@@ -286,14 +284,15 @@ govern everything:
    support, behaviour is identical to 0.6.x.
 
 **Zero extra round trips.** The client piggybacks its capability declaration
-ahead of the first protocol message (the `NFRPLNK1` preamble), and the server
+ahead of the first protocol message (the `FRPXLNK1` preamble), and the server
 piggybacks its confirmation onto the `LoginResp._nlink` it was sending anyway.
-Detection relies only on the first byte — `NFRPLNK1`, `FRP\0\x02\r\n`, and `{`
-do not overlap, so there is no ambiguity.
+Detection first compares the full 8-byte `FRPXLNK1` preamble; when present it
+is consumed and the following official handshake is identified normally.
+`FRPXLNK1`, `FRP\0\x02\r\n`, and `{` do not collide, so there is no ambiguity.
 
 | Capability | Description |
 |---|---|
-| QUIC transport and connection migration | Dedicated ALPN `nfrp-nlink`, bucketed separately from standard QUIC |
+| QUIC transport and connection migration | Dedicated ALPN `frpx-nlink`, bucketed separately from standard QUIC |
 | Session resumption | The process-wide `ConnectionId` stays the same; the server keeps the proxy listeners / ports / vhost routes as-is for `resume_ttl` seconds |
 | Zero-trust identity | Every work connection carries a `v1.<exp>.<hmac>` token bound to `run_id + user + expiry` |
 | Fine-grained rate limiting | Token buckets per user × proxy, with burst support |
@@ -335,7 +334,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 > For the handshake diagram, TLV framing, how each capability is carried, the
 > compatibility matrix, and the design constraints, see the
-> [NLink page on the docs site](https://nu0vo1212.github.io/Rust-Frp/#/nlink).
+> [NLink page on the docs site](https://kenvix.github.io/FrpX/#/nlink).
 
 ### Engineering quality
 
@@ -360,7 +359,7 @@ release gate, and the manual checklist all live in **[QUALITY.md](QUALITY.md)**.
 
 ```bash
 cargo build --release
-# Artifacts: <target_directory>/release/nfrp-server (frps), <target_directory>/release/nfrp-client (frpc)
+# Artifacts: <target_directory>/release/frpx-server (frps), <target_directory>/release/frpx-client (frpc)
 # target_directory follows `cargo metadata`: if CARGO_TARGET_DIR or a local
 # `.cargo/config.toml` is set, artifacts are not under ./target
 ```
@@ -369,6 +368,26 @@ Requires Rust 1.89+. Windows uses the MSVC toolchain.
 
 You can also download a release package; the binaries inside are named `frps` /
 `frpc`, matching upstream.
+
+**Build profiles (five Linux/OpenWrt release targets):**
+
+| Profile | Optimization | UPX |
+|---|---|---|
+| `release` (default) | global `z`; hot crates at `3` | No |
+| `performance` | global `3` (O3) | No |
+| `min-size` | global `s` (-Os) | Conditional |
+| `min-size-oz` (MIPS / MIPSLE only) | global `z` (-Oz) | Conditional |
+
+`release`, `performance`, and `min-size` cover all five Linux/OpenWrt targets;
+`min-size-oz` is available only for MIPS and MIPSLE. Windows and Android are
+outside this variant scope. `min-size` and `min-size-oz` use UPX only when
+compression succeeds, `upx -t` passes, and the result is strictly smaller; the
+two binaries are judged independently. UPX-compressed binaries self-extract on
+every startup, adding startup CPU time and latency, and their resident memory
+may rise. These profiles have no new measured performance, size, or memory
+figures yet; none is guaranteed faster, smaller, or lighter than `release`. See
+[docs/build-profiles.md](docs/build-profiles.md) for naming, selection
+guidance, and verification boundaries.
 
 ### Server (public host)
 
@@ -394,9 +413,9 @@ dashboard_pwd = "replace with a strong password"
 ```
 
 ```bash
-./nfrp-server -c frps.toml
+./frpx-server -c frps.toml
 # Generate the built-in example config:
-./nfrp-server --gen-config frps.toml
+./frpx-server --gen-config frps.toml
 ```
 
 ### Client (internal host)
@@ -424,7 +443,7 @@ remote_port = 6000
 ```
 
 ```bash
-./nfrp-client -c frpc.toml
+./frpx-client -c frpc.toml
 ```
 
 After that, `your.server.com:6000` maps to port 22 on the internal host.
@@ -436,14 +455,17 @@ verified in practice:
 
 | Server | Client | Status |
 |---|---|---|
-| nfrp frps | official frpc (tcpMux on/off, TLS on, various proxy types) | Pass |
-| official frps | nfrp frpc (tcp_mux on/off, TLS on, various proxy types) | Pass |
-| nfrp frps | official frpc (stcp provider / visitor) | Pass |
+| FrpX server | official frpc (tcpMux on/off, TLS on, various proxy types) | Pass |
+| official frps | FrpX client (tcp_mux on/off, TLS on, various proxy types) | Pass |
+| FrpX server | official frpc (stcp provider / visitor) | Pass |
 
-**Compatibility markers must not change**: `frpc -v` still prints a bare
-`0.72.1`, the wire magic and version string are preserved, and the packaged
-binaries are still named `frps` / `frpc`. Changing any of these immediately
-breaks interoperability with official frp and third-party platforms.
+**Wire-compatibility markers must not change**: `frpx-client -v` / `frpx-server -v`
+(and the packaged `frpc -v` / `frps -v`) still print a bare `0.72.1`, and the
+wire magic and version string are preserved. Release archives keep the
+upstream-compatible entry names `frps` / `frpc`, while Cargo builds and the
+crates.io executables use `frpx-server` / `frpx-client`. Renaming the packaged
+entry points would not change the wire protocol, but it would break scripts and
+third-party panels that expect `frps` / `frpc`.
 
 <a id="windows-service-scm"></a>
 
@@ -468,9 +490,9 @@ interactive user. It has no administrator token and cannot elevate; do not
 change the account to LocalSystem unless you need to and accept the larger
 blast radius.
 
-`nfrp-server service ...` and `nfrp-client service ...` share the same actions.
+`frpx-server service ...` and `frpx-client service ...` share the same actions.
 `install` requires an explicit service name and config path; all other actions
-accept `--name` (default `nfrp-server` / `nfrp-client`) and should use the same
+accept `--name` (default `frpx-server` / `frpx-client`) and should use the same
 name:
 
 | Action | What it does |
@@ -486,42 +508,42 @@ name:
 `--start-type auto|demand|disabled` (default `auto`; aliases `automatic`,
 `manual`, `disable`). The defaults are display name `FrpX Server` / `FrpX Client` and a short matching description. `-c` / `--config` must point to an
 existing file; the installer records its absolute path. `service run` keeps
-defaults for manual debugging: `--name` defaults to `nfrp-server` /
-`nfrp-client`, and the config falls back to the top-level `-c`, then
+defaults for manual debugging: `--name` defaults to `frpx-server` /
+`frpx-client`, and the config falls back to the top-level `-c`, then
 `./server.toml` / `./client.toml`.
 
 ### Install, inspect and remove
 
 ```powershell
 # Elevated PowerShell (Run as administrator). Put config in a location the
-# service account can read, e.g. C:\ProgramData\nfrp (see permissions below).
-nfrp-server service install --name nfrp-server -c C:\ProgramData\nfrp\frps.toml
-nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
+# service account can read, e.g. C:\ProgramData\frpx (see permissions below).
+frpx-server service install --name frpx-server -c C:\ProgramData\frpx\frps.toml
+frpx-client service install --name frpx-client -c C:\ProgramData\frpx\frpc.toml
 
 # Custom display text, description and start type:
-nfrp-client service install `
-  --name nfrp-client-lab `
+frpx-client service install `
+  --name frpx-client-lab `
   --display-name "FrpX client (lab)" `
   --description "Tunnel from the lab network" `
   --start-type demand `
-  -c C:\ProgramData\nfrp\frpc-lab.toml
+  -c C:\ProgramData\frpx\frpc-lab.toml
 
-nfrp-server service status
-Get-Service nfrp-server
-sc.exe query nfrp-server
-sc.exe qc nfrp-server          # binary path, start type and service account
+frpx-server service status
+Get-Service frpx-server
+sc.exe query frpx-server
+sc.exe qc frpx-server          # binary path, start type and service account
 
-nfrp-server service start
-nfrp-server service pause
-nfrp-server service continue
-nfrp-server service stop
+frpx-server service start
+frpx-server service pause
+frpx-server service continue
+frpx-server service stop
 
-nfrp-server service uninstall
+frpx-server service uninstall
 ```
 
 In PowerShell, plain `sc` is an alias for `Set-Content`; use `sc.exe` (or run
-`sc` from `cmd.exe`). `Get-Service nfrp-server` shows the state
-(`Running`/`Stopped`/`Paused`); `sc.exe query nfrp-server` prints `STATE : 4 RUNNING` (or `STATE : 7 PAUSED` while paused). `--start-type auto` (default)
+`sc` from `cmd.exe`). `Get-Service frpx-server` shows the state
+(`Running`/`Stopped`/`Paused`); `sc.exe query frpx-server` prints `STATE : 4 RUNNING` (or `STATE : 7 PAUSED` while paused). `--start-type auto` (default)
 starts the service at boot; `demand` requires an explicit `start` after boot;
 `disabled` prevents starting until you change it. To disable an already
 installed service, run `Set-Service <name> -StartupType Disabled` or `sc.exe config <name> start= disabled` (note the space after `start=`). `service start`
@@ -534,13 +556,13 @@ as `STOPPED` with a nonzero exit code. Check `service status` if the service
 does not stay up.
 
 The service accepts SCM controls `STOP`, `SHUTDOWN`, `PAUSE`/`CONTINUE` and
-`INTERROGATE` (`sc.exe interrogate nfrp-server`); `PARAMCHANGE` is acknowledged
+`INTERROGATE` (`sc.exe interrogate frpx-server`); `PARAMCHANGE` is acknowledged
 without reloading the config.
 
 The service is launched by the SCM as
 
 ```text
-"C:\path\to\nfrp-server.exe" service run --name "nfrp-server" --config "C:\ProgramData\nfrp\frps.toml"
+"C:\path\to\frpx-server.exe" service run --name "frpx-server" --config "C:\ProgramData\frpx\frps.toml"
 ```
 
 The recorded config path is the canonical absolute path (on Windows usually
@@ -582,7 +604,7 @@ deletes whatever is registered under `X`; it does not verify which binary
 installed it. Use a unique name, and check `sc.exe qc X` first if you are not
 sure.
 Editing the config file is not an SCM event: use the binary's own hot reload
-where it is enabled (for example `nfrp-client reload` or the dashboard), or
+where it is enabled (for example `frpx-client reload` or the dashboard), or
 `service stop` followed by `service start`. SCM's `PARAMCHANGE` control is
 acknowledged only and does not reload the config; changing the registered
 config path requires `service uninstall` + `service install`.
@@ -593,7 +615,7 @@ config path requires `service uninstall` + `service install`.
 resumes it. Pause is **not** a full traffic freeze, and it means different
 things on the two binaries:
 
-| | `nfrp-server service pause` | `nfrp-client service pause` |
+| | `frpx-server service pause` | `frpx-client service pause` |
 |---|---|---|
 | Existing tunnels | Keep forwarding: already-established control/work connections, QUIC/KCP sessions and relay tasks are not interrupted. | The control session is aborted, but detached work-connection relays and already-open visitor connections keep running until they close. The paused session's P2P tunnel-manager cache is cleared; in-flight P2P tasks are not aborted. |
 | New main-protocol connections | Wait: the TCP main-port accept loop and the QUIC and KCP listeners are gated, so new logins — and, with `tcpMux = false`, newly dialed TCP work connections — are not dispatched until `continue`. A connection that completes its TCP handshake or reaches the listener just before pause is held and dispatched after `continue`. | New visitor connections wait for the next control session. No new control session or work connections are opened until `continue`. |
@@ -602,7 +624,7 @@ things on the two binaries:
 | During pause | `stop` / shutdown still works. | `stop` / shutdown still works; existing relays continue; no reconnect attempts or backoff are consumed while paused. |
 
 `service pause` returns once the SCM reports the paused state; `sc.exe query <name>` then shows `PAUSED`. `service status` prints the state as a lowercase
-token (`running`, `paused`, `stopped`, …) — for example `服务「nfrp-server」状态：paused`.
+token (`running`, `paused`, `stopped`, …) — for example `服务「frpx-server」状态：paused`.
 A server paused this way is still serving standalone vhosts and other listeners
 outside the main protocol entries — use `service stop` if you need it fully
 quiet. With the default `tcpMux = true`, new work streams are multiplexed over
@@ -628,7 +650,7 @@ not yours, and does not share your user certificate store.
 grants NETWORK SERVICE read/execute on the executable but does not check who
 can write it. A local non-admin user who can replace the executable gets code
 execution as NETWORK SERVICE. Put the binary in an administrator-controlled
-directory (for example `C:\Program Files\FrpX`, or a `C:\ProgramData\nfrp`
+directory (for example `C:\Program Files\FrpX`, or a `C:\ProgramData\frpx`
 directory whose write access is restricted), and keep the config, certificates
 and keys, `tokenSource` inputs, includes and plugin data from being writable by
 other local users — `tokenSource` commands and plugins run as NETWORK SERVICE.
@@ -665,7 +687,7 @@ SERVICE can read them, or grant read access yourself, for example:
 ```powershell
 # Read access for files the config references (TLS cert/key/CA, tokenSource,
 # includes, custom error pages, plugins): read + execute only.
-icacls "C:\ProgramData\nfrp\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\ProgramData\frpx\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
 ```
 
 `*S-1-5-20` is the well-known SID of the Network Service account (the English
@@ -675,7 +697,7 @@ works on localized Windows too.
 The process still needs **write** access to everything it writes; grant `(M)`
 only to those locations:
 
-- `[log] to` (a file, e.g. `C:\ProgramData\nfrp\logs\frps.log`) and its
+- `[log] to` (a file, e.g. `C:\ProgramData\frpx\logs\frps.log`) and its
   directory. Without `[log] to`, output goes to stdout — a service has no
   console, so those lines are lost. The service does not write to the Windows
   event log automatically.
@@ -684,19 +706,19 @@ only to those locations:
   are stored.
 - Any other configured output path (for example a plugin's state directory).
 
-A typical least-privilege layout under `C:\ProgramData\nfrp`:
+A typical least-privilege layout under `C:\ProgramData\frpx`:
 
 ```powershell
 # Config/certs: read + execute only, inherited by files added later.
-icacls "C:\ProgramData\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\ProgramData\frpx" /grant "*S-1-5-20:(OI)(CI)(RX)"
 
 # Logs (and audit): writable directory.
-New-Item -ItemType Directory -Force C:\ProgramData\nfrp\logs | Out-Null
-icacls "C:\ProgramData\nfrp\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\ProgramData\frpx\logs | Out-Null
+icacls "C:\ProgramData\frpx\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
 
 # Only if the client uses [store].
-New-Item -ItemType Directory -Force C:\ProgramData\nfrp\store | Out-Null
-icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\ProgramData\frpx\store | Out-Null
+icacls "C:\ProgramData\frpx\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 ```
 
 `(OI)(CI)` makes the ACE inherit to files and subdirectories; `(RX)` is
@@ -800,7 +822,7 @@ Since 0.5.2 there are several **behaviour changes** to check before upgrading:
 |---|---|---|
 | Dashboard bound to a non-loopback address without `dashboard_user` | Refuses to start | Set credentials / set `bind_addr = "127.0.0.1"` / explicitly set `allow_insecure_dashboard = true` |
 | Client `[webServer]` bound to non-loopback without credentials | Refuses to start | Escape hatch: `allowInsecureRemote = true` |
-| Local UI write endpoints | Browser-shaped requests require `X-Nfrp-Client: 1`; non-browser Basic-auth CLI/SDK requests may omit it | Add it to browser/JS clients; official CLI/SDK calls can omit it |
+| Local UI write endpoints | Browser-shaped requests require `X-Frpx-Client: 1`; non-browser Basic-auth CLI/SDK requests may omit it | Add it to browser/JS clients; official CLI/SDK calls can omit it |
 | Empty token with an **explicit** external bind | Refuses to start | Set a token / bind loopback / explicitly set `allow_insecure_no_auth = true` |
 | Misspelled keys in `[acl]` | Now an error (previously silently ignored) | Fix the spelling |
 
@@ -896,10 +918,10 @@ Round 28 closed the remaining HTTP, admin, config, OIDC, VirtualNet and plugin p
 - **HTTP.sys**: an `https://` prefix terminates TLS before matching, so it accepts `wss` / `http-upgrade-tls` only; plaintext `websocket` / `http-upgrade` match `http://` prefixes. Complete fixed-length and chunked POST/PUT bodies now keep the connection alive; malformed upstream response heads/framing fail closed; a bodyless POST without `Content-Length` still gets HTTP.sys's own 411 (send `Content-Length: 0`). Auto-HTTPS takeover requires an SSL binding covering every derived prefix host. Ctrl+C drains in-flight raw TCP/vhost and HTTP.sys requests for up to 5 s (best-effort; official frp does not drain); a yamux-specific shutdown race remains pending.
 - **Vhost HTTP parity**: `X-Forwarded-For` appends the peer; `X-Forwarded-Host` / `X-Forwarded-Proto` are overwritten with the original Host/scheme; `Forwarded` is removed; `X-Real-IP` is forwarded only if the client sent it (never auto-added). `hostHeaderRewrite` changes `Host` after `X-Forwarded-Host` is captured. `OPTIONS *` returns 200 before routing/auth. 401/407 use realm `Restricted`, match Go's text bodies, and keep the connection alive. Automatic gzip negotiation/decompression follows Go (HEAD/Range do not add `Accept-Encoding`). Response status-line versions are normalized to the request's HTTP version (1.0 or 1.1); CL+TE responses are accepted (TE wins, CL removed), duplicate equal CLs collapse, and 204/304 suppress CL. Round 29 also accepts and normalizes request CL+TE / duplicate equal CL while non-chunked TE returns 501.
 - **Profiling and static assets**: `/debug/pprof/profile` defaults to 30 s. Positive waits are capped at 300 s and Go `int64` Go 1.26 duration overflow ends immediately (raw listeners close with zero bytes; HTTP.sys returns 200 empty); a separate 16-slot long-wait gate returns 503 when full. `profile` uses native sampling on 64-bit Unix x86_64/aarch64 and returns a valid synthetic pprof (200) elsewhere, including Windows. `trace` returns a valid synthetic Go 1.26 execution trace v2 (200; opens in `go tool trace`). `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` return valid synthetic pprof. `webServer` pprof is anonymous; `metricsServer` pprof requires its Basic Auth. On both server and client `webServer`, `assetsDir` uses the official layout (`/` → 301 `/static/`, files under `/static/*`), GET-only (HEAD = 405), with traversal/symlink protection; missing paths are 404.
-- **Client admin and CLI**: `GET /api/status` defaults to the official `{proxyType: [...]}` map; FrpX rich state is available at `?format=nfrp`. Browser-shaped writes still require a loopback `Origin` and `X-Nfrp-Client: 1`; non-browser Basic-auth official CLI/SDK clients may omit it. `--api-timeout` accepts Go durations on `status` / `stop` / `reload`. Usage errors exit 1, `--help` / `-v` exit 0; `nfrp-client nathole` prints help and exits 0. The local web server allows 128 concurrent connections with a 10 s whole-request read timeout. The `[store]` file is official frpc JSON (`proxies` + `visitors`, camelCase `localIP` / `localPort`), with `.bak` backups on migration/rewrite; `/api/store/proxies*` and `/api/store/visitors*` are supported.
-- **Numeric config**: Go `int64` fields accept negatives at parse/verify and preserve upstream runtime semantics (QUIC fields follow the same rule); integral floats such as `7000.0` / `1e3` are accepted, while `7000.5` is rejected. `serverPort` is an `int64`: `-1`, `65536`, etc. pass `verify` and fail at dial time; `0` becomes 7000. `remotePort` stays an early-validated `u16` (`-1` is rejected during parsing/verify). `nfrp-server verify` without `-c` prints “the configuration file is not specified” and exits 0; `verify -c` ignores extra config flags like official.
+- **Client admin and CLI**: `GET /api/status` defaults to the official `{proxyType: [...]}` map; FrpX rich state is available at `?format=frpx`. Browser-shaped writes still require a loopback `Origin` and `X-Frpx-Client: 1`; non-browser Basic-auth official CLI/SDK clients may omit it. `--api-timeout` accepts Go durations on `status` / `stop` / `reload`. Usage errors exit 1, `--help` / `-v` exit 0; `frpx-client nathole` prints help and exits 0. The local web server allows 128 concurrent connections with a 10 s whole-request read timeout. The `[store]` file is official frpc JSON (`proxies` + `visitors`, camelCase `localIP` / `localPort`), with `.bak` backups on migration/rewrite; `/api/store/proxies*` and `/api/store/visitors*` are supported.
+- **Numeric config**: Go `int64` fields accept negatives at parse/verify and preserve upstream runtime semantics (QUIC fields follow the same rule); integral floats such as `7000.0` / `1e3` are accepted, while `7000.5` is rejected. `serverPort` is an `int64`: `-1`, `65536`, etc. pass `verify` and fail at dial time; `0` becomes 7000. `remotePort` stays an early-validated `u16` (`-1` is rejected during parsing/verify). `frpx-server verify` without `-c` prints “the configuration file is not specified” and exits 0; `verify -c` ignores extra config flags like official.
 - **OIDC**: Windows trust loads both CurrentUser ROOT and LocalMachine ROOT stores; `useSystemCa` reuses the same loader. For OIDC, `trustedCaFile` replaces system roots (official semantics). Official frpc OIDC clients keep their own proxy wire names (no subject prefix); FrpX clients retain the subject namespace. Round 29 adds synchronous JWKS refresh, discovery claim checks and official-frps wire-name fallback (see below).
-- **VirtualNet**: IPv4 and IPv6 are supported (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`; `network` is the virtual-network name); IPv6 uses low-to-high allocation, gateway `::1`, ICMPv6 echo and Neighbor Discovery (no broadcast). Windows Wintun adapters get unique `nfrp-<pid>-<seq>-<rand>` names. The `virtual_net` visitor plugin is routed by native VirtualNet over `vnet_port`, not an stcp tunnel. FrpX's native VirtualNet control plane is **not wire-compatible with official frp** (same frame format, different control channel); both ends must be FrpX.
+- **VirtualNet**: IPv4 and IPv6 are supported (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`; `network` is the virtual-network name); IPv6 uses low-to-high allocation, gateway `::1`, ICMPv6 echo and Neighbor Discovery (no broadcast). Windows Wintun adapters get unique `frpx-<pid>-<seq>-<rand>` names. The `virtual_net` visitor plugin is routed by native VirtualNet over `vnet_port`, not an stcp tunnel. FrpX's native VirtualNet control plane is **not wire-compatible with official frp** (same frame format, different control channel); both ends must be FrpX.
 - **Plugins and transports**: `https2http` / `https2https` offer inbound ALPN `h2` + `http/1.1` by default; `enableHTTP2 = false` limits ALPN to `http/1.1`; SNI/Host mismatch returns 421. `static_file` follows official prefix/GET-only semantics with Range, If-Modified-Since and 404; `http_proxy` is HTTP/1.1 with CONNECT. KCP emits kcp-go's 10+3 Reed-Solomon FEC and uses TLS with the default `tls.enable=true` plus the `0x17` first byte, matching official peers. QUIC with `tls.enable=false` ignores CA/cert/`useSystemCa` options and uses insecure-skip-verify with no client certificate (QUIC remains encrypted).
 
 ## Round 29 parity notes (official frp v0.72.1)
@@ -912,8 +934,8 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 - **Vhost HTTP**: request CL+TE and duplicate equal CL are accepted and normalized (TE wins; equal duplicate CLs collapse); non-unique/non-chunked TE returns 501; malformed chunked bodies return 404. Responses now carry a Go-style `Date`; Content-Type sniffing, HTTP/1.0 response version/framing/keep-alive, gzip edge cases and `Expect: 100-continue` (answered with 100 and forwarded upstream) match Go. Round 28 forwarding/auth/gzip rules remain.
 - **Admin HTTP**: HEAD on API routes is 405; unknown `/api/v2/*` paths return a plain-text 404; frps accepts a session cookie after password login; official `/healthz` is 200 with an empty body (the FrpX `/api/healthz` extension still returns `ok`); the default favicon returns 200; percent-encoded DELETE paths still pass the CSRF check.
 - **Client plugins**: `static_file` now matches official `MakeHTTPGzipHandler` quirks (case-sensitive substring `gzip`; 200/301/304/412/206/error behaviour), multi-range, `If-Range`, conditional validators (`If-Match` / `If-None-Match` / date validators; FileServer does not generate ETags), `Date`, and index symlink confinement. `http_proxy` aligns auth (any scheme with valid base64; either username or password non-empty requires auth), CONNECT status/close, gzip negotiation/decompression, Content-Length/buffering and duplicate-Host 400. Bridge SNI/Host 421 uses the absolute-URI authority for any valid scheme (not only `http`) and duplicate `Host` gets Go's 400. SOCKS5 returns REP 5/4 on connect failure and the real BND address/port on success.
-- **Config**: legacy INI `includes` are parsed as INI even without `[common]`, with glob and last-one-wins semantics; TOML includes remain strict TOML. Omitted `localIP` defaults to `127.0.0.1` and omitted/empty `localPort` stays 0. `proxyProtocolVersion` accepts exactly `""` / `"v1"` / `"v2"` (no case folding or trimming) and belongs in `[proxies.transport]` (the legacy proxy-top-level form is still accepted). `allowPorts` follows Go zero-value semantics (`single > 0` wins; reversed ranges / missing end / empty objects allow nothing). `-c ""` equals no config file: `verify` prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path. Library dependency examples now use `nfrp-common = "0.7"`.
-- **OIDC**: an unknown `kid` or stale JWKS triggers a synchronous singleflight, rate-limited (10 s), 10 s-bounded refresh and one retry; a failed refresh may fall back to older cached keys. Discovery `issuer` must match exactly and `id_token_signing_alg_values_supported` restricts accepted algorithms; missing/null/empty `sub` is a valid bound subject. When an FrpX OIDC client connects to an official frps (no `LoginResp.user` / `_nfrp` echo), proxy wire names fall back to the configured `user` (official frpc semantics); against FrpX frps the OIDC subject namespace remains.
+- **Config**: legacy INI `includes` are parsed as INI even without `[common]`, with glob and last-one-wins semantics; TOML includes remain strict TOML. Omitted `localIP` defaults to `127.0.0.1` and omitted/empty `localPort` stays 0. `proxyProtocolVersion` accepts exactly `""` / `"v1"` / `"v2"` (no case folding or trimming) and belongs in `[proxies.transport]` (the legacy proxy-top-level form is still accepted). `allowPorts` follows Go zero-value semantics (`single > 0` wins; reversed ranges / missing end / empty objects allow nothing). `-c ""` equals no config file: `verify` prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path. Library dependency examples use `frpx-common = "1.4"` (available after the crates are published on crates.io).
+- **OIDC**: an unknown `kid` or stale JWKS triggers a synchronous singleflight, rate-limited (10 s), 10 s-bounded refresh and one retry; a failed refresh may fall back to older cached keys. Discovery `issuer` must match exactly and `id_token_signing_alg_values_supported` restricts accepted algorithms; missing/null/empty `sub` is a valid bound subject. When an FrpX OIDC client connects to an official frps (no `LoginResp.user` / `_frpx` echo), proxy wire names fall back to the configured `user` (official frpc semantics); against FrpX frps the OIDC subject namespace remains.
 - **NLink**: `[nlink] features = []` no longer implicitly enables `trace`; with no active capability no preamble is sent. `batch_work_conn` is sent only when both sides negotiate it and is bounded by the server cap (0 disables; client 0 uses the server default). When `knock_secret` is set, the built-in client knocker periodically sends the 33-byte sequence to every explicitly configured TCP `remotePort`; auto-assigned ports are unsupported and the visitor must share the source IP seen by the server. Mixed xtcp/stcp/sudp interop fixes: official frpc's `IP:port` QUIC SNI is tolerated; NatHole signalling streams are gracefully shut down; work connections created during registration retain the p2p route; Windows KCP transient receive errors during punching are tolerated; tcpmux `custom404Page`/404 and CONNECT parsing match official.
 - **VirtualNet**: see [Official-wire VirtualNet](#official-wire-virtualnet-round-29-opt-in). The default remains native `vnet_port`; `virtualNet.mode = "official"` is FrpX-client-only and interoperates with official frp for IPv4 and IPv6.
 - **I/O and builds**: Linux `io_uring` remains optional and off by default, and is unreachable with the default `tls_enable=true` + `tcp_mux=true`. Round 29 WSL2 retests showed no gain (21.0 epoll vs 17.9 fixed vs 21.3 splice MiB/s); CI compiles and tests the optional path. `scripts/bench_relay.py --no-tls` reaches bare TCP / io_uring. Windows IOCP remains Tokio/mio readiness, not a project-owned IOCP.
@@ -947,17 +969,17 @@ Performance claims are measured, not assumed; the round-11 numbers and the round
 re-validation are in [QUALITY.md](QUALITY.md).
 
 - **Memory is load-dependent.** The 3.5 MB figure is a bare server with no client;
-  with nfrp-client and 100 tunnels it was 7.4–11.5 MiB on the benchmark host. Each
+  with frpx-client and 100 tunnels it was 7.4–11.5 MiB on the benchmark host. Each
   active relay adds roughly 224–244 KiB of server RSS (2 × 128 KiB relay buffers).
 - **I/O is stock Tokio/mio by default; Linux `io_uring` is an optional raw-TCP path.**
   Linux sockets use mio's epoll readiness; Windows sockets use mio's IOCP-backed
   readiness (Tokio's I/O driver — not a project-owned IOCP, and no overlapped
   `WSARecv`/`WSASend`). A Linux-only `io_uring` relay backend exists but is **off by
-  default**: build with `--features nfrp-common/io-uring` and set `NFRP_IO_URING=auto`
+  default**: build with `--features frpx-common/io-uring` and set `FRPX_IO_URING=auto`
   (or `require`; unset/`off` keeps the epoll path). It only engages when both ends
   are bare `TcpStream`s; TLS, yamux, encryption, compression and bandwidth throttling
   still use epoll. `auto` falls back to epoll only if ring setup fails; it uses
-  fixed-buffer `READ`/`WRITE`, and optionally (default off) `NFRP_IO_URING_SPLICE=1`
+  fixed-buffer `READ`/`WRITE`, and optionally (default off) `FRPX_IO_URING_SPLICE=1`
   enables `IORING_OP_SPLICE` pipe zero-copy with automatic in-ring fallback. Its WSL2
   loopback gain was not conclusive (see [QUALITY.md](QUALITY.md)). Note the default
   client config has `tls_enable=true` and `tcp_mux=true`, so the work streams are
@@ -967,9 +989,9 @@ re-validation are in [QUALITY.md](QUALITY.md).
   off; CI compiles and tests the optional path. Linux TUN still uses `AsyncFd` with one
   read/write syscall per packet (no io_uring); Windows Wintun uses a dedicated
   blocking `WaitForMultipleObjectsEx` thread plus a byte-bounded RX queue, not IOCP.
-- **Reproduce:** `python3 scripts/bench_mem.py --nfrp-bin-dir target/release`
+- **Reproduce:** `python3 scripts/bench_mem.py --frpx-bin-dir target/release`
   (Linux VmRSS; add `--official-frps ...` for a comparison) and
-  `python3 scripts/bench_relay.py --nfrp-bin-dir target/release` (loopback TCP
+  `python3 scripts/bench_relay.py --frpx-bin-dir target/release` (loopback TCP
   goodput; add `--official-bin-dir ...`, `--encrypt`, `--no-tls`, `--no-tcp-mux`, `--rss`;
   `--no-tls --no-tcp-mux` is required to reach bare TCP / io_uring).
   Neither is a CI gate; quote host, load and options with every number.
@@ -979,9 +1001,9 @@ re-validation are in [QUALITY.md](QUALITY.md).
 ### Docker
 
 ```bash
-docker build -t nfrp .
+docker build -t frpx .
 docker run --rm -p 17000:17000 -p 17002:17002/udp \
-  -v $PWD/frps.toml:/etc/nfrp/frps.toml nfrp
+  -v $PWD/frps.toml:/etc/frpx/frps.toml frpx
 ```
 
 The image runs as a non-root user, uses a multi-stage musl build, and the final
@@ -1047,7 +1069,7 @@ runtime was enabled at startup and can silently keep the old `address` / `mtu`.
   macOS is not implemented and reports a clear error instead of failing silently.
   IPv4 and IPv6 are both supported (`virtualNet.address = "fd00::2/64"`,
   `[vnet] subnet = "fd00::/64"`; `network` is the virtual-network name; IPv6 gateway `::1`, ICMPv6 echo and Neighbor Discovery);
-  Windows adapters get unique `nfrp-<pid>-<seq>-<rand>` names. By default the `virtual_net`
+  Windows adapters get unique `frpx-<pid>-<seq>-<rand>` names. By default the `virtual_net`
   visitor plugin is handled by native VirtualNet over `vnet_port`, not stcp. FrpX's native
   VirtualNet control plane is **not wire-compatible with official frp** (same frame
   format, different control channel), so by default both ends must be FrpX; see
@@ -1120,14 +1142,3 @@ runtime was enabled at startup and can silently keep the old `address` / `mtu`.
 ## License
 
 This project is released under the [Apache License 2.0](LICENSE).
-
-```
-Copyright 2026 nfrp contributors
-```
-
----
-
-<p align="center">
-  Made by <a href="AUTHOR.md">Nu0vo1212</a> ·
-  <a href="https://nu0vo.xyz">nu0vo.xyz</a>
-</p>

@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use nfrp_common::frp::msg::UdpAddr;
-use nfrp_common::frp::proxy_stream::ProxyStream;
+use frpx_common::frp::msg::UdpAddr;
+use frpx_common::frp::proxy_stream::ProxyStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn read_wire(

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打一个可复现的源码包：`nfrp-src.tar.gz`（文件名不带版本号，版本在包内 `nfrp-<ver>/` 目录）。
+"""打一个可复现的源码包：`frpx-src.tar.gz`（文件名不带版本号，版本在包内 `frpx-<ver>/` 目录）。
 
 为什么要自己写而不是 `git archive`：工作区没有 `.git`，推送走 GitHub API。
 所以这里按"会入库的文件"清单采源码（规则：`.gitignore` + 固定目录排除），
@@ -9,7 +9,7 @@
 版本发布日期）、uid/gid 归零、gzip mtime 归零。同一个目录树打两次，
 sha256 必须一样 —— 脚本最后自己验一遍。
 
-用法（在 `nfrp/` 下，或任何目录都行 —— 路径全部相对脚本自身推导）：
+用法（在 `frpx/` 下，或任何目录都行 —— 路径全部相对脚本自身推导）：
     python scripts/make_src_tarball.py
 """
 
@@ -124,14 +124,14 @@ def build(paths: list[pathlib.Path], prefix: str) -> bytes:
 def main() -> int:
     ver = workspace_version()
     paths = collect()
-    prefix = f"nfrp-{ver}"
+    prefix = f"frpx-{ver}"
     data = build(paths, prefix)
     again = build(paths, prefix)
     if hashlib.sha256(data).hexdigest() != hashlib.sha256(again).hexdigest():
         raise SystemExit("可复现性自检失败：同一个树打两次 sha256 不一致")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUT_DIR / "nfrp-src.tar.gz"
+    out = OUT_DIR / "frpx-src.tar.gz"
     out.write_bytes(data)
     print(f"版本      : {ver}")
     print(f"文件数    : {len(paths)}")

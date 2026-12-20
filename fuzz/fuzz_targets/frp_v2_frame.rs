@@ -14,7 +14,7 @@
 //! 布局做纯内存切帧，再交给上面这些 pub 入口。
 
 use libfuzzer_sys::fuzz_target;
-use nfrp_common::frp::{msg, wire};
+use frpx_common::frp::{msg, wire};
 
 fn decode_message_payload(payload: &[u8]) {
     if payload.len() < 2 {

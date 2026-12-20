@@ -1,7 +1,7 @@
 #![cfg(windows)]
 //! Round 32：Windows 服务 `pause` / `continue` 的真实主端口门控回归测试。
 //!
-//! 用核心的测试钩子 [`nfrp_common::windows_service::__test_set_paused`] 模拟
+//! 用核心的测试钩子 [`frpx_common::windows_service::__test_set_paused`] 模拟
 //! SCM 的 `SERVICE_CONTROL_PAUSE`（不需要管理员权限、不需要真的安装服务），
 //! 通过公开的 `serve_on_with_shutdown` 起一个真实监听的服务端：
 //!
@@ -17,11 +17,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nfrp_common::config::ServerConfig;
-use nfrp_common::frp::{conn, WireVersion};
-use nfrp_common::security::Credential;
-use nfrp_common::windows_service::{__test_reset_globals, __test_set_paused};
-use nfrp_server::{serve_on_with_shutdown, Registry, ServeExtras};
+use frpx_common::config::ServerConfig;
+use frpx_common::frp::{conn, WireVersion};
+use frpx_common::security::Credential;
+use frpx_common::windows_service::{__test_reset_globals, __test_set_paused};
+use frpx_server::{serve_on_with_shutdown, Registry, ServeExtras};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -41,7 +41,7 @@ async fn paused_service_holds_new_main_port_connection_until_continue() {
         bind_port: Some(port),
         token: TOKEN.into(),
         // 测试只关心主 accept 循环的门控；禁用 HTTP.sys 避免其它监听干扰。
-        http_sys: nfrp_common::config::HttpSysConfig {
+        http_sys: frpx_common::config::HttpSysConfig {
             enable: false,
             ..Default::default()
         },

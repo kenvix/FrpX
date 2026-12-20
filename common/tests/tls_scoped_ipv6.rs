@@ -13,8 +13,8 @@
 use std::net::SocketAddrV6;
 use std::time::Duration;
 
-use nfrp_common::frp::stream::PrefixedStream;
-use nfrp_common::frp::tls::{self, ClientTlsOptions};
+use frpx_common::frp::stream::PrefixedStream;
+use frpx_common::frp::tls::{self, ClientTlsOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

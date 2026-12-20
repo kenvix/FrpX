@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! Round 32：`nfrp-server service ...` 的黑盒 CLI 测试。
+//! Round 32：`frpx-server service ...` 的黑盒 CLI 测试。
 //!
 //! 只测公开命令行面：帮助文本、必填参数、`--start-type` 解析、默认服务名、
 //! 配置缺失错误、非管理员安装错误 / 不创建服务、缺失服务的清晰报错。
@@ -16,8 +16,8 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-server");
-const DEFAULT_NAME: &str = "nfrp-server";
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-server");
+const DEFAULT_NAME: &str = "frpx-server";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -32,7 +32,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-r32-server-{tag}-{}-{nanos}-{id}",
+            "frpx-r32-server-{tag}-{}-{nanos}-{id}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建测试临时目录");
@@ -63,7 +63,7 @@ impl Drop for TempDir {
 /// 写满阻塞；带超时，防止（理论上不存在的）UAC 弹窗 / SCM 挂起拖死测试。
 fn run_exe(exe: &Path, cwd: &Path, args: &[&str]) -> Output {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let base = std::env::temp_dir().join(format!("nfrp-r32-server-io-{}-{id}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("frpx-r32-server-io-{}-{id}", std::process::id()));
     let out_path = base.with_extension("out");
     let err_path = base.with_extension("err");
     let stdout_file = std::fs::File::create(&out_path).expect("创建 stdout 捕获文件");
@@ -188,14 +188,14 @@ fn valid_server_config(dir: &TempDir) -> PathBuf {
 /// 把被测二进制复制到临时目录，这样 `service install` 的 ACL 自动修正只会
 /// 改临时副本，不触碰 `CARGO_TARGET_DIR` 里的真实构建产物。
 fn copy_bin_to(dir: &TempDir) -> PathBuf {
-    let dst = dir.path().join("nfrp-server.exe");
-    std::fs::copy(BIN, &dst).expect("复制 nfrp-server.exe 到临时目录");
+    let dst = dir.path().join("frpx-server.exe");
+    std::fs::copy(BIN, &dst).expect("复制 frpx-server.exe 到临时目录");
     dst
 }
 
 fn unique_name(tag: &str) -> String {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    format!("nfrp-r32-{tag}-{}-{id}", std::process::id())
+    format!("frpx-r32-{tag}-{}-{id}", std::process::id())
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +286,7 @@ fn each_action_help_exits_zero_and_documents_flags() {
         );
     }
     assert!(
-        !install.contains("[default: nfrp-server]"),
+        !install.contains("[default: frpx-server]"),
         "install 的 --name 必填、没有默认值：\n{install}"
     );
     assert!(
@@ -298,13 +298,13 @@ fn each_action_help_exits_zero_and_documents_flags() {
     for action in ["uninstall", "start", "stop", "pause", "continue", "status"] {
         let help = run_ok(dir.path(), &["service", action, "--help"]);
         assert!(
-            help.contains("[default: nfrp-server]"),
-            "`service {action}` 的 --name 应默认 nfrp-server：\n{help}"
+            help.contains("[default: frpx-server]"),
+            "`service {action}` 的 --name 应默认 frpx-server：\n{help}"
         );
     }
     let run = run_ok(dir.path(), &["service", "run", "--help"]);
     assert!(
-        run.contains("[default: nfrp-server]"),
+        run.contains("[default: frpx-server]"),
         "run 的 --name 默认：\n{run}"
     );
     assert!(
@@ -371,7 +371,7 @@ fn install_start_type_parsing_and_invalid_value() {
             "service",
             "install",
             "--name",
-            "nfrp-r32-bad-start",
+            "frpx-r32-bad-start",
             "-c",
             "server.toml",
             "--start-type",
@@ -440,7 +440,7 @@ fn install_missing_config_reports_config_not_found_before_scm() {
             "service",
             "install",
             "--name",
-            "nfrp-r32-missing-cfg",
+            "frpx-r32-missing-cfg",
             "-c",
             "no-such-server.toml",
         ],
@@ -460,7 +460,7 @@ fn install_missing_config_reports_config_not_found_before_scm() {
         "配置缺失应在触达 SCM 之前报错：\n{msg}"
     );
     // 没有创建服务。
-    let (code, _) = sc_query("nfrp-r32-missing-cfg");
+    let (code, _) = sc_query("frpx-r32-missing-cfg");
     assert_eq!(code, 1060, "配置缺失时不应创建服务");
 }
 
@@ -523,7 +523,7 @@ fn status_missing_service_reports_clear_not_found() {
 }
 
 #[test]
-fn status_default_name_is_nfrp_server() {
+fn status_default_name_is_frpx_server() {
     let dir = TempDir::new("status-default");
     let (code, _) = sc_query(DEFAULT_NAME);
     if code != 1060 {
@@ -812,7 +812,7 @@ fn install_validates_display_name_and_description_before_scm() {
             "service",
             "install",
             "--name",
-            "nfrp-r32-meta",
+            "frpx-r32-meta",
             "-c",
             "server.toml",
         ];
@@ -855,9 +855,9 @@ fn install_accepts_display_name_description_and_long_valid_name() {
             "-c",
             "server.toml",
             "--display-name",
-            "My NFRP Server",
+            "My FrpX Server",
             "--description",
-            "NFRP server Windows service (round 32 test)",
+            "FrpX server Windows service (round 32 test)",
             "--start-type",
             "auto",
         ],

@@ -287,10 +287,10 @@ log_level = "info"
 #   [auth]
 #   method = "oidc"
 #   [auth.oidc]
-#   clientID = "nfrp-client"
+#   clientID = "frpx-client"
 #   clientSecret = "从 IdP 拿到的密钥"
 #   tokenEndpointURL = "https://keycloak.example.com/realms/myrealm/protocol/openid-connect/token"
-#   audience = "nfrp"                   # 有些 IdP 需要
+#   audience = "frpx"                   # 有些 IdP 需要
 #   scope = "openid profile"                 # 留空用 IdP 默认
 #   additionalEndpointParams = { k = "v" }   # 少数 IdP 要额外参数
 #   # trustedCaFile = "/etc/ssl/private-ca.pem"
@@ -308,12 +308,12 @@ log_level = "info"
 #   [auth.tokenSource]
 #   type = "file"
 #   [auth.tokenSource.file]
-#   path = "/etc/nfrp/token"
+#   path = "/etc/frpx/token"
 #
 #   [auth.tokenSource]
 #   type = "exec"
 #   [auth.tokenSource.exec]
-#   command = "/usr/local/bin/get-nfrp-token"
+#   command = "/usr/local/bin/get-frpx-token"
 #   args = ["--format", "raw"]
 #   [[auth.tokenSource.exec.env]]
 #   name = "VAULT_ADDR"
@@ -330,7 +330,7 @@ log_level = "info"
 # 所以从配置文件里删掉一条隧道时，它不会从 store 里"复活"。
 #
 #   [store]
-#   path = "/var/lib/nfrp/store.json"
+#   path = "/var/lib/frpx/store.json"
 
 # ---- 本地管理界面（[webServer]）----
 # 官方 frpc 也有这一段，但只能看和重载配置；这里**还能直接增删代理**，
@@ -350,7 +350,7 @@ log_level = "info"
 #   password = "change_me"
 #
 # ⚠️ 这个界面能开端口、能改隧道。浏览器形状的写请求（带 Origin / Referer /
-#    Sec-Fetch-Site）仍要求同源 + `X-Nfrp-Client: 1`（挡网页盲打和 DNS
+#    Sec-Fetch-Site）仍要求同源 + `X-Frpx-Client: 1`（挡网页盲打和 DNS
 #    rebinding）；非浏览器 Basic 调用（官方 SDK / `frpc stop` / curl）可省略
 #    自定义头，但若显式提供则会被校验。
 #
@@ -391,7 +391,7 @@ log_level = "info"
 # ★ Windows 上使用前：
 #   1. 从 https://www.wintun.net/ 下载对应架构的 wintun.dll
 #      （64 位程序用 bin/amd64/wintun.dll）
-#   2. 放到 nfrp 可执行文件旁边，或用环境变量 NFRP_WINTUN_DLL 指定完整路径
+#   2. 放到 FrpX 可执行文件旁边，或用环境变量 FRPX_WINTUN_DLL 指定完整路径
 #   3. **以管理员身份运行**（创建虚拟网卡需要该权限）
 #   找不到 dll 或没有管理员权限时，报错会明确写清缺什么、怎么办。
 #
@@ -401,7 +401,7 @@ log_level = "info"
 #   autoAssign = true
 #   gateway = ""
 #   mtu = 1400
-#   # 与官方 frpc 互通时使用官方线协议（NFRP 扩展，默认 native）：
+#   # 与官方 frpc 互通时使用官方线协议（FrpX 扩展，默认 native）：
 #   # mode = "official"       # 需显式 address；官方对端保持标准 virtual_net 配置
 
 # ---- PROXY Protocol（写在各条 [[proxies]] 里）----

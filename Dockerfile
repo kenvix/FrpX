@@ -1,7 +1,7 @@
 # 多阶段构建：在 alpine 里静态编译（musl），最终镜像只有几 MB。
 #
-#   docker build -t nfrp:latest .
-#   docker run --rm -p 17000:17000 -p 17002:17002/udp -v $PWD/frps.toml:/etc/frps.toml nfrp:latest frps -c /etc/frps.toml
+#   docker build -t frpx:latest .
+#   docker run --rm -p 17000:17000 -p 17002:17002/udp -v $PWD/frps.toml:/etc/frps.toml frpx:latest frps -c /etc/frps.toml
 #
 # 最终镜像里同时有 frps 与 frpc，用命令参数决定启动哪个。
 
@@ -60,17 +60,17 @@ RUN mkdir -p "$CARGO_HOME" && \
 # 这一步用 --offline 不行（依赖还没下），所以靠 crates 源。
 RUN cargo fetch --locked
 
-RUN cargo build --release --locked -p nfrp-server -p nfrp-client \
-    && ls -l target/release/nfrp-server target/release/nfrp-client
+RUN cargo build --release --locked -p frpx-server -p frpx-client \
+    && ls -l target/release/frpx-server target/release/frpx-client
 
 FROM ${REGISTRY}alpine:3.20
 
 RUN apk add --no-cache ca-certificates \
-    && addgroup -S nfrp \
-    && adduser -S -G nfrp nfrp
+    && addgroup -S frpx \
+    && adduser -S -G frpx frpx
 
-COPY --from=builder /src/target/release/nfrp-server /usr/local/bin/frps
-COPY --from=builder /src/target/release/nfrp-client /usr/local/bin/frpc
+COPY --from=builder /src/target/release/frpx-server /usr/local/bin/frps
+COPY --from=builder /src/target/release/frpx-client /usr/local/bin/frpc
 
 # 默认配置（可用 -v 覆盖）；模板随源码走，放在仓库根的 assets/
 #
@@ -79,7 +79,7 @@ COPY --from=builder /src/target/release/nfrp-client /usr/local/bin/frpc
 #   而它里面有一条默认启用的 SSH 代理示例 —— 等于白送攻击者一份"这套部署
 #   打算怎么暴露内网"的说明书。要用 frpc 就跑客户端镜像 / 另外挂载。
 #   （compose 里的 frpc 演示段本来就是挂载挂进去的，不依赖镜像内这份。）
-COPY assets/frps.toml /etc/nfrp/frps.toml
+COPY assets/frps.toml /etc/frpx/frps.toml
 
 # 17000 控制+数据，17002/udp xtcp 打洞牵线，17500 面板
 EXPOSE 17000 17002/udp 17500
@@ -104,6 +104,6 @@ EXPOSE 17000 17002/udp 17500
 # 控制端口 17000 不适合做探针：它是 frp 协议端口，不是 HTTP，
 # 探针连上去只会被当成一个握手失败并被断开。
 
-USER nfrp
+USER frpx
 ENTRYPOINT ["/usr/local/bin/frps"]
-CMD ["-c", "/etc/nfrp/frps.toml"]
+CMD ["-c", "/etc/frpx/frps.toml"]

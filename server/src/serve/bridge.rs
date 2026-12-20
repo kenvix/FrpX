@@ -15,7 +15,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result};
-use nfrp_common::{
+use frpx_common::{
     frp::{
         conn::{FrpConn, CONN_WRITE_TIMEOUT},
         msg::{FrpMessage, Login, StartWorkConn, UdpPacket},
@@ -137,7 +137,7 @@ pub(crate) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx
         return Ok(());
     }
     let plugins = registry.plugins();
-    let info = nfrp_common::plugin::user_info(
+    let info = frpx_common::plugin::user_info(
         &Login {
             user: ctx.client_user.clone(),
             metas: ctx.client_metas.clone(),
@@ -152,7 +152,7 @@ pub(crate) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx
         "remote_addr": ctx.peer.to_string(),
     });
     if let Err(e) = plugins
-        .handle_mutable(nfrp_common::plugin::OP_NEW_USER_CONN, content)
+        .handle_mutable(frpx_common::plugin::OP_NEW_USER_CONN, content)
         .await
     {
         registry.metrics().conns_rejected.inc();
@@ -268,8 +268,8 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
         use tokio::io::AsyncWriteExt;
         user_stream.write_all(&leftover).await?;
     }
-    let mut work_stream: nfrp_common::frp::stream::BoxStream = if will_wrap {
-        Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+    let mut work_stream: frpx_common::frp::stream::BoxStream = if will_wrap {
+        Box::pin(frpx_common::frp::stream::PrefixedStream::new(
             leftover,
             work_stream,
         ))
@@ -289,7 +289,7 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
     let (enc, comp) = (user_enc, user_comp);
     if enc || comp {
         debug!(proxy = %proxy, enc, comp, "服务端数据面已启用解密/解压");
-        work_stream = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+        work_stream = Box::pin(frpx_common::frp::proxy_stream::ProxyStream::new(
             work_stream,
             user_key,
             comp,
@@ -453,7 +453,7 @@ async fn sudp_bridge(
         let udp_large = provider_conn.udp_large_cap();
         let (stream, leftover) = provider_conn.into_stream();
         let key = use_encryption.then(|| {
-            nfrp_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes())
+            frpx_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes())
         });
         let wrapped = throttle::wrap_udp_work_stream(
             stream,
@@ -506,7 +506,7 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
     // 官方 frps `bridgeSUDPProxyToVisitor` 会把 provider 工作连接上的 `Ping`
     // **原样转发给 visitor**（`bridgeSUDPVisitorToProxy` 则丢弃 visitor 的
     // Ping）。官方 visitor 对工作连接设了 60 秒读超时，靠 provider frpc 每
-    // 30 秒的 Ping 保活 —— 旧实现把两边 Ping 都吞掉，官方 visitor 接 NFRP
+    // 30 秒的 Ping 保活 —— 旧实现把两边 Ping 都吞掉，官方 visitor 接 FrpX
     // frps 时空闲 60 秒就会超时断链重连。这里通道元素改成完整 `FrpMessage`。
     let (to_a_tx, to_a_rx) = mpsc::channel::<FrpMessage>(1024);
 
@@ -606,7 +606,7 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use nfrp_common::frp::WireVersion;
+    use frpx_common::frp::WireVersion;
 
     use super::*;
     use crate::pool::{PendingUser, WorkItem};
@@ -667,8 +667,8 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();
         let request = UdpPacket::new(&payload, &peer);
-        let request_frame_len = nfrp_common::frp::v1::encode_msg(
-            nfrp_common::frp::v1::TYPE_UDP_PACKET,
+        let request_frame_len = frpx_common::frp::v1::encode_msg(
+            frpx_common::frp::v1::TYPE_UDP_PACKET,
             &FrpMessage::UdpPacket(request.clone())
                 .encode_body()
                 .expect("encode request"),
@@ -702,8 +702,8 @@ mod tests {
         // 下行：provider -> visitor，经 provider 工作流的 ThrottledStream 读取。
         let reply_payload = vec![0xA5u8; 16];
         let reply = UdpPacket::new(&reply_payload, &peer);
-        let reply_frame_len = nfrp_common::frp::v1::encode_msg(
-            nfrp_common::frp::v1::TYPE_UDP_PACKET,
+        let reply_frame_len = frpx_common::frp::v1::encode_msg(
+            frpx_common::frp::v1::TYPE_UDP_PACKET,
             &FrpMessage::UdpPacket(reply.clone())
                 .encode_body()
                 .expect("encode reply"),
@@ -745,20 +745,20 @@ mod tests {
     /// 也做一次 `ping`/`pong` 双向转发确认没有只是"握手成功"。
     #[tokio::test]
     async fn round25_bridge_贴上限_tcp_名_v1_v1_large_v2_可转发() {
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::frp::msg::NewProxy;
 
         for (wire, limit) in [
             (
                 WireVersion::V1,
-                nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+                frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
             ),
             (
                 WireVersion::V1,
-                nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+                frpx_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
             ),
             (
                 WireVersion::V2,
-                nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+                frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
             ),
         ] {
             // 与服务端注册口径一致：proxy_type=tcp、remote_port=7000 的 NewProxy
@@ -856,7 +856,7 @@ mod tests {
             // 读完 StartWorkConn 后把 FrpConn 退回裸流（连同可能预读的字节），
             // 与 bridge 进入 relay 之后的真实形态一致。
             let (work_stream, leftover) = work_peer.into_stream();
-            let mut work_peer = Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+            let mut work_peer = Box::pin(frpx_common::frp::stream::PrefixedStream::new(
                 leftover,
                 work_stream,
             ));
@@ -932,7 +932,7 @@ mod tests {
 
         // provider -> visitor 的 Ping 必须到达；官方 visitor 依赖它重置 60s deadline。
         provider_client
-            .send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping {
+            .send_msg(&FrpMessage::Ping(frpx_common::frp::msg::Ping {
                 timestamp: 987_654_321,
                 ..Default::default()
             }))

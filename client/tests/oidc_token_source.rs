@@ -1,7 +1,7 @@
 //! Round 23（config-auth Finding 2）：官方 v0.72.1 的 `auth.oidc.tokenSource`
 //! 运行时行为回归（**真客户端进程** + 假 frps）。
 //!
-//! `nfrp-client verify` 只验证配置形状，另见 `verify_token_source.rs`。这里锁死
+//! `frpx-client verify` 只验证配置形状，另见 `verify_token_source.rs`。这里锁死
 //! 真正登录 / 心跳 / 工作连接时的语义：
 //!
 //! * OIDC 的 `privilege_key` 必须是 tokenSource 解析出的 access token **原文**
@@ -27,15 +27,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
-use nfrp_common::frp::conn::{self, FrpConn, ServerAccept};
-use nfrp_common::frp::msg::{self, FrpMessage};
-use nfrp_common::security::{AuthProvider, Role};
+use frpx_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+use frpx_common::frp::conn::{self, FrpConn, ServerAccept};
+use frpx_common::frp::msg::{self, FrpMessage};
+use frpx_common::security::{AuthProvider, Role};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 /// 工作区里真实构建出来的客户端二进制（Cargo 保证 build 先于测试）。
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 const WAIT: Duration = Duration::from_secs(20);
 
 struct TempDir(PathBuf);
@@ -47,7 +47,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-oidc-token-source-{tag}-{}-{nanos}",
+            "frpx-oidc-token-source-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -114,7 +114,7 @@ fn spawn_client(config: &Path, allow_unsafe: bool) -> Child {
     cmd.arg("-c").arg(config);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     hide_window(&mut cmd);
-    cmd.spawn().expect("启动 nfrp-client")
+    cmd.spawn().expect("启动 frpx-client")
 }
 
 fn spawn_client_captured(config: &Path) -> Child {
@@ -122,7 +122,7 @@ fn spawn_client_captured(config: &Path) -> Child {
     cmd.arg("-c").arg(config);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_window(&mut cmd);
-    cmd.spawn().expect("启动 nfrp-client")
+    cmd.spawn().expect("启动 frpx-client")
 }
 
 #[cfg(windows)]
@@ -245,7 +245,7 @@ fn verify_output(config: &Path) -> std::process::Output {
     cmd.args(["--allow-unsafe", "TokenSourceExec", "verify", "-c"])
         .arg(config);
     hide_window(&mut cmd);
-    cmd.output().expect("运行 nfrp-client verify")
+    cmd.output().expect("运行 frpx-client verify")
 }
 
 fn args_toml(args: &[String]) -> String {
@@ -418,7 +418,7 @@ fn exec_token_source_startup_requires_allow_unsafe_before_running_command() {
 }
 
 /// 官方 `ExecSource.Validate` 还会拒绝空的 env name 和含 `=` 的 env name。
-/// NFRP 以前只在 `execute` 时查空 name（且不查 `=`），`verify` 会给这类配置
+/// FrpX 以前只在 `execute` 时查空 name（且不查 `=`），`verify` 会给这类配置
 /// 假的绿灯；这里锁死 `auth.oidc.tokenSource` 的 `verify` 形状校验也覆盖它们。
 #[test]
 fn verify_rejects_invalid_exec_env_names_in_oidc_token_source() {

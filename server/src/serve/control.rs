@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::Result;
-use nfrp_common::{
+use frpx_common::{
     auth::oidc::PendingSubjectBinding,
     config::ServerConfig,
     frp::{
@@ -123,7 +123,7 @@ async fn send_control_msg(conn: &mut FrpConn, msg: &FrpMessage) -> Result<()> {
 }
 
 /// [`send_control_msg`] 的 NLink 扩展帧版本。
-async fn send_control_nlink(conn: &mut FrpConn, frame: &nfrp_common::nlink::Frame) -> Result<()> {
+async fn send_control_nlink(conn: &mut FrpConn, frame: &frpx_common::nlink::Frame) -> Result<()> {
     conn.send_nlink_with_timeout(frame, CONN_WRITE_TIMEOUT)
         .await
 }
@@ -212,8 +212,8 @@ fn parse_previous_proxy(
 /// v1 的消息体上限由协商决定（默认 10,240，`udp_large` 66,060）。
 fn control_message_body_limit(conn: &FrpConn) -> usize {
     match conn.version() {
-        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
-        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+        frpx_common::frp::WireVersion::V2 => frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        frpx_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
     }
 }
 
@@ -319,7 +319,7 @@ fn fit_new_proxy_resp(mut resp: NewProxyResp, limit: usize) -> NewProxyResp {
 /// 生成 summary，并把 detail 中出现的完整名替换成短名；短名逐字不变，因此
 /// 普通代理的文案与官方 / 旧版完全一致。
 fn new_proxy_error_to_client(cfg: &ServerConfig, name: &str, detail: &str) -> String {
-    let shown = nfrp_common::security::error_display_name(name);
+    let shown = frpx_common::security::error_display_name(name);
     let summary = format!("new proxy [{shown}] error");
     if shown == name {
         cfg.error_to_client(&summary, detail)
@@ -366,10 +366,10 @@ pub(super) async fn handle_control(
     login: Login,
     run_id: String,
     udp_binary: bool,
-    caps: nfrp_common::frp::msg::NfrpCaps,
-    wire_version: nfrp_common::frp::WireVersion,
+    caps: frpx_common::frp::msg::FrpxCaps,
+    wire_version: frpx_common::frp::WireVersion,
     peer: SocketAddr,
-    role: nfrp_common::security::Role,
+    role: frpx_common::security::Role,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     oidc_binding: Option<PendingSubjectBinding>,
@@ -400,10 +400,10 @@ pub(super) async fn handle_control_with_gate(
     login: Login,
     run_id: String,
     udp_binary: bool,
-    caps: nfrp_common::frp::msg::NfrpCaps,
-    wire_version: nfrp_common::frp::WireVersion,
+    caps: frpx_common::frp::msg::FrpxCaps,
+    wire_version: frpx_common::frp::WireVersion,
     peer: SocketAddr,
-    role: nfrp_common::security::Role,
+    role: frpx_common::security::Role,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     oidc_binding: Option<PendingSubjectBinding>,
@@ -416,22 +416,22 @@ pub(super) async fn handle_control_with_gate(
         login.client_id.clone()
     };
     // 线上代理名 `{user}.` 命名空间用谁：官方 OIDC 客户端只按自己配置的顶层
-    // `user` 拼全名（常见为空 ⇒ 无前缀），**不认** `LoginResp.user` 回显；NFRP
+    // `user` 拼全名（常见为空 ⇒ 无前缀），**不认** `LoginResp.user` 回显；FrpX
     // OIDC 客户端则按服务端回显的 `sub` 拼全名。服务端如果一律拿 subject 补
     // 前缀，官方 frpc 的 `StartProxy` 会在本地表里找不到 `echo`（只收到
     // `NewProxyResp.proxy_name = "subject.echo"`），表现为代理 not found、无数据。
     //
-    // 识别 NFRP 客户端看 `_nfrp`：真实 NFRP 客户端恒带 `work_conn_cred` 能力，
+    // 识别 FrpX 客户端看 `_frpx`：真实 FrpX 客户端恒带 `work_conn_cred` 能力，
     // 官方 frpc 从不发这个未知字段。官方 OIDC 客户端用空 `wire_user` 表示
     // “原样接受客户端发来的线上名”（官方 frpc 已按自己的 user 拼好）。
     let wire_user =
-        if sec.auth_method() == nfrp_common::security::AuthMethod::Oidc && login.nfrp.is_none() {
+        if sec.auth_method() == frpx_common::security::AuthMethod::Oidc && login.frpx.is_none() {
             String::new()
         } else {
             login.user.clone()
         };
     info!(
-        client_id = %nfrp_common::util::LogSafe(&client_id), %run_id, os = %login.os, arch = %login.arch,
+        client_id = %frpx_common::util::LogSafe(&client_id), %run_id, os = %login.os, arch = %login.arch,
         wire = %wire_version, "客户端登录成功"
     );
 
@@ -508,8 +508,8 @@ pub(super) async fn handle_control_with_gate(
     // 同一会话的新持有者（不必等 `insert` 返回后的那次写入）。
     if let Some(st) = &nlink_state {
         fresh_client.set_nlink(st.clone());
-        if st.caps.contains(nfrp_common::nlink::CAP_BATCH_WORK) {
-            fresh_client.set_nlink_batch(nfrp_common::nlink::effective_batch_work_conn(
+        if st.caps.contains(frpx_common::nlink::CAP_BATCH_WORK) {
+            fresh_client.set_nlink_batch(frpx_common::nlink::effective_batch_work_conn(
                 rt.cfg.batch_work_conn,
                 st.batch_work_conn,
             ));
@@ -533,7 +533,7 @@ pub(super) async fn handle_control_with_gate(
     let mut resume_token_generation: Option<u64> = None;
     // 若因为 session id 冲突而换发了新的 connection id，这里记下旧 id，
     // 待回收同身份旧暂停会话后清掉它可能残留的待用令牌。
-    let mut rerolled_session_from: Option<nfrp_common::nlink::ConnectionId> = None;
+    let mut rerolled_session_from: Option<frpx_common::nlink::ConnectionId> = None;
     // Round 24 F1：是否允许旧客户端回传的陈旧令牌走旧式回退，以及是否要
     // 给它补发一张新令牌。
     //
@@ -547,7 +547,7 @@ pub(super) async fn handle_control_with_gate(
         .as_ref()
         .is_some_and(resume_token_required_by_peer);
     let legacy_token_heal = nlink_state.as_ref().is_some_and(|st| {
-        st.caps.contains(nfrp_common::nlink::CAP_RESUME)
+        st.caps.contains(frpx_common::nlink::CAP_RESUME)
             && !resume_token_required_by_peer(st)
             && st.resume_token.is_some()
     });
@@ -559,7 +559,7 @@ pub(super) async fn handle_control_with_gate(
             session = %st.session,
             "NLink v1 协商成功"
         );
-        if st.caps.contains(nfrp_common::nlink::CAP_RESUME) && st.resume {
+        if st.caps.contains(frpx_common::nlink::CAP_RESUME) && st.resume {
             let mut restored: Vec<String> = Vec::new();
 
             // 客户端在 preamble TLV 里出示的一次性令牌（0.7.1 及更早没有这个）。
@@ -597,7 +597,7 @@ pub(super) async fn handle_control_with_gate(
                     .map_err(|e| {
                         warn!(
                             session = %st.session,
-                            client_id = %nfrp_common::util::LogSafe(&client_id),
+                            client_id = %frpx_common::util::LogSafe(&client_id),
                             "续传令牌校验失败：{e:#}"
                         );
                         e
@@ -611,7 +611,7 @@ pub(super) async fn handle_control_with_gate(
                     // 省略能力位 / 带任意旧令牌都不能把新式会话降级。
                     warn!(
                         session = %st.session,
-                        client_id = %nfrp_common::util::LogSafe(&client_id),
+                        client_id = %frpx_common::util::LogSafe(&client_id),
                         "旧客户端回传的续传令牌已无待用条目（服务端升级 / 重启后失效），忽略陈旧令牌并按旧式会话标识校验"
                     );
                     true
@@ -619,7 +619,7 @@ pub(super) async fn handle_control_with_gate(
                 None if token_required => {
                     warn!(
                         session = %st.session,
-                        client_id = %nfrp_common::util::LogSafe(&client_id),
+                        client_id = %frpx_common::util::LogSafe(&client_id),
                         token_cap = peer_token_cap,
                         pending_token,
                         "续传请求缺少一次性令牌，拒绝续传（不能省略令牌降级为旧式会话标识校验）"
@@ -631,7 +631,7 @@ pub(super) async fn handle_control_with_gate(
                     // 签发过令牌）。保留旧式会话标识校验，明确记一条 warn。
                     warn!(
                         session = %st.session,
-                        client_id = %nfrp_common::util::LogSafe(&client_id),
+                        client_id = %frpx_common::util::LogSafe(&client_id),
                         "续传请求没有携带一次性令牌（旧客户端未协商 resume-token 且无待用令牌），按旧式会话标识校验"
                     );
                     true
@@ -658,7 +658,7 @@ pub(super) async fn handle_control_with_gate(
                         sess.client
                             .rebind_control(&run_id, req_tx.clone(), peer.ip());
                         // 续传也可能来自升级/换配置后的客户端：线上名前缀口径以
-                        // 本次登录为准（NFRP 客户端仍为 subject；官方为原样接受）。
+                        // 本次登录为准（FrpX 客户端仍为 subject；官方为原样接受）。
                         sess.client.set_wire_user(wire_user.clone());
                         registry.reattach(sess.client.clone());
                         // 已经挂回在线表：**立刻**装好 ClientGuard。
@@ -707,15 +707,15 @@ pub(super) async fn handle_control_with_gate(
                 }
             }
             let mut resp =
-                nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp).with(
-                    nfrp_common::nlink::frame::TAG_OK,
+                frpx_common::nlink::Frame::new(frpx_common::nlink::FrameKind::ResumeResp).with(
+                    frpx_common::nlink::frame::TAG_OK,
                     vec![u8::from(resumed_session.is_some())],
                 );
             if reissue_resume_token || rerolled_session_from.is_some() {
                 // 告知客户端服务端实际绑定的 session id。未换发时与 preamble
                 // 一致（幂等）；换发后客户端必须用新 id 做下一次续传。
                 resp = resp.with(
-                    nfrp_common::nlink::frame::TAG_SESSION,
+                    frpx_common::nlink::frame::TAG_SESSION,
                     st.session.as_bytes().to_vec(),
                 );
             }
@@ -757,7 +757,7 @@ pub(super) async fn handle_control_with_gate(
                     resume_token_last_issued = Some(tok.clone());
                     resume_token_generation = Some(generation);
                     resp = resp.with(
-                        nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+                        frpx_common::nlink::frame::TAG_RESUME_TOKEN,
                         tok.into_bytes(),
                     );
                 }
@@ -770,11 +770,11 @@ pub(super) async fn handle_control_with_gate(
                 // 因此按**整帧预算**裁到代理名边界以内；完整名单仍由客户端
                 // 随后的 ResumeCommit 对账。
                 let used = resp.encode().len();
-                let budget = nfrp_common::nlink::frame::MAX_FRAME.saturating_sub(
+                let budget = frpx_common::nlink::frame::MAX_FRAME.saturating_sub(
                     used + 6, // TAG_DETAIL 的 TLV 头（tag 2 + len 4）
                 );
                 resp = resp.with(
-                    nfrp_common::nlink::frame::TAG_DETAIL,
+                    frpx_common::nlink::frame::TAG_DETAIL,
                     bounded_resume_detail(&restored, budget),
                 );
             }
@@ -789,15 +789,15 @@ pub(super) async fn handle_control_with_gate(
         // 零信任身份：每会话一张短时令牌，工作连接必须出示。
         //
         // 必须在续传判定之后：令牌绑定的是**新** run_id，先发会把旧 id 签进去。
-        if st.caps.contains(nfrp_common::nlink::CAP_IDENTITY) {
+        if st.caps.contains(frpx_common::nlink::CAP_IDENTITY) {
             let token = rt.identity.issue(
                 &run_id,
                 &login.user,
                 rt.identity_ttl(),
                 std::time::SystemTime::now(),
             );
-            let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::Identity)
-                .with(nfrp_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
+            let frame = frpx_common::nlink::Frame::new(frpx_common::nlink::FrameKind::Identity)
+                .with(frpx_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
             tracing::debug!(run_id = %run_id, "下发 NLink 身份令牌");
             send_control_nlink(&mut conn, &frame).await?;
         }
@@ -819,11 +819,11 @@ pub(super) async fn handle_control_with_gate(
             }
             if reissue_resume_token || rerolled_session_from.is_some() {
                 let mut frame =
-                    nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
+                    frpx_common::nlink::Frame::new(frpx_common::nlink::FrameKind::ResumeResp)
                         // ok=0：这不是"续传成功"，只是一张预授令牌
-                        .with(nfrp_common::nlink::frame::TAG_OK, vec![0u8])
+                        .with(frpx_common::nlink::frame::TAG_OK, vec![0u8])
                         .with(
-                            nfrp_common::nlink::frame::TAG_SESSION,
+                            frpx_common::nlink::frame::TAG_SESSION,
                             st.session.as_bytes().to_vec(),
                         );
                 if reissue_resume_token {
@@ -838,7 +838,7 @@ pub(super) async fn handle_control_with_gate(
                         resume_token_last_issued = Some(tok.clone());
                         resume_token_generation = Some(generation);
                         frame = frame.with(
-                            nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+                            frpx_common::nlink::frame::TAG_RESUME_TOKEN,
                             tok.into_bytes(),
                         );
                     }
@@ -878,7 +878,7 @@ pub(super) async fn handle_control_with_gate(
             );
             if reclaimed > 0 {
                 info!(
-                    client_id = %nfrp_common::util::LogSafe(&client_id),
+                    client_id = %frpx_common::util::LogSafe(&client_id),
                     reclaimed,
                     "全新登录回收了同身份的暂停会话（重启 / 续传失败），已释放其端口与域名"
                 );
@@ -898,7 +898,7 @@ pub(super) async fn handle_control_with_gate(
                 None => {
                     registry.metrics().clients_rejected.inc();
                     warn!(
-                        client_id = %nfrp_common::util::LogSafe(&client_id),
+                        client_id = %frpx_common::util::LogSafe(&client_id),
                         "客户端数量已达上限 {}，拒绝本次登录", limits.max_clients
                     );
                     // 登录前回复：写与优雅关闭都套总时限，慢读对端不能卡住
@@ -944,8 +944,8 @@ pub(super) async fn handle_control_with_gate(
     if let Some(st) = &nlink_state {
         client.set_nlink(st.clone());
         // 批量工作连接：只有客户端也协商了才生效。
-        if st.caps.contains(nfrp_common::nlink::CAP_BATCH_WORK) {
-            client.set_nlink_batch(nfrp_common::nlink::effective_batch_work_conn(
+        if st.caps.contains(frpx_common::nlink::CAP_BATCH_WORK) {
+            client.set_nlink_batch(frpx_common::nlink::effective_batch_work_conn(
                 rt.cfg.batch_work_conn,
                 st.batch_work_conn,
             ));
@@ -990,7 +990,7 @@ pub(super) async fn handle_control_with_gate(
     let resume_session = nlink_state.as_ref().map(|st| st.session);
     // 续传对账名单的分片组装器。名单可能超过单帧上限被拆成多帧，
     // 收齐一片才算一轮结算。只有续传会话才会用到，其它会话保持 idle。
-    let mut commit_asm = nfrp_common::nlink::frame::CommitAssembler::new();
+    let mut commit_asm = frpx_common::nlink::frame::CommitAssembler::new();
     // 已下发、还在等回执的管理命令：key 是命令 id
     let mut pending_cmds: std::collections::HashMap<String, PendingServerCmd> =
         std::collections::HashMap::new();
@@ -1031,7 +1031,7 @@ pub(super) async fn handle_control_with_gate(
     let loop_result: Result<()> = loop {
         if client.is_replaced() {
             info!(
-                client_id = %nfrp_common::util::LogSafe(&client_id),
+                client_id = %frpx_common::util::LogSafe(&client_id),
                 "控制连接已被同一 run_id 的新连接替换，旧会话退出"
             );
             break Ok(());
@@ -1039,7 +1039,7 @@ pub(super) async fn handle_control_with_gate(
         tokio::select! {
             _ = client.replaced() => {
                 info!(
-                    client_id = %nfrp_common::util::LogSafe(&client_id),
+                    client_id = %frpx_common::util::LogSafe(&client_id),
                     "控制连接已被同一 run_id 的新连接替换，旧会话退出"
                 );
                 break Ok(());
@@ -1048,10 +1048,10 @@ pub(super) async fn handle_control_with_gate(
                 // NLink 扩展帧与普通消息走同一个 select：扩展帧**立刻**被处理，
                 // 不会因为"等下一条普通消息"而延迟（敲门 / 探测都是时序敏感的）。
                 let msg = match event {
-                    Ok(nfrp_common::frp::conn::ConnEvent::Msg(m)) => *m,
-                    Ok(nfrp_common::frp::conn::ConnEvent::Closed) => break Ok(()),
-                    Ok(nfrp_common::frp::conn::ConnEvent::NLink(f)) => {
-                        if f.kind == nfrp_common::nlink::FrameKind::ResumeCommit
+                    Ok(frpx_common::frp::conn::ConnEvent::Msg(m)) => *m,
+                    Ok(frpx_common::frp::conn::ConnEvent::Closed) => break Ok(()),
+                    Ok(frpx_common::frp::conn::ConnEvent::NLink(f)) => {
+                        if f.kind == frpx_common::nlink::FrameKind::ResumeCommit
                             && client.is_resumed_session()
                         {
                             // 续传后客户端把"最终还在的代理"报上来；没报的一律回收，
@@ -1072,12 +1072,12 @@ pub(super) async fn handle_control_with_gate(
                             // 能力位，遇到特殊名字仍会直接发 v2，不能因未协商就拒收。
                             // 旧服务端没有 v2 解码器，由发送端负责回退 legacy / 跳过。
                             let encoding =
-                                nfrp_common::nlink::frame::CommitEncoding::detect(&f.tlvs);
-                            if encoding == nfrp_common::nlink::frame::CommitEncoding::V2
-                                && !client.nlink_has(nfrp_common::nlink::CAP_RESUME_COMMIT_V2)
+                                frpx_common::nlink::frame::CommitEncoding::detect(&f.tlvs);
+                            if encoding == frpx_common::nlink::frame::CommitEncoding::V2
+                                && !client.nlink_has(frpx_common::nlink::CAP_RESUME_COMMIT_V2)
                             {
                                 debug!(
-                                    client_id = %nfrp_common::util::LogSafe(&client_id),
+                                    client_id = %frpx_common::util::LogSafe(&client_id),
                                     "收到未协商 v2 能力位的历史客户端 ResumeCommit（0.7.11 兼容），仍按 v2 解码"
                                 );
                             }
@@ -1091,7 +1091,7 @@ pub(super) async fn handle_control_with_gate(
                                     Err(e) => {
                                         // 畸形分片不能让整条会话崩掉，记 warn 后继续
                                         warn!(
-                                            client_id = %nfrp_common::util::LogSafe(&client_id),
+                                            client_id = %frpx_common::util::LogSafe(&client_id),
                                             "ResumeCommit 分片被拒：{e:#}"
                                         );
                                         continue;
@@ -1099,13 +1099,13 @@ pub(super) async fn handle_control_with_gate(
                                 }
                             } else {
                                 // 没带分片标记 = 单帧（0.7.1 的格式），直接结算
-                                match nfrp_common::nlink::frame::decode_commit_names(
+                                match frpx_common::nlink::frame::decode_commit_names(
                                     encoding, part,
                                 ) {
                                     Ok(names) => Some(names),
                                     Err(e) => {
                                         warn!(
-                                            client_id = %nfrp_common::util::LogSafe(&client_id),
+                                            client_id = %frpx_common::util::LogSafe(&client_id),
                                             "ResumeCommit 名单无法解析：{e:#}"
                                         );
                                         continue;
@@ -1694,7 +1694,7 @@ pub(super) async fn handle_control_with_gate(
                         let add = if cmd.op == msg::CMD_ADD_PROXY {
                             let parsed = match cmd.proxy.as_ref() {
                                 Some(v) => serde_json::from_value::<
-                                    nfrp_common::config::ProxyConfig,
+                                    frpx_common::config::ProxyConfig,
                                 >(v.clone())
                                 .map_err(|e| format!("面板新增命令的代理配置无法解析：{e}")),
                                 None => Err("面板新增命令缺少代理配置".to_string()),
@@ -1817,7 +1817,7 @@ pub(super) async fn handle_control_with_gate(
                 // 否则这条控制连接会一直活到心跳超时，
                 // 期间还能继续建立工作连接 —— "踢了但没完全踢"。
                 if client.is_stopped() {
-                    warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "客户端已被面板踢出，断开控制连接");
+                    warn!(client_id = %frpx_common::util::LogSafe(&client_id), "客户端已被面板踢出，断开控制连接");
                     break Ok(());
                 }
             }
@@ -1829,7 +1829,7 @@ pub(super) async fn handle_control_with_gate(
                 if cfg.heartbeat_timeout > 0
                     && last_ping.elapsed() > Duration::from_secs(cfg.heartbeat_timeout as u64)
                 {
-                    warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "心跳超时 {}s，断开控制连接", cfg.heartbeat_timeout);
+                    warn!(client_id = %frpx_common::util::LogSafe(&client_id), "心跳超时 {}s，断开控制连接", cfg.heartbeat_timeout);
                     break Ok(());
                 }
             }
@@ -1856,7 +1856,7 @@ pub(super) async fn handle_control_with_gate(
 
     if let Some(st) = &nlink_state {
         if allow_resume
-            && st.caps.contains(nfrp_common::nlink::CAP_RESUME)
+            && st.caps.contains(frpx_common::nlink::CAP_RESUME)
             && st.resume
             && !client.is_stopped()
         {
@@ -1880,7 +1880,7 @@ pub(super) async fn handle_control_with_gate(
                 if registry.suspend(st.session, entry) {
                     rt.resume.put(
                         st.session,
-                        nfrp_common::nlink::ResumeEntry {
+                        frpx_common::nlink::ResumeEntry {
                             run_id: run_id.clone(),
                             user: client.user.clone(),
                             trace: st.trace,
@@ -1937,7 +1937,7 @@ async fn refresh_identity_if_due(
     run_id: &str,
     issued_at: &mut tokio::time::Instant,
 ) -> Result<()> {
-    if !client.nlink_has(nfrp_common::nlink::CAP_IDENTITY) {
+    if !client.nlink_has(frpx_common::nlink::CAP_IDENTITY) {
         return Ok(());
     }
     let rt = registry.nlink();
@@ -1949,8 +1949,8 @@ async fn refresh_identity_if_due(
     let token = rt
         .identity
         .issue(run_id, &client.user, ttl, std::time::SystemTime::now());
-    let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::Identity)
-        .with(nfrp_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
+    let frame = frpx_common::nlink::Frame::new(frpx_common::nlink::FrameKind::Identity)
+        .with(frpx_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
     debug!(run_id, "NLink 身份令牌临近过期，已重签下发");
     send_control_nlink(conn, &frame).await?;
     *issued_at = now;
@@ -1978,7 +1978,7 @@ fn resume_token_refresh_due(
 /// 会话 —— 不会签出更晚一代，也不会按旧代次把刚签发的新令牌删掉。
 fn issue_owned_resume_token(
     registry: &Registry,
-    session: nfrp_common::nlink::ConnectionId,
+    session: frpx_common::nlink::ConnectionId,
     user: &str,
     client_id: &str,
     ttl_secs: u64,
@@ -1996,9 +1996,9 @@ fn issue_owned_resume_token(
 ///
 /// 该位是 `resume` 的子能力（启用 `resume` 时自动声明），所以要求两个位
 /// 同时在交集里；只声明 `resume-token` 而没有 `resume` 的连接不参与续传。
-fn resume_token_required_by_peer(st: &nfrp_common::frp::conn::NLinkState) -> bool {
-    st.caps.contains(nfrp_common::nlink::CAP_RESUME)
-        && st.caps.contains(nfrp_common::nlink::CAP_RESUME_TOKEN)
+fn resume_token_required_by_peer(st: &frpx_common::frp::conn::NLinkState) -> bool {
+    st.caps.contains(frpx_common::nlink::CAP_RESUME)
+        && st.caps.contains(frpx_common::nlink::CAP_RESUME_TOKEN)
 }
 
 /// 全新会话（续传未命中 / 首连）若带来的 `session` 已被别的持有者占用，就
@@ -2016,14 +2016,14 @@ fn resume_token_required_by_peer(st: &nfrp_common::frp::conn::NLinkState) -> boo
 fn reroll_conflicting_resume_session(
     registry: &Registry,
     conn: &mut FrpConn,
-    st: &mut nfrp_common::frp::conn::NLinkState,
+    st: &mut frpx_common::frp::conn::NLinkState,
     fresh_client: &Arc<ClientState>,
-) -> Option<nfrp_common::nlink::ConnectionId> {
+) -> Option<frpx_common::nlink::ConnectionId> {
     if !registry.resume_session_occupied(st.session, fresh_client) {
         return None;
     }
     let old_session = st.session;
-    st.session = nfrp_common::nlink::ConnectionId::random();
+    st.session = frpx_common::nlink::ConnectionId::random();
     // 客户端带来的令牌绑定的是旧 session：本次校验已消费 / 已失效。
     st.resume_token = None;
     conn.enable_nlink(st.clone());
@@ -2031,7 +2031,7 @@ fn reroll_conflicting_resume_session(
     info!(
         old_session = %old_session,
         new_session = %st.session,
-        client_id = %nfrp_common::util::LogSafe(&fresh_client.client_id),
+        client_id = %frpx_common::util::LogSafe(&fresh_client.client_id),
         "续传未命中且 session id 已被占用：换发随机 session id，避免替他人会话签发续传令牌"
     );
     Some(old_session)
@@ -2072,7 +2072,7 @@ async fn refresh_resume_token_if_due(
     conn: &mut FrpConn,
     client: &Arc<ClientState>,
     registry: &Arc<Registry>,
-    session: Option<nfrp_common::nlink::ConnectionId>,
+    session: Option<frpx_common::nlink::ConnectionId>,
     user: &str,
     client_id: &str,
     issued_at: &mut tokio::time::Instant,
@@ -2086,8 +2086,8 @@ async fn refresh_resume_token_if_due(
     // （`resume_token_generation` 非 0）；这类客户端也认识 `TAG_RESUME_TOKEN`，
     // 必须同样滚动补发，否则会话活得比令牌 TTL 久之后又会拿着一张过期令牌
     // 续传失败。从未拿到过令牌的旧客户端（generation 为 0）仍不签发。
-    if !client.nlink_has(nfrp_common::nlink::CAP_RESUME)
-        || (!client.nlink_has(nfrp_common::nlink::CAP_RESUME_TOKEN)
+    if !client.nlink_has(frpx_common::nlink::CAP_RESUME)
+        || (!client.nlink_has(frpx_common::nlink::CAP_RESUME_TOKEN)
             && client.resume_token_generation().is_none())
     {
         return Ok(());
@@ -2123,11 +2123,11 @@ async fn refresh_resume_token_if_due(
     // 归属登记与代次已由 helper 在签发时写入：即便下面的 `send_nlink` 失败，
     // 这一代（新令牌为当前、旧令牌降级为宽限）就是当前登记项；会话随后回收
     // 时按这一代清理。
-    let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
+    let frame = frpx_common::nlink::Frame::new(frpx_common::nlink::FrameKind::ResumeResp)
         // ok=0：这不是"续传成功"，只是一张滚动重签的续传票
-        .with(nfrp_common::nlink::frame::TAG_OK, vec![0u8])
+        .with(frpx_common::nlink::frame::TAG_OK, vec![0u8])
         .with(
-            nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+            frpx_common::nlink::frame::TAG_RESUME_TOKEN,
             tok.clone().into_bytes(),
         );
     debug!(
@@ -2223,10 +2223,10 @@ async fn run_new_proxy_plugins(
         return Ok(NewProxyPluginResult::Allowed(Box::new(m)));
     }
     let plugins = registry.plugins();
-    let user = nfrp_common::plugin::user_info(login, run_id);
-    let content = nfrp_common::plugin::content_with_user(&m, user)?;
+    let user = frpx_common::plugin::user_info(login, run_id);
+    let content = frpx_common::plugin::content_with_user(&m, user)?;
     let v = match plugins
-        .handle_mutable(nfrp_common::plugin::OP_NEW_PROXY, content)
+        .handle_mutable(frpx_common::plugin::OP_NEW_PROXY, content)
         .await
     {
         Ok(v) => v,
@@ -2237,7 +2237,7 @@ async fn run_new_proxy_plugins(
         Err(e) => {
             let reason = format!(
                 "send {} request to plugin error: 插件返回的 NewProxy 内容无法解析：{e}",
-                nfrp_common::plugin::OP_NEW_PROXY
+                frpx_common::plugin::OP_NEW_PROXY
             );
             return Ok(NewProxyPluginResult::Rejected(reason));
         }
@@ -2262,7 +2262,7 @@ async fn authorize_restored_wire(
     client: &Arc<ClientState>,
     run_id: &str,
     login: &Login,
-    role: &nfrp_common::security::Role,
+    role: &frpx_common::security::Role,
     sec: &Arc<crate::guard::SecurityContext>,
     expected_name: &str,
     wire: NewProxy,
@@ -2317,7 +2317,7 @@ async fn restore_admin_previous(
     previous: Option<&NewProxy>,
     previous_from_snapshot: bool,
     reason: &str,
-    role: &nfrp_common::security::Role,
+    role: &frpx_common::security::Role,
     sec: &Arc<crate::guard::SecurityContext>,
     login: &Login,
 ) -> Result<NewProxy, String> {
@@ -2421,7 +2421,7 @@ pub(crate) async fn finish_admin_add(
     wire: &NewProxy,
     previous_wire: Option<&NewProxy>,
     previous_from_snapshot: bool,
-    role: &nfrp_common::security::Role,
+    role: &frpx_common::security::Role,
     sec: &Arc<crate::guard::SecurityContext>,
     login: &Login,
 ) -> Result<(String, NewProxy), AdminAddFailure> {
@@ -2641,9 +2641,9 @@ async fn sweep_abandoned_pending_cmds(
 #[allow(clippy::too_many_arguments)]
 async fn handle_new_proxy(
     conn: &mut FrpConn,
-    mut m: nfrp_common::frp::msg::NewProxy,
+    mut m: frpx_common::frp::msg::NewProxy,
     client: &Arc<ClientState>,
-    role: &nfrp_common::security::Role,
+    role: &frpx_common::security::Role,
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     run_id: &str,
@@ -2677,10 +2677,10 @@ async fn handle_new_proxy(
     // **前缀身份用 `client.wire_user()`，不是 `client.user`**：OIDC 下
     //   `client.user` 是验签后的 `sub`，但官方 frpc 只按自己配置的顶层 user
     //   拼线上名（`user=""` 时就是 `echo`），且不认 `LoginResp.user` 这个
-    //   NFRP 扩展回显。若硬拿 sub 补前缀，官方客户端收到的
+    //   FrpX 扩展回显。若硬拿 sub 补前缀，官方客户端收到的
     //   `NewProxyResp.proxy_name` 是 `subject.echo`，它会在本地
     //   `StartProxy("subject.echo")` 找不到 `echo`（Round 28 NS+OC 回归）。
-    //   官方客户端（无 `_nfrp`）的 `wire_user` 是空串 ⇒ 原样接受它发来的名字。
+    //   官方客户端（无 `_frpx`）的 `wire_user` 是空串 ⇒ 原样接受它发来的名字。
     m.proxy_name = util::canonical_wire_name(&client.wire_user(), &m.proxy_name);
     // ---- 官方 `[[httpPlugins]]`：NewProxy ----
     //
@@ -2898,7 +2898,7 @@ async fn handle_new_proxy(
 #[allow(clippy::too_many_arguments)]
 async fn handle_ping(
     conn: &mut FrpConn,
-    mut p: nfrp_common::frp::msg::Ping,
+    mut p: frpx_common::frp::msg::Ping,
     client: &Arc<ClientState>,
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
@@ -2912,16 +2912,16 @@ async fn handle_ping(
     // （管理端强制下线）或改写心跳内容。
     if !registry.plugins().is_empty() {
         let plugins = registry.plugins();
-        let user = nfrp_common::plugin::user_info(login, run_id);
-        let content = nfrp_common::plugin::content_with_user(&p, user)?;
+        let user = frpx_common::plugin::user_info(login, run_id);
+        let content = frpx_common::plugin::content_with_user(&p, user)?;
         let parsed = match plugins
-            .handle_mutable(nfrp_common::plugin::OP_PING, content)
+            .handle_mutable(frpx_common::plugin::OP_PING, content)
             .await
         {
-            Ok(v) => serde_json::from_value::<nfrp_common::frp::msg::Ping>(v).map_err(|e| {
+            Ok(v) => serde_json::from_value::<frpx_common::frp::msg::Ping>(v).map_err(|e| {
                 format!(
                     "send {} request to plugin error: 插件返回的 Ping 内容无法解析：{e}",
-                    nfrp_common::plugin::OP_PING
+                    frpx_common::plugin::OP_PING
                 )
             }),
             Err(e) => Err(e.to_string()),
@@ -2980,7 +2980,7 @@ async fn handle_ping(
 /// 与内联分支逐行等价（含 `proxies_active` 只在确实摘掉后才递减）。
 async fn handle_close(
     client: &Arc<ClientState>,
-    m: nfrp_common::frp::msg::CloseProxy,
+    m: frpx_common::frp::msg::CloseProxy,
     registry: &Arc<Registry>,
     run_id: &str,
     login: &Login,
@@ -3054,10 +3054,10 @@ async fn handle_close(
     // 插件失败/拒绝只记日志，不影响本地清理（官方同语义）。
     if !registry.plugins().is_empty() {
         let plugins = registry.plugins();
-        let user = nfrp_common::plugin::user_info(login, run_id);
-        let content = nfrp_common::plugin::content_with_user(&m, user)?;
+        let user = frpx_common::plugin::user_info(login, run_id);
+        let content = frpx_common::plugin::content_with_user(&m, user)?;
         plugins
-            .notify(nfrp_common::plugin::OP_CLOSE_PROXY, content)
+            .notify(frpx_common::plugin::OP_CLOSE_PROXY, content)
             .await;
     }
     Ok(())
@@ -3068,8 +3068,8 @@ async fn handle_req_work_conn(conn: &mut FrpConn, client: &Arc<ClientState>) -> 
     // NLink 批量：并发用户 >1 且协商了能力时，一条帧换 N 条连接。
     // 条件不满足就退回原来的一字节 `ReqWorkConn`。
     if let Some(n) = client.take_batch_request() {
-        let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::BatchReq).with(
-            nfrp_common::nlink::frame::TAG_COUNT,
+        let frame = frpx_common::nlink::Frame::new(frpx_common::nlink::FrameKind::BatchReq).with(
+            frpx_common::nlink::frame::TAG_COUNT,
             n.to_be_bytes().to_vec(),
         );
         debug!(count = n, "用一条 BatchReq 向客户端要工作连接");
@@ -3132,7 +3132,7 @@ pub(super) fn bounded_resume_detail(names: &[String], budget: usize) -> Vec<u8> 
 /// 现在改用「排序后的结构 + `serde_json`」：JSON 字符串自带引号 / 转义，
 /// map 与 list 有明确的容器边界，不同字段再也不会拼出同一个串。字段集合
 /// 与旧实现一一对应（只是编码方式变了，判据语义不变）。
-pub(crate) fn proxy_signature(m: &nfrp_common::frp::msg::NewProxy) -> String {
+pub(crate) fn proxy_signature(m: &frpx_common::frp::msg::NewProxy) -> String {
     use std::collections::BTreeMap;
 
     #[derive(serde::Serialize)]
@@ -3213,7 +3213,7 @@ mod tests {
         pool::{ClientState, CtrlCmd},
         vhost::{VhostKind, VhostTable},
     };
-    use nfrp_common::{
+    use frpx_common::{
         frp::{
             conn::{ConnEvent, FrpConn, NLinkState},
             msg::{self, CloseProxy, FrpMessage, Login, NewProxy, NewProxyResp, ServerCmdResp},
@@ -3241,7 +3241,7 @@ mod tests {
     fn test_cfg(vhost_http_port: Option<u16>) -> Arc<ServerConfig> {
         Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            nlink: nfrp_common::nlink::ServerNLinkConfig {
+            nlink: frpx_common::nlink::ServerNLinkConfig {
                 enable: true,
                 features: vec!["resume".into()],
                 resume_ttl: 60,
@@ -3447,15 +3447,15 @@ mod tests {
         }
 
         /// 发一条 `Ping` 并读回 `Pong`（跳过 NLink 扩展帧）。
-        async fn ping(&mut self) -> nfrp_common::frp::msg::Pong {
-            self.ping_with(nfrp_common::frp::msg::Ping::default()).await
+        async fn ping(&mut self) -> frpx_common::frp::msg::Pong {
+            self.ping_with(frpx_common::frp::msg::Ping::default()).await
         }
 
         /// 发一条指定内容的 `Ping` 并读回 `Pong`（心跳凭证 scope 回归用）。
         async fn ping_with(
             &mut self,
-            ping: nfrp_common::frp::msg::Ping,
-        ) -> nfrp_common::frp::msg::Pong {
+            ping: frpx_common::frp::msg::Ping,
+        ) -> frpx_common::frp::msg::Pong {
             self.conn
                 .send_msg(&FrpMessage::Ping(ping))
                 .await
@@ -3532,7 +3532,7 @@ mod tests {
         let frame = timeout(Duration::from_secs(5), async {
             loop {
                 match conn.recv_event().await.expect("读取控制消息") {
-                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::Identity => {
+                    ConnEvent::NLink(f) if f.kind == frpx_common::nlink::FrameKind::Identity => {
                         return f;
                     }
                     ConnEvent::NLink(_) | ConnEvent::Msg(_) => continue,
@@ -3544,7 +3544,7 @@ mod tests {
         .expect("等待 Identity 帧超时");
         frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_IDENTITY)
+            .get_str(frpx_common::nlink::frame::TAG_IDENTITY)
             .expect("Identity 帧应带令牌")
     }
 
@@ -3556,7 +3556,7 @@ mod tests {
         let frame = timeout(Duration::from_secs(8), async {
             loop {
                 match conn.recv_event().await.expect("读取控制消息") {
-                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::ResumeResp => {
+                    ConnEvent::NLink(f) if f.kind == frpx_common::nlink::FrameKind::ResumeResp => {
                         return f;
                     }
                     ConnEvent::NLink(_) | ConnEvent::Msg(_) => continue,
@@ -3568,17 +3568,17 @@ mod tests {
         .expect("等待 ResumeResp 帧超时");
         frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("ResumeResp 应带续传令牌")
             .to_string()
     }
 
     /// 从控制连接读出下一条 NLink ResumeResp（不校验 ok）。
-    async fn read_resume_resp(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
+    async fn read_resume_resp(conn: &mut FrpConn) -> frpx_common::nlink::Frame {
         timeout(Duration::from_secs(8), async {
             loop {
                 match conn.recv_event().await.expect("读取控制消息") {
-                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::ResumeResp => {
+                    ConnEvent::NLink(f) if f.kind == frpx_common::nlink::FrameKind::ResumeResp => {
                         return f;
                     }
                     ConnEvent::NLink(_) | ConnEvent::Msg(_) => continue,
@@ -3590,10 +3590,10 @@ mod tests {
         .expect("等待 ResumeResp 帧超时")
     }
 
-    fn resume_resp_ok(frame: &nfrp_common::nlink::Frame) -> bool {
+    fn resume_resp_ok(frame: &frpx_common::nlink::Frame) -> bool {
         frame
             .tlvs
-            .get(nfrp_common::nlink::frame::TAG_OK)
+            .get(frpx_common::nlink::frame::TAG_OK)
             .and_then(|v| v.first().copied())
             .map(|b| b != 0)
             .unwrap_or(false)
@@ -3758,13 +3758,13 @@ mod tests {
         assert!(
             frame
                 .tlvs
-                .get(nfrp_common::nlink::frame::TAG_DETAIL)
+                .get(frpx_common::nlink::frame::TAG_DETAIL)
                 .is_none(),
             "续传未命中时不能回传受害者代理列表"
         );
         let new_session = frame
             .tlvs
-            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .get(frpx_common::nlink::frame::TAG_SESSION)
             .expect("协商 resume-token 时 ResumeResp 应回传实际 session id");
         assert_ne!(
             new_session,
@@ -3838,7 +3838,7 @@ mod tests {
         assert!(!resume_resp_ok(&frame), "首连预授的 ok 必须为 0");
         let new_session_bytes = frame
             .tlvs
-            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .get(frpx_common::nlink::frame::TAG_SESSION)
             .expect("首连预授也应回传实际 session id")
             .to_vec();
         assert_ne!(
@@ -3848,7 +3848,7 @@ mod tests {
         );
         let attacker_token = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("攻击者的新会话应拿到自己的令牌");
         let new_session = ConnectionId::from_bytes(
             new_session_bytes
@@ -4406,7 +4406,7 @@ mod tests {
     async fn auto_port_restart_with_single_allowed_port_reclaims_suspended_owner() {
         let port = free_tcp_port();
         let mut raw = (*test_cfg(None)).clone();
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(&port.to_string()).unwrap();
+        raw.allow_ports = frpx_common::config::parse_port_ranges(&port.to_string()).unwrap();
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
 
@@ -4640,7 +4640,7 @@ mod tests {
         let registry = test_registry(&cfg);
         let (client, _tx) = plain_client(&registry, "alice", "cid-id-refresh", "run-id-refresh");
         let mut st = NLinkState::new(
-            Caps(CAP_RESUME | CAP_RESUME_TOKEN | nfrp_common::nlink::CAP_IDENTITY),
+            Caps(CAP_RESUME | CAP_RESUME_TOKEN | frpx_common::nlink::CAP_IDENTITY),
             ConnectionId::random(),
             TraceId::random(),
         );
@@ -4719,10 +4719,10 @@ mod tests {
             ConnEvent::NLink(f) => f,
             _ => panic!("期望 NLink Identity 刷新帧"),
         };
-        assert_eq!(frame.kind, nfrp_common::nlink::FrameKind::Identity);
+        assert_eq!(frame.kind, frpx_common::nlink::FrameKind::Identity);
         let token = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_IDENTITY)
+            .get_str(frpx_common::nlink::frame::TAG_IDENTITY)
             .expect("Identity 帧应携带刷新后的令牌");
         assert!(
             rt.identity
@@ -4787,7 +4787,7 @@ mod tests {
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let mut st = nlink_state(ConnectionId::random(), true, None);
-        st.caps = Caps(CAP_RESUME | CAP_RESUME_TOKEN | nfrp_common::nlink::CAP_IDENTITY);
+        st.caps = Caps(CAP_RESUME | CAP_RESUME_TOKEN | frpx_common::nlink::CAP_IDENTITY);
 
         let mut sess =
             spawn_session(&cfg, &registry, "run-id-live", "alice", "cid-id-live", st).await;
@@ -4931,7 +4931,7 @@ mod tests {
         let old_client = wait_registered(&registry, run_id).await;
 
         let Session { task, mut conn } = old;
-        conn.send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping::default()))
+        conn.send_msg(&FrpMessage::Ping(frpx_common::frp::msg::Ping::default()))
             .await
             .expect("发送 Ping");
         // 把客户端侧整条连接丢掉：服务端读完 Ping 后回 Pong 时写端已关闭。
@@ -4974,7 +4974,7 @@ mod tests {
         let run_id = "run-ttl";
 
         let mut st = nlink_state(session, true, None);
-        st.caps = Caps(CAP_RESUME | CAP_RESUME_TOKEN | nfrp_common::nlink::CAP_IDENTITY);
+        st.caps = Caps(CAP_RESUME | CAP_RESUME_TOKEN | frpx_common::nlink::CAP_IDENTITY);
         let mut sess = spawn_session(&cfg, &registry, run_id, "alice", "cid-ttl", st).await;
 
         let mut resume_token: Option<String> = None;
@@ -4982,14 +4982,14 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             while resume_token.is_none() || identity_token.is_none() {
                 match sess.conn.recv_event().await.expect("读取控制帧") {
-                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::ResumeResp => {
-                        if let Some(t) = f.tlvs.get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+                    ConnEvent::NLink(f) if f.kind == frpx_common::nlink::FrameKind::ResumeResp => {
+                        if let Some(t) = f.tlvs.get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
                         {
                             resume_token = Some(t.to_string());
                         }
                     }
-                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::Identity => {
-                        if let Some(t) = f.tlvs.get_str(nfrp_common::nlink::frame::TAG_IDENTITY) {
+                    ConnEvent::NLink(f) if f.kind == frpx_common::nlink::FrameKind::Identity => {
+                        if let Some(t) = f.tlvs.get_str(frpx_common::nlink::frame::TAG_IDENTITY) {
                             identity_token = Some(t.to_string());
                         }
                     }
@@ -5136,18 +5136,18 @@ mod tests {
             ConnEvent::NLink(f) => f,
             _ => panic!("期望 NLink ResumeResp 刷新帧"),
         };
-        assert_eq!(frame.kind, nfrp_common::nlink::FrameKind::ResumeResp);
+        assert_eq!(frame.kind, frpx_common::nlink::FrameKind::ResumeResp);
         assert_eq!(
             frame
                 .tlvs
-                .get(nfrp_common::nlink::frame::TAG_OK)
+                .get(frpx_common::nlink::frame::TAG_OK)
                 .and_then(|v| v.first().copied()),
             Some(0u8),
             "刷新帧的 ok 必须为 0（不是续传成功回执）"
         );
         let refreshed = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("ResumeResp 应携带刷新后的令牌");
         assert_ne!(refreshed, first, "刷新必须换一张新令牌");
         assert_eq!(last_issued.as_deref(), Some(refreshed.as_str()));
@@ -6106,7 +6106,7 @@ mod tests {
             login,
             run_id.to_string(),
             false,
-            nfrp_common::frp::msg::NfrpCaps {
+            frpx_common::frp::msg::FrpxCaps {
                 server_cmd: true,
                 ..Default::default()
             },
@@ -6149,7 +6149,7 @@ mod tests {
             login,
             run_id.to_string(),
             false,
-            nfrp_common::frp::msg::NfrpCaps {
+            frpx_common::frp::msg::FrpxCaps {
                 server_cmd: true,
                 ..Default::default()
             },
@@ -6191,8 +6191,8 @@ mod tests {
         }
     }
 
-    fn admin_new_proxy(port: u16) -> nfrp_common::config::ProxyConfig {
-        nfrp_common::config::ProxyConfig {
+    fn admin_new_proxy(port: u16) -> frpx_common::config::ProxyConfig {
+        frpx_common::config::ProxyConfig {
             name: "target".into(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -6345,7 +6345,7 @@ mod tests {
         let (p_old, p_new) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
         raw.allow_ports =
-            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+            frpx_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let run_id = "run-r17-rollback";
@@ -6439,7 +6439,7 @@ mod tests {
             let (p_old, p_new) = free_port_pair();
             let mut raw = (*test_cfg(None)).clone();
             // 只允许旧端口 ⇒ 新注册必失败（而且是在拆掉旧监听器之后失败）。
-            raw.allow_ports = nfrp_common::config::parse_port_ranges(&p_old.to_string())
+            raw.allow_ports = frpx_common::config::parse_port_ranges(&p_old.to_string())
                 .expect("构造 allowPorts");
             let cfg = Arc::new(raw);
             let registry = test_registry(&cfg);
@@ -6539,7 +6539,7 @@ mod tests {
         let (p_bad, p_ok) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
         raw.allow_ports =
-            nfrp_common::config::parse_port_ranges(&p_ok.to_string()).expect("构造 allowPorts");
+            frpx_common::config::parse_port_ranges(&p_ok.to_string()).expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let run_id = "run-r18-rollback-late-ack";
@@ -6624,7 +6624,7 @@ mod tests {
         let (p_bad, p_ok) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
         raw.allow_ports =
-            nfrp_common::config::parse_port_ranges(&p_ok.to_string()).expect("构造 allowPorts");
+            frpx_common::config::parse_port_ranges(&p_ok.to_string()).expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let run_id = "run-r18-admin-serialize";
@@ -6974,7 +6974,7 @@ mod tests {
             "前置：旧代理应能注册"
         );
 
-        let bad = nfrp_common::config::ProxyConfig {
+        let bad = frpx_common::config::ProxyConfig {
             name: "target".into(),
             proxy_type: "bogus".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -7137,7 +7137,7 @@ mod tests {
     async fn round19_rollback_restore_rechecks_role_port_range() {
         let (p_old, p_new) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{p_old},{p_new}"))
+        raw.allow_ports = frpx_common::config::parse_port_ranges(&format!("{p_old},{p_new}"))
             .expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
@@ -7146,7 +7146,7 @@ mod tests {
             name: "narrow-port".into(),
             users: vec!["alice".into()],
             allow_proxy_types: vec!["tcp".into()],
-            port_range: Some(nfrp_common::security::PortRange {
+            port_range: Some(frpx_common::security::PortRange {
                 lo: p_new,
                 hi: p_new,
             }),
@@ -7238,7 +7238,7 @@ mod tests {
         let c = wait_registered(&registry, run_id).await;
         // http 新增在 test_cfg(None) 下必然失败（没配 vhost_http_port），
         // 从而走到 `finish_admin_add` 的恢复分支。
-        let new_http = nfrp_common::config::ProxyConfig {
+        let new_http = frpx_common::config::ProxyConfig {
             name: "target".into(),
             proxy_type: "http".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -7305,7 +7305,7 @@ mod tests {
         };
         let mut sess = spawn_admin_session_with_role(&cfg, &registry, run_id, role).await;
         let c = wait_registered(&registry, run_id).await;
-        let new_http = nfrp_common::config::ProxyConfig {
+        let new_http = frpx_common::config::ProxyConfig {
             name: "target".into(),
             proxy_type: "http".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -7362,7 +7362,7 @@ mod tests {
     async fn round19_rollback_client_previous_fallback_and_name_fill_still_work() {
         let (p_old, p_new) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{p_old},{p_new}"))
+        raw.allow_ports = frpx_common::config::parse_port_ranges(&format!("{p_old},{p_new}"))
             .expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
@@ -7371,7 +7371,7 @@ mod tests {
             name: "wide-enough".into(),
             users: vec!["alice".into()],
             allow_proxy_types: vec!["tcp".into()],
-            port_range: Some(nfrp_common::security::PortRange {
+            port_range: Some(frpx_common::security::PortRange {
                 lo: p_old.min(p_new),
                 hi: p_old.max(p_new),
             }),
@@ -7459,17 +7459,17 @@ mod tests {
         // 新端口 p_new 不在 allowPorts ⇒ 新注册失败；p_old 允许，若插件闸
         // 被跳过就会真的绑上。
         raw.allow_ports =
-            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+            frpx_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let plugin_addr = spawn_new_proxy_reject_plugin("old proxy blocked by plugin").await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "rollback-gate".into(),
                     addr: plugin_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -7543,7 +7543,7 @@ mod tests {
             }
         };
         let mut raw = (*test_cfg(None)).clone();
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{p_old},{p_evil}"))
+        raw.allow_ports = frpx_common::config::parse_port_ranges(&format!("{p_old},{p_evil}"))
             .expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
@@ -7613,7 +7613,7 @@ mod tests {
         let (p_old, p_new) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
         raw.allow_ports =
-            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+            frpx_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let run_id = "run-r19-near-limit";
@@ -7624,7 +7624,7 @@ mod tests {
         let old = padded_new_proxy(
             "alice.target",
             p_old,
-            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+            frpx_common::frp::wire::MAX_FRAME_PAYLOAD,
         );
         let old_resp = sess.proxy(old.clone()).await;
         assert!(
@@ -7767,7 +7767,7 @@ mod tests {
             let long = format!("alice.{}", "a".repeat(60_000));
             assert!(
                 v2_new_proxy_payload_len(&long, "stcp")
-                    <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+                    <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD
             );
 
             let resp = sess
@@ -7792,7 +7792,7 @@ mod tests {
                     .encode()
                     .unwrap()
                     .len()
-                    <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+                    <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD,
                 "detailed={detailed}: NewProxyResp 必须装进 v2 帧上限"
             );
             // 回包已被客户端按 v2 上限成功解出；连接必须还能继续注册别的代理。
@@ -7951,12 +7951,12 @@ mod tests {
         let registry = test_registry(&cfg);
         let plugin_addr = spawn_new_proxy_reject_plugin("long name blocked by plugin").await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "long-name-gate".into(),
                     addr: plugin_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -7986,7 +7986,7 @@ mod tests {
                 .encode()
                 .unwrap()
                 .len()
-                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+                <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD
         );
         // 连接仍可用：再来一条（同样被插件拒绝）也应有回包而不是断链。
         let again = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
@@ -8027,7 +8027,7 @@ mod tests {
                 .encode()
                 .unwrap()
                 .len()
-                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+                <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD
         );
         let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
         assert!(ok.error.is_empty(), "失败回包后连接仍应可用：{ok:?}");
@@ -8065,7 +8065,7 @@ mod tests {
                 .encode()
                 .unwrap()
                 .len()
-                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+                <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD
         );
         assert!(c.has_proxy("alice.fill"));
         let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
@@ -8079,7 +8079,7 @@ mod tests {
     #[test]
     fn round20_fit_server_cmd_drops_duplicate_add_name_but_keeps_proxy() {
         let long = "a".repeat(32_600);
-        let proxy = nfrp_common::config::ProxyConfig {
+        let proxy = frpx_common::config::ProxyConfig {
             name: long.clone(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -8096,7 +8096,7 @@ mod tests {
             reason: "dashboard".into(),
             ..Default::default()
         };
-        let limit = nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
+        let limit = frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
         let raw = make_add();
         assert!(
             serde_json::to_vec(&raw).unwrap().len() > limit,
@@ -8135,7 +8135,7 @@ mod tests {
 
         // 只差 `reason` 这一点空间时，可以省掉仅展示用的 reason 让 add 通过。
         let near = "a".repeat(9_900);
-        let near_proxy = nfrp_common::config::ProxyConfig {
+        let near_proxy = frpx_common::config::ProxyConfig {
             name: near.clone(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -8242,7 +8242,7 @@ mod tests {
                     &cfg,
                     &registry,
                     &run_id,
-                    nfrp_common::config::ProxyConfig {
+                    frpx_common::config::ProxyConfig {
                         name,
                         proxy_type: "tcp".into(),
                         local_addr: "127.0.0.1:1".into(),
@@ -8270,7 +8270,7 @@ mod tests {
             .encode()
             .expect("编码 ServerCmd");
         assert!(
-            payload.len() <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+            payload.len() <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD,
             "32.6KB 名字的 ServerCmd 应装进 v2 65,536：{}",
             payload.len()
         );
@@ -8283,7 +8283,7 @@ mod tests {
         };
         assert!(
             serde_json::to_vec(&resp).unwrap().len()
-                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2
+                <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2
         );
         sess.conn
             .send_msg(&FrpMessage::ServerCmdResp(resp))
@@ -8338,7 +8338,7 @@ mod tests {
                     &cfg,
                     &registry,
                     &run_id,
-                    nfrp_common::config::ProxyConfig {
+                    frpx_common::config::ProxyConfig {
                         name,
                         proxy_type: "tcp".into(),
                         local_addr: "127.0.0.1:1".into(),
@@ -8415,7 +8415,7 @@ mod tests {
                     &cfg,
                     &registry,
                     &run_id,
-                    nfrp_common::config::ProxyConfig {
+                    frpx_common::config::ProxyConfig {
                         name,
                         proxy_type: "tcp".into(),
                         local_addr: "127.0.0.1:1".into(),
@@ -8457,7 +8457,7 @@ mod tests {
                     &cfg,
                     &registry,
                     &run_id,
-                    nfrp_common::config::ProxyConfig {
+                    frpx_common::config::ProxyConfig {
                         name: small,
                         proxy_type: "tcp".into(),
                         local_addr: "127.0.0.1:1".into(),
@@ -8582,12 +8582,12 @@ mod tests {
         let registry = test_registry(&cfg);
         let plugin_addr = spawn_new_proxy_reject_plugin("panel add blocked by plugin").await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "panel-add-gate".into(),
                     addr: plugin_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -8679,18 +8679,18 @@ mod tests {
         );
         let (plugin_addr, plugin_calls) = spawn_new_proxy_increment_port_plugin().await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "increment-port".into(),
                     addr: plugin_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
             .expect("构造插件管理器"),
         ));
-        let target_cfg = |port: u16| nfrp_common::config::ProxyConfig {
+        let target_cfg = |port: u16| frpx_common::config::ProxyConfig {
             name: "target".into(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -8852,7 +8852,7 @@ mod tests {
         let (allowed, forbidden) = free_consecutive_tcp_ports();
         let mut raw = (*test_cfg(None)).clone();
         // 服务端 allowPorts 两个都放行；角色 portRange 只允许 allowed。
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{allowed},{forbidden}"))
+        raw.allow_ports = frpx_common::config::parse_port_ranges(&format!("{allowed},{forbidden}"))
             .expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
@@ -8860,7 +8860,7 @@ mod tests {
             name: "only-allowed".into(),
             users: vec!["alice".into()],
             allow_proxy_types: vec!["tcp".into()],
-            port_range: Some(nfrp_common::security::PortRange {
+            port_range: Some(frpx_common::security::PortRange {
                 lo: allowed,
                 hi: allowed,
             }),
@@ -8881,12 +8881,12 @@ mod tests {
         let c = wait_registered(&registry, run_id).await;
         let (plugin_addr, _calls) = spawn_new_proxy_increment_port_plugin().await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "increment-port".into(),
                     addr: plugin_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -8901,7 +8901,7 @@ mod tests {
                     &cfg,
                     &registry,
                     &run_id,
-                    nfrp_common::config::ProxyConfig {
+                    frpx_common::config::ProxyConfig {
                         name: "target".into(),
                         proxy_type: "tcp".into(),
                         local_addr: "127.0.0.1:1".into(),
@@ -8960,7 +8960,7 @@ mod tests {
         let (p_old, p_new) = free_port_pair();
         let mut raw = (*test_cfg(None)).clone();
         raw.allow_ports =
-            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+            frpx_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let session_id = ConnectionId::random();
@@ -8976,7 +8976,7 @@ mod tests {
         let old_wire = padded_new_proxy(
             "alice.target",
             p_old,
-            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+            frpx_common::frp::wire::MAX_FRAME_PAYLOAD,
         );
         let resp = old.proxy(old_wire.clone()).await;
         assert!(
@@ -9156,12 +9156,12 @@ mod tests {
         )
         .await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "malformed-port".into(),
                     addr: bad_port_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -9203,12 +9203,12 @@ mod tests {
         let (bad_shape_addr, bad_shape_calls) =
             spawn_fixed_json_plugin(r#"{"unchange":false,"content":"not-a-proxy-object"}"#).await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "malformed-shape".into(),
                     addr: bad_shape_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -9249,12 +9249,12 @@ mod tests {
         )
         .await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "malformed-ping".into(),
                     addr: ping_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_PING.into()],
+                    ops: vec![frpx_common::plugin::OP_PING.into()],
                     tls_verify: false,
                 },
             ])
@@ -9307,7 +9307,7 @@ mod tests {
             }
         };
         let mut raw = (*test_cfg(None)).clone();
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(
+        raw.allow_ports = frpx_common::config::parse_port_ranges(
             &old_ports
                 .iter()
                 .map(u16::to_string)
@@ -9327,7 +9327,7 @@ mod tests {
         let resume_token = read_resume_token(&mut old.conn).await;
         for (i, port) in old_ports.iter().enumerate() {
             let name = format!("alice.near-{i:02}");
-            let wire = padded_new_proxy(&name, *port, nfrp_common::frp::wire::MAX_FRAME_PAYLOAD);
+            let wire = padded_new_proxy(&name, *port, frpx_common::frp::wire::MAX_FRAME_PAYLOAD);
             let resp = old.proxy(wire).await;
             assert!(
                 resp.error.is_empty(),
@@ -9369,7 +9369,7 @@ mod tests {
         );
         let survivor_port = old_ports[15];
 
-        let replacement = nfrp_common::config::ProxyConfig {
+        let replacement = frpx_common::config::ProxyConfig {
             name: "near-15".into(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -9526,7 +9526,7 @@ mod tests {
             }
         };
         let mut raw = (*test_cfg(None)).clone();
-        raw.allow_ports = nfrp_common::config::parse_port_ranges(
+        raw.allow_ports = frpx_common::config::parse_port_ranges(
             &old_ports
                 .iter()
                 .map(u16::to_string)
@@ -9552,7 +9552,7 @@ mod tests {
         // wire 被改小，而客户端手里的本地配置仍是近帧上限。
         for (i, port) in old_ports[..16].iter().enumerate() {
             let name = format!("alice.near-{i:02}");
-            let wire = padded_new_proxy(&name, *port, nfrp_common::frp::wire::MAX_FRAME_PAYLOAD);
+            let wire = padded_new_proxy(&name, *port, frpx_common::frp::wire::MAX_FRAME_PAYLOAD);
             let resp = old.proxy(wire).await;
             assert!(
                 resp.error.is_empty(),
@@ -9561,12 +9561,12 @@ mod tests {
         }
         let (plugin_addr, plugin_calls) = spawn_new_proxy_strip_annotations_plugin().await;
         registry.set_plugins(Arc::new(
-            nfrp_common::plugin::PluginManager::from_config(&[
-                nfrp_common::config::HttpPluginConfig {
+            frpx_common::plugin::PluginManager::from_config(&[
+                frpx_common::config::HttpPluginConfig {
                     name: "strip-annotations".into(),
                     addr: plugin_addr.to_string(),
                     path: "/handler".into(),
-                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    ops: vec![frpx_common::plugin::OP_NEW_PROXY.into()],
                     tls_verify: false,
                 },
             ])
@@ -9575,7 +9575,7 @@ mod tests {
         let client_wire = padded_new_proxy(
             shrunk,
             shrunk_port,
-            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+            frpx_common::frp::wire::MAX_FRAME_PAYLOAD,
         );
         let resp = old.proxy(client_wire.clone()).await;
         assert!(
@@ -9629,7 +9629,7 @@ mod tests {
             "快照已被新控制循环取走（take 即清空）"
         );
 
-        let replacement = nfrp_common::config::ProxyConfig {
+        let replacement = frpx_common::config::ProxyConfig {
             name: "shrunk".into(),
             proxy_type: "tcp".into(),
             local_addr: "127.0.0.1:1".into(),
@@ -9728,7 +9728,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn round23_token_heartbeats_scope_verifies_proof_with_freshness() {
         let token = "r23-heartbeat-token";
-        let now = nfrp_common::util::now_unix_secs() as i64;
+        let now = frpx_common::util::now_unix_secs() as i64;
 
         // 正确凭证 + 新鲜时间戳 ⇒ Pong 无 error。
         let cfg = heartbeat_cfg(&["HeartBeats"]);
@@ -9736,7 +9736,7 @@ mod tests {
         let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-good").await;
         let _c = wait_registered(&registry, "run-hb-good").await;
         let pong = sess
-            .ping_with(nfrp_common::frp::msg::Ping {
+            .ping_with(frpx_common::frp::msg::Ping {
                 privilege_key: msg::auth_key(token, now),
                 timestamp: now,
             })
@@ -9750,7 +9750,7 @@ mod tests {
         let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-bad").await;
         let _c = wait_registered(&registry, "run-hb-bad").await;
         let pong = sess
-            .ping_with(nfrp_common::frp::msg::Ping {
+            .ping_with(frpx_common::frp::msg::Ping {
                 privilege_key: "garbage".into(),
                 timestamp: now,
             })
@@ -9768,7 +9768,7 @@ mod tests {
         let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-empty").await;
         let _c = wait_registered(&registry, "run-hb-empty").await;
         let pong = sess
-            .ping_with(nfrp_common::frp::msg::Ping {
+            .ping_with(frpx_common::frp::msg::Ping {
                 privilege_key: String::new(),
                 timestamp: now,
             })
@@ -9787,7 +9787,7 @@ mod tests {
         let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-stale").await;
         let _c = wait_registered(&registry, "run-hb-stale").await;
         let pong = sess
-            .ping_with(nfrp_common::frp::msg::Ping {
+            .ping_with(frpx_common::frp::msg::Ping {
                 privilege_key: msg::auth_key(token, stale_ts),
                 timestamp: stale_ts,
             })
@@ -9822,10 +9822,10 @@ mod tests {
         let mut sess = spawn_admin_session(&cfg, &registry, "run-r23-req-id").await;
         let _c = wait_registered(&registry, "run-r23-req-id").await;
         let mut m = tcp_proxy("alice.rid", 0);
-        m.request_id = "nfrp-7".into();
+        m.request_id = "frpx-7".into();
         let resp = sess.proxy(m).await;
         assert_eq!(
-            resp.request_id, "nfrp-7",
+            resp.request_id, "frpx-7",
             "成功 NewProxyResp 必须回显 request_id"
         );
         assert!(resp.error.is_empty(), "{resp:?}");
@@ -9840,7 +9840,7 @@ mod tests {
         let name = "x".repeat(100);
         let resp = NewProxyResp {
             proxy_name: name.clone(),
-            request_id: "nfrp-7".into(),
+            request_id: "frpx-7".into(),
             error: "new proxy [x] error".into(),
             ..Default::default()
         };
@@ -9856,7 +9856,7 @@ mod tests {
             "名字放不下时应省掉 proxy_name"
         );
         assert_eq!(
-            fitted.request_id, "nfrp-7",
+            fitted.request_id, "frpx-7",
             "省掉名字后仍有空间，应保留 request_id 给客户端精确匹配"
         );
         assert!(!fitted.error.is_empty(), "失败回执的 error 必须非空");
@@ -9922,14 +9922,14 @@ mod tests {
         assert_eq!(
             frame
                 .tlvs
-                .get(nfrp_common::nlink::frame::TAG_SESSION)
+                .get(frpx_common::nlink::frame::TAG_SESSION)
                 .expect("补发令牌的 ResumeResp 应回传实际 session id"),
             session.as_bytes(),
             "未发生冲突时 session id 必须保持不变"
         );
         let token = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("旧客户端出示过令牌，服务端必须补发一张新令牌")
             .to_string();
         let rt = registry.nlink();
@@ -9967,7 +9967,7 @@ mod tests {
         assert!(resume_resp_ok(&frame), "补发的新令牌必须能成功续传");
         let rotated = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("旧客户端续传成功后也必须再拿到下一轮令牌")
             .to_string();
         assert_ne!(rotated, token, "每次续传都必须换发新令牌");
@@ -10004,13 +10004,13 @@ mod tests {
         assert_eq!(
             frame
                 .tlvs
-                .get(nfrp_common::nlink::frame::TAG_SESSION)
+                .get(frpx_common::nlink::frame::TAG_SESSION)
                 .expect("补发令牌的 ResumeResp 应回传实际 session id"),
             session.as_bytes()
         );
         let token = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("旧客户端出示过陈旧令牌，必须收到可替换它的新令牌")
             .to_string();
         let first_client = wait_registered(&registry, "r24-legacy-recover-first").await;
@@ -10086,7 +10086,7 @@ mod tests {
         );
         let rerolled_session = frame
             .tlvs
-            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .get(frpx_common::nlink::frame::TAG_SESSION)
             .expect("旧式登录发生 session id 冲突时也必须换发并回传新 id")
             .to_vec();
         assert_ne!(
@@ -10177,7 +10177,7 @@ mod tests {
         assert!(!resume_resp_ok(&frame), "首连预授的 ok 必须为 0");
         let rerolled = frame
             .tlvs
-            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .get(frpx_common::nlink::frame::TAG_SESSION)
             .expect("旧式首连遇到被占用的 session id 也必须回传新 id")
             .to_vec();
         assert_ne!(
@@ -10296,14 +10296,14 @@ mod tests {
             ConnEvent::NLink(f) => f,
             _ => panic!("期望 NLink ResumeResp 刷新帧"),
         };
-        assert_eq!(frame.kind, nfrp_common::nlink::FrameKind::ResumeResp);
+        assert_eq!(frame.kind, frpx_common::nlink::FrameKind::ResumeResp);
         let refreshed = frame
             .tlvs
-            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .get_str(frpx_common::nlink::frame::TAG_RESUME_TOKEN)
             .expect("旧令牌持有者的刷新帧必须带新令牌");
         assert_ne!(refreshed, first, "刷新必须换一张新令牌");
         assert!(
-            !client.nlink_has(nfrp_common::nlink::CAP_RESUME_TOKEN),
+            !client.nlink_has(frpx_common::nlink::CAP_RESUME_TOKEN),
             "该用例必须确实是未协商 resume-token 的旧客户端"
         );
         assert!(

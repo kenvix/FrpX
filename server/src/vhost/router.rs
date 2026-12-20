@@ -177,10 +177,10 @@ impl VhostRoute {
     fn group_auth_matches(&self, probe: &VhostReclaimProbe<'_>) -> bool {
         self.client.user == probe.user
             && self.group == probe.group
-            && nfrp_common::frp::msg::constant_time_eq(&self.group_key, probe.group_key)
+            && frpx_common::frp::msg::constant_time_eq(&self.group_key, probe.group_key)
             && (self.kind != VhostKind::TcpMux
-                || (nfrp_common::frp::msg::constant_time_eq(&self.http_user, probe.http_user)
-                    && nfrp_common::frp::msg::constant_time_eq(&self.http_pwd, probe.http_pwd)))
+                || (frpx_common::frp::msg::constant_time_eq(&self.http_user, probe.http_user)
+                    && frpx_common::frp::msg::constant_time_eq(&self.http_pwd, probe.http_pwd)))
     }
 }
 
@@ -212,8 +212,8 @@ impl PartialEq for VhostGroupKey {
             && self.domain == other.domain
             && self.locations == other.locations
             && self.route_by_http_user == other.route_by_http_user
-            && nfrp_common::frp::msg::constant_time_eq(&self.http_user, &other.http_user)
-            && nfrp_common::frp::msg::constant_time_eq(&self.http_pwd, &other.http_pwd)
+            && frpx_common::frp::msg::constant_time_eq(&self.http_user, &other.http_user)
+            && frpx_common::frp::msg::constant_time_eq(&self.http_pwd, &other.http_pwd)
             && self.group == other.group
     }
 }
@@ -657,10 +657,10 @@ impl VhostTable {
                         // 身份里，匿名 / 错密码的 CONNECT 会随轮询落到不同凭据
                         // 的成员上（实测 6/12 匿名 CONNECT 拿到 200）。
                         let auth_mismatch = route.kind == VhostKind::TcpMux
-                            && (!nfrp_common::frp::msg::constant_time_eq(
+                            && (!frpx_common::frp::msg::constant_time_eq(
                                 &existing.http_user,
                                 &route.http_user,
-                            ) || !nfrp_common::frp::msg::constant_time_eq(
+                            ) || !frpx_common::frp::msg::constant_time_eq(
                                 &existing.http_pwd,
                                 &route.http_pwd,
                             ));
@@ -693,7 +693,7 @@ impl VhostTable {
                                 group = %route.group,
                                 "vhost 负载均衡组跨租户加入被拒"
                             );
-                        } else if !nfrp_common::frp::msg::constant_time_eq(
+                        } else if !frpx_common::frp::msg::constant_time_eq(
                             &existing.group_key,
                             &route.group_key,
                         ) {
@@ -706,7 +706,7 @@ impl VhostTable {
                             );
                         } else {
                             // HTTPGroup 的组级认证 = **首个成员**注册时的
-                            // RouteConfig.Username/Password。NFRP 每个成员各持
+                            // RouteConfig.Username/Password。FrpX 每个成员各持
                             // 一条 VhostRoute，`handle_http` 只校验轮询选中成员
                             // 的 http_user/http_pwd；因此后加入的 HTTP 成员在
                             // 这里把认证字段同步成首成员的值，轮询到任一成员
@@ -2392,7 +2392,7 @@ pub(crate) mod tests {
     /// 因「同租户不同作用域」被当成独立路由放行。
     ///
     /// v14 复现：同客户端 tcpmux 组先注册 `routeBy=alice`、再注册
-    /// `routeBy=bob` 时 NFRP 曾两条都接受（认证门随 routeBy 各自生效），官方
+    /// `routeBy=bob` 时 FrpX 曾两条都接受（认证门随 routeBy 各自生效），官方
     /// `TCPMuxGroup` 拒绝第二条（`group params invalid`）。
     #[test]
     fn group_rejects_differing_route_by_http_user_for_http_and_tcpmux() {
@@ -2578,7 +2578,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// HTTPS 组与官方 `HTTPSGroup` 一致：只比较 group/domain（外加 NFRP 的
+    /// HTTPS 组与官方 `HTTPSGroup` 一致：只比较 group/domain（外加 FrpX 的
     /// locations/routeByHTTPUser），不比较 httpUser/httpPassword；HTTPS 数据面
     /// 也不读这两个字段，因此不同凭据的成员可以共存并轮询。
     #[test]
@@ -2726,7 +2726,7 @@ pub(crate) mod tests {
     }
 
     /// 手动微基准（默认跳过）：
-    /// `cargo test --release -p nfrp-server bench_vhost_lookup -- --ignored --nocapture`
+    /// `cargo test --release -p frpx-server bench_vhost_lookup -- --ignored --nocapture`
     #[test]
     #[ignore = "manual microbenchmark; run with --release --ignored --nocapture"]
     fn bench_vhost_lookup() {

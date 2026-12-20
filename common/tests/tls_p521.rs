@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use nfrp_common::frp::tls::{
+use frpx_common::frp::tls::{
     client_config, client_config_verifying, client_config_verifying_official, crypto_provider,
     read_pem_blocks, server_config_from_pem, server_config_from_pem_with_ca,
     validate_server_tls_files, SkipServerVerification,
@@ -127,7 +127,7 @@ fn default_client_advertises_p521_and_accepts_p521_sec1_and_pkcs8_server_keys() 
         let cert = fixture("server-p521.pem");
         let key = fixture(key_name);
 
-        // 与 `nfrp-server --check` 相同的证书预检路径：此前 P-521 私钥会在
+        // 与 `frpx-server --check` 相同的证书预检路径：此前 P-521 私钥会在
         // ring signer 构造阶段报 "failed to parse private key as RSA, ECDSA, or EdDSA"。
         validate_server_tls_files(&cert, &key, "")
             .unwrap_or_else(|e| panic!("P-521 预检（{key_name}）失败：{e:#}"));

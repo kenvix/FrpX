@@ -12,7 +12,7 @@
 //! 4. 前缀长度为 0 时必须命中同族所有地址。
 
 use libfuzzer_sys::fuzz_target;
-use nfrp_common::security::Cidr;
+use frpx_common::security::Cidr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const V4_SAMPLE: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));

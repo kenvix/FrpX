@@ -17,10 +17,10 @@ use std::{
 
 use portable_atomic::AtomicU64;
 
-use nfrp_common::{
+use frpx_common::{
     frp::{
         conn::FrpConn,
-        msg::{FrpMessage, NewProxy, NfrpCaps},
+        msg::{FrpMessage, FrpxCaps, NewProxy},
         stream::BoxStream,
         WireVersion,
     },
@@ -54,7 +54,7 @@ pub enum CtrlCmd {
     /// 填写，服务端注册使用的有效配置可能带客户端级加密标志）；其它命令
     /// 成功回传 `None`。
     ServerCmd {
-        cmd: Box<nfrp_common::frp::msg::ServerCmd>,
+        cmd: Box<frpx_common::frp::msg::ServerCmd>,
         ack: tokio::sync::oneshot::Sender<Result<Option<String>, String>>,
     },
 }
@@ -126,9 +126,9 @@ fn registered_wire_snapshot_cost(wire: &NewProxy) -> usize {
 /// 上限一致。
 fn registered_wire_fallback_body_limit(wire_version: WireVersion, udp_large: bool) -> usize {
     match wire_version {
-        WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
-        WireVersion::V1 if udp_large => nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
-        WireVersion::V1 => nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+        WireVersion::V2 => frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        WireVersion::V1 if udp_large => frpx_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+        WireVersion::V1 => frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
     }
 }
 
@@ -459,7 +459,7 @@ impl PoolState {
     /// 丢弃超时的空闲工作连接与排队用户，避免半开连接无限堆积。
     ///
     /// 两个超时是**两个不同的量**：
-    /// * `work_timeout`（`work_conn_idle_timeout`，nfrp 自有字段）：空闲工作
+    /// * `work_timeout`（`work_conn_idle_timeout`，frpx 自有字段）：空闲工作
     ///   连接在池里能躺多久 —— 躺太久说明客户端预建的连接早已失效；
     /// * `user_timeout`（`userConnTimeout`，对齐官方 `GetWorkConn()` 默认 10 秒）：
     ///   排队用户等多久配不到工作连接就放弃。
@@ -517,14 +517,14 @@ pub struct ClientState {
     ///
     /// **不一定等于 `user`**：OIDC 下服务端把 `user` 覆盖成验签后的 `sub`，
     /// 但官方 frpc 只会用自己配置的顶层 `user` 拼线上名（常为空 ⇒ 没有前缀），
-    /// 并且**不认** `LoginResp.user` 这个 NFRP 扩展回显。如果服务端硬拿 `sub`
+    /// 并且**不认** `LoginResp.user` 这个 FrpX 扩展回显。如果服务端硬拿 `sub`
     /// 补前缀，回包里的 `subject.echo` 会让官方 frpc 的 `StartProxy` 在本地表
     /// 里找不到 `echo`（`proxy [subject.echo] not found`），隧道无数据。
     ///
     /// 取值：
-    /// * token 模式 / NFRP OIDC 客户端（Login 带 `_nfrp`）：登录后的 `user`；
-    ///   NFRP 客户端按 `LoginResp.user` 用同一个身份拼/剥全名。
-    /// * 官方 OIDC 客户端（无 `_nfrp`）：空串 —— 即**原样接受**它发来的线上名
+    /// * token 模式 / FrpX OIDC 客户端（Login 带 `_frpx`）：登录后的 `user`；
+    ///   FrpX 客户端按 `LoginResp.user` 用同一个身份拼/剥全名。
+    /// * 官方 OIDC 客户端（无 `_frpx`）：空串 —— 即**原样接受**它发来的线上名
     ///   （官方 frpc 已按自己配置的 `user` 拼好；配置为空时就是 `echo`）。
     ///   这样 `canonical_wire_name("", name)` 是恒等变换，回包 / StartWorkConn
     ///   也原样回显，官方客户端才能对回本地代理表。
@@ -566,11 +566,11 @@ pub struct ClientState {
     ///
     /// 容量：见 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`]。
     registered_wires_snapshot: Mutex<HashMap<String, RegisteredWire>>,
-    /// 本会话**协商成功**的 FrpX 私有能力（见 [`NfrpCaps`]）。
+    /// 本会话**协商成功**的 FrpX 私有能力（见 [`FrpxCaps`]）。
     ///
     /// 只有这里为真，服务端才可以往这个客户端发管理命令。
     /// 官方 frpc 不会声明能力，所以永远是全关。
-    caps: NfrpCaps,
+    caps: FrpxCaps,
     /// 本次会话协商出的 UDP 报文编码（true = 二进制），工作连接要跟着用。
     ///
     /// 只有 **v2** 才有这套协商；v1 永远是 JSON。
@@ -665,7 +665,7 @@ pub struct ClientState {
     peer_ip: Mutex<IpAddr>,
     /// NLink 协商结果（`None` = 未协商）。控制连接登录成功后写入，
     /// 工作连接校验身份令牌、桥接层限流都要读它。
-    nlink: Mutex<Option<nfrp_common::frp::conn::NLinkState>>,
+    nlink: Mutex<Option<frpx_common::frp::conn::NLinkState>>,
     /// 批量工作连接条数（0 = 不走批量）。由登录后的协商结果写入。
     nlink_batch: std::sync::atomic::AtomicUsize,
     /// 本会话最近一次签发的 NLink 续传令牌代次（`0` = 还没签过）。
@@ -710,7 +710,7 @@ impl ClientState {
         req_tx: mpsc::UnboundedSender<CtrlCmd>,
         idle_timeout: Duration,
         user_conn_timeout: Duration,
-        caps: NfrpCaps,
+        caps: FrpxCaps,
         udp_binary: bool,
         wire_version: WireVersion,
         conn_limit: Limit,
@@ -980,12 +980,12 @@ impl ClientState {
     }
 
     /// NLink 协商结果（`None` = 本次会话没有启用扩展层）。
-    pub fn nlink(&self) -> Option<nfrp_common::frp::conn::NLinkState> {
+    pub fn nlink(&self) -> Option<frpx_common::frp::conn::NLinkState> {
         self.nlink.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 由控制连接在登录成功后写入。
-    pub fn set_nlink(&self, state: nfrp_common::frp::conn::NLinkState) {
+    pub fn set_nlink(&self, state: frpx_common::frp::conn::NLinkState) {
         *self.nlink.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
     }
 
@@ -1029,7 +1029,7 @@ impl ClientState {
     }
 
     /// 这个客户端能不能收私有管理命令（面板增删代理）。
-    pub fn caps(&self) -> NfrpCaps {
+    pub fn caps(&self) -> FrpxCaps {
         self.caps.clone()
     }
 
@@ -1728,7 +1728,7 @@ pub(crate) fn dummy_client(run_id: &str) -> Arc<ClientState> {
         Duration::from_secs(10),
         Default::default(),
         false,
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
         Limit::unlimited(),
         Limit::unlimited(),
         0,
@@ -1797,7 +1797,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             max_pool_count,
@@ -1955,7 +1955,7 @@ mod tests {
             Duration::from_secs(60),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             Limit::unlimited(),
             Limit::unlimited(),
             0,
@@ -1987,7 +1987,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             Limit::unlimited(),
             Limit::unlimited(),
             1, // max_pool_count = 1
@@ -2219,7 +2219,7 @@ mod tests {
             Duration::from_millis(50),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             Limit::unlimited(),
             Limit::unlimited(),
             0,
@@ -2527,7 +2527,7 @@ mod tests {
             other => panic!("期望 StartWorkConn，得到 {}", other.name()),
         }
         let (w1_stream, leftover) = w1_conn.into_stream();
-        let mut w1_stream = nfrp_common::frp::stream::PrefixedStream::new(leftover, w1_stream);
+        let mut w1_stream = frpx_common::frp::stream::PrefixedStream::new(leftover, w1_stream);
 
         // 真跑一次双向字节：用户 → bridge → 工作侧 → bridge → 用户。
         u1_client.write_all(b"ping").await.expect("用户写入 ping");
@@ -2860,8 +2860,8 @@ mod tests {
     /// 替换会把续传保住的旧注册一起关掉。现在近帧上限条目无条件保留。
     #[test]
     fn round21_near_limit_snapshot_never_evicts_unfallbackable_wires() {
-        let v2_limit = nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
-        let v1_limit = nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize;
+        let v2_limit = frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
+        let v1_limit = frpx_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize;
         // 判定口径：只有回执（裁掉两层 proxy_name 后）还装得下的才算可兜底。
         assert!(registered_wire_fits_previous_proxy_fallback(
             &snapshot_wire("alice.small", 512),
@@ -2890,7 +2890,7 @@ mod tests {
                 .expect("编码 NewProxy")
                 .len();
             assert!(
-                payload <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+                payload <= frpx_common::frp::wire::MAX_FRAME_PAYLOAD,
                 "{name} 的 v2 载荷 {payload} 必须合法（≤ 65,536）"
             );
             let mut trimmed = wire.clone();
@@ -2945,7 +2945,7 @@ mod tests {
     /// 于是失败替换后旧注册 / 端口被关掉。修复后必须保留。
     #[test]
     fn round21_snapshot_budget_classifies_client_pre_plugin_wire() {
-        let v2_limit = nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
+        let v2_limit = frpx_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
         let c = snapshot_budget_client_v2("r21-wire-budget-preplugin");
         let mut wires = HashMap::new();
         for i in 0..16 {

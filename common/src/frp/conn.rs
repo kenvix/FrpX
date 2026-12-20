@@ -157,7 +157,7 @@ pub struct FrpConn {
     v1_udp_binary: bool,
     /// v1 单条入站消息的长度上限。
     ///
-    /// 默认是官方 `golib/msg/json` 的 10,240；协商 `NfrpCaps.udp_large` 后
+    /// 默认是官方 `golib/msg/json` 的 10,240；协商 `FrpxCaps.udp_large` 后
     /// 放宽到 [`v1::LARGE_UDP_MAX_MSG_LENGTH`]（66,060），以承载 65,507 B
     /// 的二进制 UDP 数据报。**v2 不用它**（v2 帧上限是 `wire::MAX_FRAME_PAYLOAD`）。
     v1_max_msg_len: i64,
@@ -208,7 +208,7 @@ pub struct NLinkState {
     /// 客户端在 preamble 里请求的批量工作连接条数（`None` = 旧客户端未填写）。
     ///
     /// 仅供服务端计算最终批量上限；客户端侧没有意义。最终生效值由
-    /// `nfrp_common::nlink::effective_batch_work_conn(server_cap, requested)`
+    /// `frpx_common::nlink::effective_batch_work_conn(server_cap, requested)`
     /// 计算。
     pub batch_work_conn: Option<usize>,
     /// 抢占式取走的扩展帧（`recv_msg` 顺手收进来的）。
@@ -372,7 +372,7 @@ impl FrpConn {
     /// 让字节留在 `raw` 缓冲区，后续解析照常从 `raw` 开头继续。
     pub async fn detect_version(&mut self) -> Result<WireVersion> {
         // 一次性读满两者里更长的那个：`MAGIC_V2` 是 7 字节（`FRP\0\x02\r\n`），
-        // NLink 魔术字是 8 字节（`NFRPLNK1`）。只按 `MAGIC_V2.len()` 去填，
+        // NLink 魔术字是 8 字节（`FRPXLNK1`）。只按 `MAGIC_V2.len()` 去填，
         // 紧接着切 8 字节会**越界 panic** —— 一个只发 7 字节就闭嘴的客户端
         // 足以打挂服务端，所以这里按较长者取。
         let probe = MAGIC_V2.len().max(nlink::MAGIC.len());
@@ -380,8 +380,9 @@ impl FrpConn {
 
         // ---- NLink preamble（可选，搭车在第一条协议消息之前）----
         //
-        // 首字节 `N` 是标准 frp 永远不会产生的：v1 首字节是 `{`（JSON），
-        // v2 是 `F`（FRP 魔术字），TLS 是 0x16。所以这里不会误判。
+        // 先比较完整的 8 字节 `FRPXLNK1`，而不是只看首字节：它的首字节也是
+        // `F`，与 v2 魔术字相同。匹配后消费 preamble，再识别后续官方协议；
+        // 标准 frp 不会产生这段 8 字节 preamble，所以不会误判。
         if self.raw[..nlink::MAGIC.len()] == nlink::MAGIC {
             self.raw.drain(..nlink::MAGIC.len());
             let pre = self.read_nlink_preamble().await?;
@@ -414,7 +415,7 @@ impl FrpConn {
 
     /// v1 下改用二进制 UDP 报文编码。
     ///
-    /// 只能在**双方都声明了该能力**之后调用（见 `msg::NfrpCaps`）：
+    /// 只能在**双方都声明了该能力**之后调用（见 `msg::FrpxCaps`）：
     /// v1 没有握手协商这一步，官方 frps 只会发 JSON，
     /// 单方面开启会让两端的编码对不上。
     pub fn set_v1_udp_binary(&mut self, binary: bool) {
@@ -625,10 +626,10 @@ impl FrpConn {
     ///
     /// UDP 报文（`UdpPacket`）在 **v2** 协商为 binary codec 时会改用二进制编码，
     /// 与官方 frp 的 `V2BinaryUDPPacketReadWriter` 保持一致；v1 是否用二进制由
-    /// `_nfrp.udp_binary` 决定。
+    /// `_frpx.udp_binary` 决定。
     ///
     /// **v1 上限**：默认 10,240（官方 `defaultMaxMsgLength`），只有服务端回显
-    /// `_nfrp.udp_large` 的 NFRP-v1 会话才放宽到 66,060。**v2 上限**：帧负载
+    /// `_frpx.udp_large` 的 FrpX-v1 会话才放宽到 66,060。**v2 上限**：帧负载
     /// `MAX_FRAME_PAYLOAD`（65,536，含 2 字节消息号）。UDP 载荷超过当前上限时
     /// 截断并 `warn!`，绝不让对端因为长度检查失败而断开工作连接。
     pub async fn send_msg(&mut self, m: &FrpMessage) -> Result<()> {
@@ -1142,7 +1143,7 @@ fn udp_clamp_warning(original: usize, clamped: usize, limit: usize) -> String {
         "UDP 载荷 {original} 字节超过当前对端可收的单条消息上限（消息体上限 {limit} 字节），\
          已截断为 {clamped} 字节后继续发送；官方 v1 对端 / 未协商 udp_large 的旧版 FrpX \
          对端上限是 10,240 字节，要完整发送 65,507 字节请两端升级到支持 \
-         _nfrp.udp_large 的版本，或使用 wireProtocol = \"v2\""
+         _frpx.udp_large 的版本，或使用 wireProtocol = \"v2\""
     )
 }
 
@@ -1260,7 +1261,7 @@ fn longest_start_work_conn_error_prefix(
 /// 1. `dst_addr`、`dst_port`：只用于 PROXY protocol 的目的端；客户端在
 ///    `dst_addr` 为空时本来就回落 `127.0.0.1`，丢了也只是目的端口变成默认值；
 /// 2. `src_port`、`src_addr`：客户端只有在两者都非零时才写 PROXY 头，所以
-///    先丢 `src_port` 能尽量保留 `src_addr`（NFRP 客户端还用它区分 xtcp
+///    先丢 `src_port` 能尽量保留 `src_addr`（FrpX 客户端还用它区分 xtcp
 ///    中继 / NatHole 工作连接，避免误等 5 秒）；两者都丢时客户端按既有分支
 ///    跳过 PROXY 头；
 /// 3. `error`：只有错误帧（及极少数带 `error` 的帧）会用到；按 UTF-8 字符
@@ -1426,7 +1427,7 @@ fn peek_frame(buf: &[u8]) -> Result<Option<(u16, &[u8])>> {
 
 /// 构造登录消息（两套协议共用）。
 ///
-/// `version` 必须是**官方的裸版本号**（如 `0.71.0`），不能带 `nfrp/` 之类
+/// `version` 必须是**官方的裸版本号**（如 `0.71.0`），不能带 `frpx/` 之类
 /// 的前缀：第三方 frps 与面板会解析这个字段，不认识的写法可能直接被判为
 /// "不支持的客户端版本"。
 fn build_login(
@@ -1472,8 +1473,8 @@ pub async fn client_handshake(
     user: &str,
     metas: &std::collections::HashMap<String, String>,
     pool_count: i32,
-    caps: msg::NfrpCaps,
-) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
+    caps: msg::FrpxCaps,
+) -> Result<(FrpConn, String, bool, msg::FrpxCaps)> {
     client_handshake_with(
         stream, version, cred, client_id, user, metas, pool_count, caps, None,
     )
@@ -1494,9 +1495,9 @@ pub async fn client_handshake_with(
     user: &str,
     metas: &std::collections::HashMap<String, String>,
     pool_count: i32,
-    caps: msg::NfrpCaps,
+    caps: msg::FrpxCaps,
     pre: Option<nlink::Preamble>,
-) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
+) -> Result<(FrpConn, String, bool, msg::FrpxCaps)> {
     client_handshake_with_run_id(
         stream, version, cred, client_id, user, metas, pool_count, caps, pre, None,
     )
@@ -1516,10 +1517,10 @@ pub async fn client_handshake_with_run_id(
     user: &str,
     metas: &std::collections::HashMap<String, String>,
     pool_count: i32,
-    caps: msg::NfrpCaps,
+    caps: msg::FrpxCaps,
     pre: Option<nlink::Preamble>,
     previous_run_id: Option<&str>,
-) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
+) -> Result<(FrpConn, String, bool, msg::FrpxCaps)> {
     let (conn, run_id, udp_binary, caps, _effective_user) = client_handshake_with_run_id_user(
         stream,
         version,
@@ -1554,10 +1555,10 @@ pub async fn client_handshake_with_run_id_user(
     user: &str,
     metas: &std::collections::HashMap<String, String>,
     pool_count: i32,
-    caps: msg::NfrpCaps,
+    caps: msg::FrpxCaps,
     pre: Option<nlink::Preamble>,
     previous_run_id: Option<&str>,
-) -> Result<(FrpConn, String, bool, msg::NfrpCaps, Option<String>)> {
+) -> Result<(FrpConn, String, bool, msg::FrpxCaps, Option<String>)> {
     let mut conn = FrpConn::new(stream, version);
     let ts = now_unix_secs() as i64;
     let mut login = build_login(cred, client_id, user, metas, pool_count, ts);
@@ -1565,7 +1566,7 @@ pub async fn client_handshake_with_run_id_user(
         login.run_id = run_id.to_string();
     }
     // 只是"声明支持"，真正开不开由服务端在 LoginResp 里回显决定
-    login.nfrp = if caps.any() { Some(caps) } else { None };
+    login.frpx = if caps.any() { Some(caps) } else { None };
 
     // NLink preamble 必须最先写：它要早于 v2 魔术字 / v1 的 Login。
     if let Some(p) = pre {
@@ -1590,7 +1591,7 @@ pub async fn client_handshake_with_run_id_user(
         conn.enable_v1_crypto(&cred.control_key())?;
         // v1 的二进制 UDP 只有在**服务端回显**了才算数：连官方 frps 时
         // 它不会回这个字段，于是这里拿到 default()，行为与以前完全一致。
-        let accepted = login_resp.nfrp.clone().unwrap_or_default();
+        let accepted = login_resp.frpx.clone().unwrap_or_default();
         conn.set_v1_udp_binary(accepted.udp_binary);
         // v1 大报文上限同样只认服务端回显（官方 / 旧版 FrpX 不回显 ⇒ 保持 10,240）。
         conn.set_udp_large(accepted.udp_large);
@@ -1658,7 +1659,7 @@ pub async fn client_handshake_with_run_id_user(
     conn.upgrade(s2c, c2s)?; // 客户端用 s2c 读、c2s 写
 
     // 5) 私有能力：仍然只认服务端回显的那一份
-    let accepted = login_resp.nfrp.clone().unwrap_or_default();
+    let accepted = login_resp.frpx.clone().unwrap_or_default();
     apply_nlink_ack(&mut conn, &login_resp);
     Ok((
         conn,
@@ -1796,7 +1797,7 @@ pub enum ServerAccept {
         ///
         /// 官方 frpc 不会在 Login 里声明能力，所以这里永远是 `default()`
         /// （全关）—— 于是它发这些私有消息的路径根本不会打开。
-        caps: msg::NfrpCaps,
+        caps: msg::FrpxCaps,
         /// 本次控制会话实际使用的 run_id（客户端提供的非空值优先，否则用服务端随机生成的值）。
         run_id: String,
         /// 待会话登记成功后再提交的 OIDC subject 绑定（token 模式为 `None`）。
@@ -2370,8 +2371,8 @@ where
     login.user = effective_login_user.to_string();
 
     // 能力协商：客户端声明了、且服务端也支持，才回显 —— 回显了才算生效。
-    let declared = login.nfrp.clone().unwrap_or_default();
-    let mut caps = msg::NfrpCaps::default();
+    let declared = login.frpx.clone().unwrap_or_default();
+    let mut caps = msg::FrpxCaps::default();
     if declared.server_cmd {
         caps.server_cmd = true;
     }
@@ -2410,7 +2411,7 @@ where
     on_login_accepted(&effective_run_id, resume_requested);
 
     // LoginResp 必须明文发送（客户端此时还没升级加密）。
-    // 多挂一个 `_nfrp` 字段：官方 frpc 会忽略未知字段，而 FrpX 客户端
+    // 多挂一个 `_frpx` 字段：官方 frpc 会忽略未知字段，而 FrpX 客户端
     // 只认**回显**过来的能力 —— 这是"连官方 frps 时行为不变"的关键。
     conn.send_msg_with_timeout(
         &FrpMessage::LoginResp(LoginResp {
@@ -2420,7 +2421,7 @@ where
             // 插件改写后的 user）。客户端配置里的 `user` 常为空或与之不同，
             // 没有这个回显它就无法按服务端的 `{user}.` 命名空间解析回显全名。
             user: Some(login.user.clone()),
-            nfrp: if caps.any() { Some(caps.clone()) } else { None },
+            frpx: if caps.any() { Some(caps.clone()) } else { None },
             #[cfg(feature = "nlink")]
             nlink: negotiated.as_ref().map(|n| n.ack.clone()),
             ..Default::default()
@@ -3162,7 +3163,7 @@ mod tests {
                 "alice",
                 &empty_metas(),
                 0,
-                msg::NfrpCaps::default(),
+                msg::FrpxCaps::default(),
             )
             .await
             .unwrap();
@@ -3316,7 +3317,7 @@ mod tests {
     #[tokio::test]
     async fn v1_能力协商_服务端不回显就不启用() {
         let (client, mut server) = tokio::io::duplex(64 * 1024);
-        let declared = msg::NfrpCaps {
+        let declared = msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             server_cmd: true,
@@ -3343,8 +3344,8 @@ mod tests {
         assert_eq!(byte, v1::TYPE_LOGIN);
         let login: Login = serde_json::from_slice(&body).unwrap();
         assert_eq!(
-            login.nfrp,
-            Some(msg::NfrpCaps {
+            login.frpx,
+            Some(msg::FrpxCaps {
                 udp_binary: true,
                 udp_large: true,
                 server_cmd: true,
@@ -3392,7 +3393,7 @@ mod tests {
                 "alice",
                 &empty_metas(),
                 0,
-                msg::NfrpCaps {
+                msg::FrpxCaps {
                     udp_binary: true,
                     udp_large: true,
                     server_cmd: true,
@@ -3407,7 +3408,7 @@ mod tests {
         let resp = serde_json::to_vec(&LoginResp {
             version: crate::frp::FRP_WIRE_VERSION.to_string(),
             run_id: RUN_ID.to_string(),
-            nfrp: Some(msg::NfrpCaps {
+            frpx: Some(msg::FrpxCaps {
                 udp_binary: true,
                 udp_large: true,
                 server_cmd: true,
@@ -3492,7 +3493,7 @@ mod tests {
 
         // ---- v1：声明 udp_binary + udp_large → 服务端回显并放宽两端上限 ----
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-        let declared = msg::NfrpCaps {
+        let declared = msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             ..Default::default()
@@ -3558,7 +3559,7 @@ mod tests {
 
         // ---- v2：声明同一个位也不协商（v2 走 64 KiB 帧上限）----
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-        let declared = msg::NfrpCaps {
+        let declared = msg::FrpxCaps {
             udp_binary: true,
             udp_large: true,
             ..Default::default()
@@ -3761,7 +3762,7 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.contains("_nfrp.udp_large") && msg.contains("wireProtocol = \"v2\""),
+            msg.contains("_frpx.udp_large") && msg.contains("wireProtocol = \"v2\""),
             "告警必须给出可操作的解决路径：{msg}"
         );
         let dropped = udp_drop_warning(65_507, 10);
@@ -4245,7 +4246,7 @@ mod tests {
                 "bob",
                 &empty_metas(),
                 0,
-                msg::NfrpCaps::default(),
+                msg::FrpxCaps::default(),
                 None,
                 Some("run-reuse"),
             )
@@ -4305,7 +4306,7 @@ mod tests {
                 "bob",
                 &empty_metas(),
                 0,
-                msg::NfrpCaps::default(),
+                msg::FrpxCaps::default(),
                 None,
                 Some("run-reuse"),
             )
@@ -4384,7 +4385,7 @@ mod tests {
                     "bob",
                     &empty_metas(),
                     0,
-                    msg::NfrpCaps::default(),
+                    msg::FrpxCaps::default(),
                 )
                 .await
             });
@@ -4736,7 +4737,7 @@ mod tests {
                 "alice",
                 &empty_metas(),
                 0,
-                msg::NfrpCaps::default(),
+                msg::FrpxCaps::default(),
             )
             .await
         });
@@ -5138,7 +5139,7 @@ mod tests {
             assert_eq!(fitted.src_port, 0, "{label}: 来源端口被让出");
             assert_eq!(fitted.dst_port, 0, "{label}: 目的端口被让出");
 
-            // NFRP 扩展里 IPv6 来源（最长 39 字符）开销更大：必要时 src_addr
+            // FrpX 扩展里 IPv6 来源（最长 39 字符）开销更大：必要时 src_addr
             // 也要让出，仍必须装进上限且保留完整代理名。
             let ipv6 = StartWorkConn {
                 proxy_name: name.clone(),
@@ -5301,7 +5302,7 @@ mod tests {
                     "alice",
                     &empty_metas(),
                     0,
-                    msg::NfrpCaps::default(),
+                    msg::FrpxCaps::default(),
                     None,
                     None,
                 )
@@ -5340,7 +5341,7 @@ mod tests {
                     "alice",
                     &empty_metas(),
                     0,
-                    msg::NfrpCaps::default(),
+                    msg::FrpxCaps::default(),
                     None,
                     None,
                 )

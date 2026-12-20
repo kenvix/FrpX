@@ -2,13 +2,13 @@
 //!
 //! 官方 frp v0.72.1 的 `websocket` 是「明文 WS 握手 → [0x17 可选] → TLS → yamux/frp」
 //! （`client/connector.go` hook 顺序 + 服务端 `CheckAndEnableTLS` 在 WS 之后）。
-//! 旧 NFRP 是 `TLS → WS`，两者互不兼容。本测试直接起真的 nfrp-server，
+//! 旧 FrpX 是 `TLS → WS`，两者互不兼容。本测试直接起真的 frpx-server，
 //! 用 common 的 ws/tls 模块按两种线序各登录一次（含 0x17 自定义首字节），
 //! 不依赖官方二进制，保证 CI 始终覆盖。
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         self,
@@ -16,7 +16,7 @@ use nfrp_common::{
     },
     security::Credential,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
@@ -52,7 +52,7 @@ fn tls_opts(disable_custom_first_byte: bool) -> ClientTlsOptions<'static> {
     }
 }
 
-async fn login(stream: nfrp_common::frp::stream::BoxStream, tag: &str) -> String {
+async fn login(stream: frpx_common::frp::stream::BoxStream, tag: &str) -> String {
     let (conn, run_id, _udp_binary, _caps) = tokio::time::timeout(
         Duration::from_secs(10),
         frp::conn::client_handshake(
@@ -81,7 +81,7 @@ async fn websocket_then_tls_matches_official_order() {
     let (server, addr) = start_server().await;
     for (tag, disable_custom_first_byte) in [("ws-tls", true), ("ws-0x17-tls", false)] {
         let tcp = TcpStream::connect(addr).await.expect("connect");
-        let ws = nfrp_common::ws::connect(tcp, &addr.to_string(), "/~!frp", &[])
+        let ws = frpx_common::ws::connect(tcp, &addr.to_string(), "/~!frp", &[])
             .await
             .expect("明文 WS 握手（官方顺序）");
         let tls_stream = tls::connect_client(ws, &tls_opts(disable_custom_first_byte))
@@ -93,7 +93,7 @@ async fn websocket_then_tls_matches_official_order() {
     let _ = server.await;
 }
 
-/// 旧 NFRP 线序（`wss` 直连 / 旧客户端）：TLS → WS → frp，必须继续可用。
+/// 旧 FrpX 线序（`wss` 直连 / 旧客户端）：TLS → WS → frp，必须继续可用。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_tls_then_websocket_order_still_works() {
     let (server, addr) = start_server().await;
@@ -101,7 +101,7 @@ async fn legacy_tls_then_websocket_order_still_works() {
     let tls_stream = tls::connect_client(tcp, &tls_opts(true))
         .await
         .expect("先 TLS");
-    let ws = nfrp_common::ws::connect(tls_stream, &addr.to_string(), "/~!frp", &[])
+    let ws = frpx_common::ws::connect(tls_stream, &addr.to_string(), "/~!frp", &[])
         .await
         .expect("TLS 里的 WS 握手");
     login(Box::pin(ws), "tls-ws-legacy").await;

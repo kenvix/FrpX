@@ -54,17 +54,17 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
-use h2::server::SendResponse;
-use h2::{RecvStream, SendStream};
-use http::{HeaderName, HeaderValue, Response, StatusCode};
-use nfrp_common::frp::stream::{BoxStream, PrefixedStream};
-use nfrp_common::frp::tls::{client_config, server_config, server_config_from_pem};
-use nfrp_common::http_relay::{
+use frpx_common::frp::stream::{BoxStream, PrefixedStream};
+use frpx_common::frp::tls::{client_config, server_config, server_config_from_pem};
+use frpx_common::http_relay::{
     body_length, connection_tokens, has_no_body, is_chunked, relay_body, relay_gzip_body,
     relay_request_body, strip_hop_by_hop, validate_request_framing, validate_response_framing,
     wants_keep_alive, wants_upgrade, GzipDecoder, HeadParts, HttpIo, HOP_BY_HOP,
 };
-use nfrp_common::util;
+use frpx_common::util;
+use h2::server::SendResponse;
+use h2::{RecvStream, SendStream};
+use http::{HeaderName, HeaderValue, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, warn};
@@ -477,7 +477,7 @@ impl Bridge {
             //    HTTP（plugin 类型走 TCP 透传），所以服务端不会替这里把关；
             //   但要触发它，本机用户得**主动**配 `plugin = "http_proxy"` 之类。
             //   定级因此是 Medium 而非 High。
-            if let Err(e) = nfrp_common::http_relay::validate_request_framing(&req) {
+            if let Err(e) = frpx_common::http_relay::validate_request_framing(&req) {
                 debug!(proxy = %ctx.proxy_name, "请求 framing 非法，按走私风险直接拒绝：{e}");
                 let body = format!("{e}\n");
                 io.stream
@@ -549,7 +549,7 @@ impl Bridge {
                 // `Connection` 点名的头已经被剥掉，判据看到的不是原始报头）。
                 // 失败关闭：回 502 + Connection: close，与 server 路径一致。
                 // （1xx/204/304 本来就没有正文，helper 会放行。）
-                if let Err(why) = nfrp_common::http_relay::validate_response_framing(&r) {
+                if let Err(why) = frpx_common::http_relay::validate_response_framing(&r) {
                     debug!(
                         proxy = %ctx.proxy_name,
                         "上游响应 framing 非法，拒绝转发并回 502：{why}"
@@ -584,7 +584,7 @@ impl Bridge {
                 // 对齐：1xx 无正文，先剥逐跳头，再删这两个 framing 头。
                 // （101 是协议切换的**最终**响应，走下面正常响应路径。）
                 if code.starts_with('1') && code != "101" {
-                    nfrp_common::http_relay::strip_hop_by_hop(&mut r);
+                    frpx_common::http_relay::strip_hop_by_hop(&mut r);
                     r.remove("content-length");
                     r.remove("transfer-encoding");
                     io.stream.write_all(&r.to_bytes()).await?;
@@ -664,7 +664,7 @@ impl Bridge {
             // 全量剥过了 —— 这又是"两条路径只加固了一条"。
             //
             // 顺序：**先剥、再写我们自己的 `Connection`**（否则刚写的会被剥掉）。
-            nfrp_common::http_relay::strip_hop_by_hop(&mut resp);
+            frpx_common::http_relay::strip_hop_by_hop(&mut resp);
             if gzip_ce {
                 // Go Transport 自己加了 AE 并拿到 CE:gzip 时删掉 CE/CL。
                 resp.remove("content-encoding");
@@ -1229,7 +1229,7 @@ impl Bridge {
         // 与 OIDC / 控制连接共用同一套 ServerName 规则：剥 IPv6 方括号与 `%zone`
         // （scoped IPv6 的 `%` 不是 DNS 名的一部分），并兼容 `idp.123` 这类
         // 末段全数字的合法 DNS 名。
-        let name = nfrp_common::httpc::tls_server_name(host)
+        let name = frpx_common::httpc::tls_server_name(host)
             .map_err(|e| anyhow!("上游地址 {host} 不能用作 TLS 名字：{e}"))?;
         let conn = tokio::time::timeout(
             UPSTREAM_DIAL_TIMEOUT,
@@ -1710,7 +1710,7 @@ async fn relay_h2_gzip_response_body<S: AsyncRead + Unpin>(
 }
 
 /// 从 `ProxyConfig` 里构造桥接插件（`plugin::Plugin::from_proxy` 用）。
-pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge> {
+pub fn build(kind: &str, p: &frpx_common::config::ProxyConfig) -> Result<Bridge> {
     let c = BridgeConfig {
         local_addr: p.plugin_local_addr.clone(),
         host_rewrite: p.plugin_host_header_rewrite.clone(),
@@ -1732,7 +1732,7 @@ pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge>
 /// 这三个插件要在 frpc 侧终止 TLS。证书语义对齐上游 `transport.NewServerTLSConfig`：
 ///
 /// * `crtPath` / `keyPath` **任一为空**（都空或只配一个）→ 自动生成一张自签名
-///   证书（进程内缓存，复用 [`nfrp_common::frp::tls::server_config`]）。上游
+///   证书（进程内缓存，复用 [`frpx_common::frp::tls::server_config`]）。上游
 ///   `httpsserver.New` / `tls2raw` 都是 `if crtPath == "" || keyPath == ""`
 ///   就调 `NewServerTLSConfig`，而后者同样在任一为空时忽略两个路径并生成
 ///   随机自签。只配一个路径的配置在上游**不会**报错，也不会读取那个路径；
@@ -1936,7 +1936,7 @@ mod tests {
             ("[::1]:8443", "::1", true),
             ("idp.123:443", "idp.123", false),
         ] {
-            let name = nfrp_common::httpc::tls_server_name(host_part(addr)).unwrap();
+            let name = frpx_common::httpc::tls_server_name(host_part(addr)).unwrap();
             assert_eq!(name.to_str(), expected, "{addr} 的 TLS 名字不对");
             assert_eq!(
                 matches!(name, rustls::pki_types::ServerName::IpAddress(_)),
@@ -1973,7 +1973,7 @@ mod tests {
     /// （只取第一个同名头、垃圾值静默变 None），与上游的解读可能不一致。
     #[test]
     fn 客户端插件路径必须做请求_framing_校验() {
-        use nfrp_common::http_relay::validate_request_framing as check;
+        use frpx_common::http_relay::validate_request_framing as check;
 
         // 合法请求：三种形态都该放行
         for ok in [
@@ -2031,7 +2031,7 @@ mod tests {
     /// 服务端会全部吸收，而客户端把 `x-secret` 等**原样泄漏给公网访客**。
     #[test]
     fn 客户端响应侧必须剥掉全部逐跳头() {
-        use nfrp_common::http_relay::strip_hop_by_hop;
+        use frpx_common::http_relay::strip_hop_by_hop;
 
         let mut resp = parts(&[
             "HTTP/1.1 200 OK",
@@ -2173,7 +2173,7 @@ mod tests {
         let b = Bridge {
             in_tls: Some(Arc::new(
                 rustls::ServerConfig::builder_with_provider(
-                    nfrp_common::frp::tls::crypto_provider(),
+                    frpx_common::frp::tls::crypto_provider(),
                 )
                 .with_safe_default_protocol_versions()
                 .unwrap()
@@ -2273,7 +2273,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use nfrp_common::http_relay::find_subslice;
+    use frpx_common::http_relay::find_subslice;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2353,7 +2353,7 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let h = tokio::spawn(async move {
             let (s, _) = l.accept().await.expect("假上游 accept 失败");
-            let s = TlsAcceptor::from(nfrp_common::frp::tls::server_config().unwrap())
+            let s = TlsAcceptor::from(frpx_common::frp::tls::server_config().unwrap())
                 .accept(s)
                 .await
                 .expect("假上游 TLS 握手失败");
@@ -2745,7 +2745,7 @@ mod tests {
     fn tmp_cert(tag: &str) -> (String, String) {
         let k = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         // 带上 pid：并行跑多份 cargo test 时不会写同一对 crt/key 文件。
-        let dir = std::env::temp_dir().join(format!("nfrp-plugin-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frpx-plugin-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let crt = dir.join("crt.pem");
         let key = dir.join("key.pem");
@@ -3433,7 +3433,7 @@ mod tests {
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("与插件做 TLS 握手失败");
@@ -3457,7 +3457,7 @@ mod tests {
 
     /// `tls2raw` 配了 `proxyProtocolVersion`：TLS 握手完成、拨通 `localAddr`
     /// 之后必须先写 PROXY 头，再转发明文业务字节（官方
-    /// `TLS2RawPlugin.Handle` 的行为；此前 NFRP 完全没写）。
+    /// `TLS2RawPlugin.Handle` 的行为；此前 FrpX 完全没写）。
     #[tokio::test]
     async fn tls2raw_先写_proxy_头再转发业务字节() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3465,7 +3465,7 @@ mod tests {
 
         let src: SocketAddr = "203.0.113.7:4321".parse().unwrap();
         let dst: SocketAddr = "127.0.0.1:18080".parse().unwrap();
-        let header = nfrp_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
+        let header = frpx_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
         let expected_header = header.clone();
         let expected_len = expected_header.len();
         let payload = b"raw-bytes-not-http";
@@ -3491,7 +3491,7 @@ mod tests {
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("与插件做 TLS 握手失败");
@@ -3516,7 +3516,7 @@ mod tests {
             &payload[..],
             "PROXY 头之后才是明文业务字节"
         );
-        let (decoded, n) = nfrp_common::proxy_protocol::decode_v2(&got).unwrap();
+        let (decoded, n) = frpx_common::proxy_protocol::decode_v2(&got).unwrap();
         assert_eq!(n, expected_len);
         assert_eq!(decoded.src(), Some(src));
         assert_eq!(decoded.dst(), Some(dst));
@@ -3559,7 +3559,7 @@ mod tests {
         });
         // 客户端这一侧按 TLS 连（插件是 frpc 侧的 TLS 服务端）。
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("与插件做 TLS 握手失败");
@@ -3605,7 +3605,7 @@ mod tests {
         });
         // 客户端默认不校验证书（与官方 frpc 一致），能握手即证明自签证书生效。
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("空证书插件应能完成 TLS 握手");
@@ -3698,7 +3698,7 @@ mod tests {
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("只配一个路径的自签插件应能完成 TLS 握手");
@@ -3733,7 +3733,7 @@ mod tests {
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("与插件做 TLS 握手失败");
@@ -3777,7 +3777,7 @@ mod tests {
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+        let tls = TlsConnector::from(frpx_common::frp::tls::client_config().unwrap())
             .connect(name, cli)
             .await
             .expect("与插件做 TLS 握手失败");
@@ -3874,7 +3874,7 @@ mod tests {
     // ==================================================================
 
     fn tls_cfg_with_alpn(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
-        let mut cfg = (*nfrp_common::frp::tls::client_config().unwrap()).clone();
+        let mut cfg = (*frpx_common::frp::tls::client_config().unwrap()).clone();
         cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Arc::new(cfg)
     }

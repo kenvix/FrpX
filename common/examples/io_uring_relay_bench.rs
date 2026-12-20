@@ -3,13 +3,13 @@
 //! 用法（Linux + feature）：
 //!
 //! ```text
-//! cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-uring -- \
+//! cargo run --release -p frpx-common --example io_uring_relay_bench --features io-uring -- \
 //!     --mib=256 --runs=3 --slots=2 --buf=131072
 //! ```
 //!
 //! 拓扑：source TcpStream -> relay TcpStream(a) | TcpStream(b) -> sink TcpStream。
 //! 单向搬运 `--mib` MiB；同时比较：
-//! * `epoll`：`relay_between` 在 `NFRP_IO_URING=off` 下的原路径；
+//! * `epoll`：`relay_between` 在 `FRPX_IO_URING=off` 下的原路径；
 //! * `uring-fixed`：`relay_tcp_io_uring_with_stats`（READ_FIXED/WRITE_FIXED + 注册缓冲）；
 //! * `uring-rw`：同上但 `fixed_buffers=false`（普通 READ/WRITE）；
 //! * `uring-splice`：`IORING_OP_SPLICE` 零拷贝路径（socket → pipe → socket，
@@ -21,7 +21,7 @@
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 mod bench {
-    use nfrp_common::io_uring_relay::{relay_tcp_io_uring_with_stats, IoUringConfig, IoUringStats};
+    use frpx_common::io_uring_relay::{relay_tcp_io_uring_with_stats, IoUringConfig, IoUringStats};
     use std::io;
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -215,8 +215,8 @@ mod bench {
             match backend {
                 Backend::Epoll => {
                     // 显式关掉 io_uring，确保测的是原 epoll 路径。
-                    std::env::set_var("NFRP_IO_URING", "off");
-                    let r = nfrp_common::util::relay_between(&mut relay_a, &mut relay_b).await;
+                    std::env::set_var("FRPX_IO_URING", "off");
+                    let r = frpx_common::util::relay_between(&mut relay_a, &mut relay_b).await;
                     Ok::<_, io::Error>((r?, IoUringStats::default()))
                 }
                 Backend::UringFixed | Backend::UringRw | Backend::UringSplice => {

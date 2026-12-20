@@ -29,14 +29,14 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use nfrp_common::frp::{
+use frpx_common::frp::{
     conn::FrpConn,
     msg::{constant_time_eq, FrpMessage, StartWorkConn},
     stream::BoxStream,
 };
 // HTTP 报文的读写原语住在 common 里 —— 客户端的 http2http / https2http 那组插件
 // 需要**一模一样**的能力（读头、按框架读体、原样转发），复制一份就得修两遍 bug。
-use nfrp_common::http_relay::{
+use frpx_common::http_relay::{
     body_length, is_chunked, relay_body, relay_fixed, relay_until_eof, strip_hop_by_hop,
     wants_keep_alive, wants_upgrade, HeadParts, HttpIo,
 };
@@ -275,7 +275,7 @@ where
     S: AsyncRead + Unpin,
 {
     let mut sink = tokio::io::sink();
-    nfrp_common::http_relay::relay_request_body(io, &mut sink, req).await
+    frpx_common::http_relay::relay_request_body(io, &mut sink, req).await
 }
 
 fn bad_request_response() -> Vec<u8> {
@@ -1134,7 +1134,7 @@ where
         // 处理方式与客户端 `plugin_bridge.rs` 一致：**自己回一个 100**，
         // 不把中间态转发给上游（那要处理"响应先于请求体"的重排序，不值得）。
         // 回完保留 `Expect` 头继续转发给上游（官方 Go ReverseProxy 实测上游
-        // 能收到 `Expect: 100-continue`；旧 NFRP 删掉它，上游请求头与官方不同）。
+        // 能收到 `Expect: 100-continue`；旧 FrpX 删掉它，上游请求头与官方不同）。
         if req
             .get("expect")
             .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
@@ -1243,7 +1243,7 @@ where
         let Some((route, _)) =
             table.lookup_match(&host_header, &path, auth_user.as_deref(), VhostKind::Http)
         else {
-            debug!(%peer, host = %nfrp_common::util::LogSafe(&host_header), path = %path, "没有匹配的 http 代理");
+            debug!(%peer, host = %frpx_common::util::LogSafe(&host_header), path = %path, "没有匹配的 http 代理");
             if is_connect {
                 visitor_out
                     .write_all(&simple_response(
@@ -1694,7 +1694,7 @@ where
 
     // 隧道是裸字节，读 / 写两半需要重新合回一条流。
     let mut visitor = io.stream.unsplit(visitor_out);
-    let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
+    let r = frpx_common::util::relay_between(&mut visitor, &mut upstream).await;
     record_bytes(registry, &route.proxy_name, route.kind.label(), &r);
     if let Err(e) = r {
         debug!(%peer, "HTTP CONNECT 隧道中断：{e}");
@@ -1772,7 +1772,7 @@ const POOL_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 /// 是否启用后端 work-conn 复用。
 ///
 /// 默认开启（对齐官方 `http.Transport` 的 `MaxIdleConnsPerHost` /
-/// `IdleConnTimeout` 语义）；设 `NFRP_HTTP_UPSTREAM_POOL=0`（或
+/// `IdleConnTimeout` 语义）；设 `FRPX_HTTP_UPSTREAM_POOL=0`（或
 /// `false` / `off` / `no`）可退回旧行为「每个请求一条工作连接」，便于排障 /
 /// A-B 对照。环境变量只读一次。
 fn upstream_pool_enabled_from(raw: Option<&str>) -> bool {
@@ -1785,7 +1785,7 @@ fn upstream_pool_enabled_from(raw: Option<&str>) -> bool {
 fn upstream_pool_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        upstream_pool_enabled_from(std::env::var("NFRP_HTTP_UPSTREAM_POOL").ok().as_deref())
+        upstream_pool_enabled_from(std::env::var("FRPX_HTTP_UPSTREAM_POOL").ok().as_deref())
     })
 }
 
@@ -1801,7 +1801,7 @@ struct Upstream {
 /// 给 HTTP 上游工作流套一层字节统计。
 ///
 /// 官方 HTTP proxy 用 `StatsConn` 统计 workConn 的读写字节并写入
-/// `frp_server_traffic_{in,out}`。NFRP 的 HTTP 上游池会复用同一条 workConn
+/// `frp_server_traffic_{in,out}`。FrpX 的 HTTP 上游池会复用同一条 workConn
 /// 承载多条请求，所以不能等连接关闭时一次性结算 —— 这里在每次 `poll_read`
 /// / `poll_write` 成功后立刻把字节记到同一套原子计数器（旧 `bytes_*` 与
 /// 按代理 `traffic_*` 同步增加）。
@@ -1895,7 +1895,7 @@ struct PoolKey {
     epoch: u64,
     enc: bool,
     comp: bool,
-    limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
+    limiter: Option<Arc<frpx_common::throttle::SharedLimiter>>,
 }
 
 impl PoolKey {
@@ -2721,7 +2721,7 @@ where
             }
             Poll::Pending => {
                 // 写请求体失败常常是「后端提前回 413 后立刻关连接」：写错误与
-                // 响应头到达存在时间竞态（Round 29 官方对齐实测 NFRP 约 1/30
+                // 响应头到达存在时间竞态（Round 29 官方对齐实测 FrpX 约 1/30
                 // 只先看到写错误 → 误走 404，而官方稳定 413）。给响应头一个
                 // 很短的宽限再读一次完整头；真没有响应时最多多等 200ms 才回 404。
                 match tokio::time::timeout(Duration::from_millis(200), up.read_head()).await {
@@ -2741,7 +2741,7 @@ where
         }
         if !head_ready {
             // 官方 ReverseProxy：请求体读取/写入错误会让 Transport 报错，
-            // ErrorHandler 回 404（例如 malformed chunked body → 404）；旧 NFRP
+            // ErrorHandler 回 404（例如 malformed chunked body → 404）；旧 FrpX
             // 直接把访客连接关掉（0 字节），与官方不同。这里按官方回 not-found。
             debug!(%peer, "请求体帧/转发错误且无提前响应，按官方 ErrorHandler 回 404：{e:#}");
             visitor_out
@@ -2874,7 +2874,7 @@ where
         }
         // 与最终响应同口径先校验 framing（1xx 无正文，校验直接放行），再剥
         // 逐跳头、去掉 1xx 上不该出现的 framing 头。
-        if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
+        if let Err(why) = frpx_common::http_relay::validate_response_framing(&resp) {
             warn!(%peer, proxy = %route.proxy_name, "1xx 响应 framing 不合法，拒绝转发：{why}");
             visitor_out
                 .write_all(&not_found_response_for(opts, request_version))
@@ -3062,7 +3062,7 @@ where
     //
     // 注意顺序：必须在**剥逐跳头之前**校验 —— 因为 `Connection` 里点名的
     // 头会被剥掉，而 framing 判定要看到原始报头。
-    if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
+    if let Err(why) = frpx_common::http_relay::validate_response_framing(&resp) {
         warn!(%peer, proxy = %route.proxy_name, "响应 framing 不合法，拒绝转发：{why}");
         visitor_out
             .write_all(&not_found_response_for(opts, request_version))
@@ -3265,7 +3265,7 @@ where
     let body_result: anyhow::Result<()> = {
         let resp_body = async {
             if decode_gzip {
-                nfrp_common::http_relay::relay_gzip_body(
+                frpx_common::http_relay::relay_gzip_body(
                     up,
                     visitor_out,
                     upstream_chunked,
@@ -3347,7 +3347,7 @@ where
 ///   的首帧、上游紧跟 101 头的首帧，以及 103 之后提前到达的字节都可能已经
 ///   躺在缓冲里）；不交出去就会永久丢失。
 /// * 再把拆开的读 / 写半 `unsplit` 回完整流，用与 CONNECT 相同的
-///   [`nfrp_common::util::relay_between`] 做双向对拷（保留半关闭与单方向
+///   [`frpx_common::util::relay_between`] 做双向对拷（保留半关闭与单方向
 ///   出错时的收尾语义）。
 /// * 101 之后不套 `vhostHTTPTimeout`：升级连接本来就是长连接，空闲是正常
 ///   的；等待 101 报头的那段时间仍受该超时约束（在 [`forward_attempt`] 里）。
@@ -3383,7 +3383,7 @@ where
 
     let mut visitor = io.stream.unsplit(visitor_out);
     let mut upstream = upstream.read.stream.unsplit(upstream.write);
-    let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
+    let r = frpx_common::util::relay_between(&mut visitor, &mut upstream).await;
     if let Err(e) = &r {
         debug!(%peer, proxy = %route.proxy_name, "HTTP 101 升级隧道中断：{e}");
     }
@@ -3399,7 +3399,7 @@ mod tests {
     use crate::registry::ServerLimits;
     use crate::vhost::router::tests::{route_of, table_with};
     use crate::vhost::router::VhostRoute;
-    use nfrp_common::http_relay::{find_subslice, MAX_HEAD};
+    use frpx_common::http_relay::{find_subslice, MAX_HEAD};
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -3467,7 +3467,7 @@ mod tests {
             let (up_srv, mut up_cli) = duplex(64 * 1024);
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
             let table = Arc::new(table_with(vec![route_of(
                 &client,
@@ -3524,7 +3524,7 @@ mod tests {
             let (up_srv, mut up_cli) = duplex(64 * 1024);
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
             let table = Arc::new(table_with(vec![route_of(
                 &client,
@@ -3596,7 +3596,7 @@ mod tests {
             let (up_srv, mut up_cli) = duplex(64 * 1024);
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
             let locations = [format!("/public{ws}")];
             let location_refs: Vec<&str> = locations.iter().map(String::as_str).collect();
@@ -3664,7 +3664,7 @@ mod tests {
             let (up_srv, mut up_cli) = duplex(64 * 1024);
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
             let table = Arc::new(table_with(vec![route_of(
                 &client,
@@ -3965,7 +3965,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
 
         let table = Arc::new(table_with(vec![route_of(
@@ -4085,7 +4085,7 @@ mod tests {
     }
 
     /// Round 29 回归：`Transfer-Encoding` 与 `Content-Length` 同时出现时，
-    /// 官方 Go 口径是 **TE 覆盖 CL、转发前删掉 CL**（不再是旧 NFRP 的 400）。
+    /// 官方 Go 口径是 **TE 覆盖 CL、转发前删掉 CL**（不再是旧 FrpX 的 400）。
     /// 仍然必须防止 CL.TE 走私：上游只能收到 `Transfer-Encoding: chunked`，
     /// 不能同时看到 CL。
     #[tokio::test]
@@ -4095,7 +4095,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
 
         let table = Arc::new(table_with(vec![Arc::new(VhostRoute {
@@ -4178,7 +4178,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
 
         let table = Arc::new(table_with(vec![Arc::new(VhostRoute {
@@ -4255,7 +4255,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
 
         let table = Arc::new(table_with(vec![Arc::new(VhostRoute {
@@ -4331,7 +4331,7 @@ mod tests {
         let (up_srv, _up_cli) = duplex(64 * 1024);
         let paired = client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         assert!(paired.is_none(), "没有排队的用户连接时它应该进空闲池");
 
@@ -4400,7 +4400,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let table = Arc::new(table_with(vec![route_of(
             &client,
@@ -4447,7 +4447,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
 
         let table = Arc::new(table_with(vec![Arc::new(VhostRoute {
@@ -4722,7 +4722,7 @@ mod tests {
     /// 这里把生产表达式原样复制一份来断言 —— 表达式一改，测试就红。
     #[test]
     fn 响应侧_te_判定必须与请求侧同口径() {
-        use nfrp_common::http_relay::{is_chunked, transfer_encoding_is_unsupported, HeadParts};
+        use frpx_common::http_relay::{is_chunked, transfer_encoding_is_unsupported, HeadParts};
 
         // `HeadParts::parse` 收的是**按行切好的** `&[String]`
         let resp_with = |te: &str| -> HeadParts {
@@ -4813,7 +4813,7 @@ mod tests {
     /// 也是走私链的起点。
     #[test]
     fn 响应侧_chunked_identity_不得被判为可安全分帧() {
-        use nfrp_common::http_relay::{is_chunked, HeadParts};
+        use frpx_common::http_relay::{is_chunked, HeadParts};
 
         let lines: Vec<String> = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity"
             .split("\r\n")
@@ -4854,7 +4854,7 @@ mod tests {
             user_conn_timeout,
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn_limit,
             backlog_limit,
             0,
@@ -4942,7 +4942,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let table = Arc::new(table_with(vec![route_of(
             &client,
@@ -5116,7 +5116,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -5178,7 +5178,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -5219,7 +5219,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -5273,7 +5273,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -5328,7 +5328,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(10))).await;
@@ -5398,7 +5398,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(10))).await;
@@ -5473,7 +5473,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let client_for_assert = client.clone();
@@ -5560,7 +5560,7 @@ mod tests {
     /// 只能消耗**一条**工作连接 —— 等价于后端只 accept 一次。
     ///
     /// Round 11 探针里，官方 frps 0.72.1 对同一访客 socket 的两条后续 GET
-    /// backend accepts = 0（复用了已建立的连接），NFRP 基线是 2。这里只预置
+    /// backend accepts = 0（复用了已建立的连接），FrpX 基线是 2。这里只预置
     /// 一条工作连接：第二条请求若不复用，就会等到 `userConnTimeout` 后回 404。
     #[tokio::test]
     async fn keep_alive_两条请求只消耗一条工作连接_accept_count为1() {
@@ -5569,7 +5569,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let client_for_assert = client.clone();
         let (mut visitor, task) =
@@ -5632,7 +5632,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let table = Arc::new(table_with(vec![route_of(
             &client,
@@ -5692,7 +5692,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -5744,7 +5744,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -5799,7 +5799,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let (mut visitor, task) =
@@ -5913,7 +5913,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let client_for_assert = client.clone();
@@ -5976,7 +5976,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let client_for_assert = client.clone();
@@ -6033,7 +6033,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let (mut visitor, task) =
@@ -6075,7 +6075,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let (mut visitor, task) =
@@ -6135,7 +6135,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let client_for_assert = client.clone();
@@ -6189,7 +6189,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -6276,7 +6276,7 @@ mod tests {
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
         let (mut visitor, task) =
@@ -6395,7 +6395,7 @@ mod tests {
         for up_srv in [old_srv, new_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
         }
 
@@ -6586,8 +6586,8 @@ mod tests {
     async fn nlink_resume_adoption_purges_http_upstream_pool_and_uses_new_backend() {
         use crate::pool::WorkItem;
         use crate::serve::register_proxy;
-        use nfrp_common::config::ServerConfig;
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::config::ServerConfig;
+        use frpx_common::frp::msg::NewProxy;
 
         let registry = Arc::new(Registry::unlimited());
         let table = Arc::new(VhostTable::default());
@@ -6618,7 +6618,7 @@ mod tests {
         let (old_srv, mut old_backend) = duplex(64 * 1024);
         client.submit_work(WorkItem::new(FrpConn::new(
             Box::pin(old_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) = spawn_vhost_http_with_table(
             table.clone(),
@@ -6668,7 +6668,7 @@ mod tests {
         let (new_srv, mut new_backend) = duplex(64 * 1024);
         client.submit_work(WorkItem::new(FrpConn::new(
             Box::pin(new_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         visitor
             .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
@@ -6717,8 +6717,8 @@ mod tests {
     async fn nlink_resume_adoption_discards_inflight_old_upstream_after_purge() {
         use crate::pool::WorkItem;
         use crate::serve::register_proxy;
-        use nfrp_common::config::ServerConfig;
-        use nfrp_common::frp::msg::NewProxy;
+        use frpx_common::config::ServerConfig;
+        use frpx_common::frp::msg::NewProxy;
 
         let registry = Arc::new(Registry::unlimited());
         let table = Arc::new(VhostTable::default());
@@ -6748,7 +6748,7 @@ mod tests {
         let (old_srv, mut old_backend) = duplex(64 * 1024);
         client.submit_work(WorkItem::new(FrpConn::new(
             Box::pin(old_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) = spawn_vhost_http_with_table(
             table.clone(),
@@ -6797,7 +6797,7 @@ mod tests {
         let (new_srv, mut new_backend) = duplex(64 * 1024);
         client.submit_work(WorkItem::new(FrpConn::new(
             Box::pin(new_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
 
         // 现在才让第一条请求的旧响应返回；这条旧 work-conn 不得重新入池。
@@ -6856,7 +6856,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -6932,7 +6932,7 @@ mod tests {
             let (up_srv, mut up_cli) = duplex(64 * 1024);
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
-                nfrp_common::frp::WireVersion::V1,
+                frpx_common::frp::WireVersion::V1,
             )));
             let (mut visitor, task) =
                 spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -6997,7 +6997,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -7050,7 +7050,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let client_for_assert = client.clone();
         let (mut visitor, task) =
@@ -7162,7 +7162,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -7224,7 +7224,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         // 超时故意压短：若把 101 当 1xx 继续读，200ms 后会多写一个 504。
         let (mut visitor, task) =
@@ -7345,7 +7345,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         // 超时压到 150ms：既覆盖「等 101 报头」的预算，也验证 101 之后的空闲
         // 不会被这个 HTTP 超时误杀。
@@ -7476,7 +7476,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(150))).await;
@@ -7518,7 +7518,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(150))).await;
@@ -7565,7 +7565,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -7610,7 +7610,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(800))).await;
@@ -7676,7 +7676,7 @@ mod tests {
         let (up_srv, up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut up_cli_r, mut up_cli_w) = tokio::io::split(up_cli);
 
@@ -7836,7 +7836,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(256 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let mut rw = route_of(&client, "rw", "rw.example.com", &["/"]);
         Arc::get_mut(&mut rw).unwrap().rewrite_host = "rewritten.internal".to_string();
@@ -7999,7 +7999,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let mut auth = route_of(&client, "auth", "auth.example.com", &["/"]);
         Arc::get_mut(&mut auth).unwrap().http_user = "u".to_string();
@@ -8063,7 +8063,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let mut auth = route_of(&client, "auth", "auth.example.com", &["/"]);
         Arc::get_mut(&mut auth).unwrap().http_user = "u".to_string();
@@ -8585,7 +8585,7 @@ mod tests {
     }
 
     /// F1：请求体 chunked 帧非法（`zz\r\n...`）→ 官方 ReverseProxy 的
-    /// ErrorHandler 回 404；旧 NFRP 直接关连接（0 字节）。
+    /// ErrorHandler 回 404；旧 FrpX 直接关连接（0 字节）。
     #[tokio::test]
     async fn r29_malformed_chunked_request_body_returns_404() {
         let registry = Arc::new(Registry::unlimited());
@@ -8593,7 +8593,7 @@ mod tests {
         let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
@@ -8685,7 +8685,7 @@ mod tests {
         let (up_srv, up_cli) = duplex(256 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
         )));
         let (visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;

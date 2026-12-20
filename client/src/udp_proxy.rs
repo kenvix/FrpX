@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use nfrp_common::frp::{
+use frpx_common::frp::{
     conn::FrpConn,
     msg::{FrpMessage, Ping, UdpAddr, UdpPacket},
 };
@@ -37,7 +37,7 @@ type SessionKey = (std::net::IpAddr, u16, String);
 type Sessions = Arc<Mutex<HashMap<SessionKey, SessionTx>>>;
 
 fn session_key(remote: &UdpAddr) -> Option<SessionKey> {
-    let ip = nfrp_common::frp::msg::canonicalize_udp_ip(remote.ip.parse().ok()?);
+    let ip = frpx_common::frp::msg::canonicalize_udp_ip(remote.ip.parse().ok()?);
     let zone = if ip.is_ipv6() {
         remote.zone.clone()
     } else {
@@ -59,7 +59,7 @@ pub async fn run(
     // visitor 会话的首个数据报**前拼一帧 PROXY 头（不单独发一包）。
     proxy_protocol_version: Option<&str>,
 ) -> Result<()> {
-    let local: SocketAddr = nfrp_common::dns::resolve_addr_with(dns_server, &local_addr)
+    let local: SocketAddr = frpx_common::dns::resolve_addr_with(dns_server, &local_addr)
         .await
         .with_context(|| format!("解析内网 UDP 地址 {local_addr} 失败"))?;
     info!(proxy = %proxy_name, %local, "UDP 工作连接已建立");
@@ -264,12 +264,12 @@ fn build_proxy_protocol_header(
     version: &str,
 ) -> Result<Vec<u8>> {
     if version.eq_ignore_ascii_case("v1") {
-        Ok(nfrp_common::proxy_protocol::encode_v1(src, dst)?)
+        Ok(frpx_common::proxy_protocol::encode_v1(src, dst)?)
     } else {
-        Ok(nfrp_common::proxy_protocol::encode_v2(
+        Ok(frpx_common::proxy_protocol::encode_v2(
             src,
             dst,
-            nfrp_common::proxy_protocol::Transport::Datagram,
+            frpx_common::proxy_protocol::Transport::Datagram,
         )?)
     }
 }
@@ -347,17 +347,17 @@ mod tests {
             .await
             .expect("等待首包超时")
             .expect("读取首包失败");
-        let (header, consumed) = nfrp_common::proxy_protocol::decode_v2(&buf[..n])
+        let (header, consumed) = frpx_common::proxy_protocol::decode_v2(&buf[..n])
             .expect("首包应以合法的 v2 PROXY 头开头");
         match header {
-            nfrp_common::proxy_protocol::Header::Proxy {
+            frpx_common::proxy_protocol::Header::Proxy {
                 src,
                 dst,
                 transport,
             } => {
                 assert_eq!(
                     transport,
-                    nfrp_common::proxy_protocol::Transport::Datagram,
+                    frpx_common::proxy_protocol::Transport::Datagram,
                     "UDP 的 v2 PROXY 头必须是 DGRAM，不能是 STREAM"
                 );
                 assert_eq!(src, remote.to_socket().unwrap());

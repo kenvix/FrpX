@@ -19,13 +19,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
-use nfrp_common::frp::conn::{
+use frpx_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+use frpx_common::frp::conn::{
     client_handshake_with_run_id, server_handshake_authz_ext, ServerAccept,
 };
-use nfrp_common::frp::msg::NfrpCaps;
-use nfrp_common::frp::WireVersion;
-use nfrp_common::security::{AuthProvider, CompiledRbac, Credential, RbacConfig, RoleConfig};
+use frpx_common::frp::msg::FrpxCaps;
+use frpx_common::frp::WireVersion;
+use frpx_common::security::{AuthProvider, CompiledRbac, Credential, RbacConfig, RoleConfig};
 
 fn verifier() -> Arc<OidcVerifier> {
     OidcVerifier::new(ServerOidcConfig {
@@ -84,7 +84,7 @@ async fn oidc_empty_sub_cannot_claim_named_rbac_role_via_login_user() {
             "admin", // 客户端自报值，未经验签
             &empty_metas(),
             0,
-            NfrpCaps::default(),
+            FrpxCaps::default(),
             None,
             None,
         )
@@ -159,7 +159,7 @@ async fn oidc_empty_sub_without_rbac_still_logs_in_but_clears_login_user() {
             "admin",
             &empty_metas(),
             0,
-            NfrpCaps::default(),
+            FrpxCaps::default(),
             None,
             None,
         )
@@ -240,7 +240,7 @@ async fn oidc_empty_sub_only_gets_wildcard_or_default_role() {
                 "admin",
                 &empty_metas(),
                 0,
-                NfrpCaps::default(),
+                FrpxCaps::default(),
                 None,
                 None,
             )
@@ -321,7 +321,7 @@ async fn oidc_nonempty_sub_still_overrides_login_user() {
             "admin",
             &empty_metas(),
             0,
-            NfrpCaps::default(),
+            FrpxCaps::default(),
             None,
             None,
         )
@@ -384,7 +384,7 @@ async fn token_mode_still_authorizes_login_user() {
             "alice",
             &empty_metas(),
             0,
-            NfrpCaps::default(),
+            FrpxCaps::default(),
             None,
             None,
         )

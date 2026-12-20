@@ -32,16 +32,16 @@ The boundary is therefore fixed:
 
 ## Version detection
 
-WebSocket / HTTP Upgrade `GET` request lines are sniffed first on the main port; other connections are then classified as one of four protocol-version handshakes using only the first byte:
+WebSocket / HTTP Upgrade `GET` request lines are sniffed first on the main port. Other connections first compare the full 8-byte NLink preamble `FRPXLNK1`; when it matches, those 8 bytes are consumed and the following bytes identify the official protocol:
 
-| First byte | Verdict | Basis |
+| Test | Verdict | Notes |
 |---|---|---|
-| `0x4E` (`N`) | **NLink** | magic `NFRPLNK1` |
+| full 8-byte `FRPXLNK1` | **NLink preamble** | consumed before identifying the official handshake below |
 | `0x46` (`F`) | **v2** | magic `FRP\0\x02\r\n` |
 | `0x16` | **v1 over TLS** | first byte of a TLS ClientHello |
 | anything else | **v1 plaintext** | parsed as `[1 byte type][8 byte big-endian length][JSON]` |
 
-The three constants never overlap: v1 JSON starts with `{`, v2 starts with `F`, NLink starts with `N`. Detection involves no heuristic.
+The 8-byte NLink preamble does not collide with any standard frp handshake prefix. After it, official v1/v2 are still distinguished by the first byte / magic above (v1 JSON starts with `{`, TLS starts with `0x16`). Detection involves no heuristic.
 
 The probe always reads **8 bytes** (`max(NLink magic, v2 magic)`). An earlier implementation filled only 7 bytes (the v2 magic length) and then sliced to 8, so a client that sent 7 bytes and stopped could trigger an out-of-bounds panic. That bug is fixed and covered by the regression test `首帧不足时_detect_version_报错而不是_panic`.
 
@@ -52,7 +52,7 @@ The capability declaration rides in front of the first standard message, and the
 ```text
 frpc                                             frps
  │                                                │
- ├─ [8]  NFRPLNK1      magic                      │
+ ├─ [8]  FRPXLNK1      magic                      │
  ├─ [1]  ver = 1       extension version          │
  ├─ [8]  caps          capability bitmap (u64 BE) │
  ├─ [16] session_id    process-level connection id│
@@ -93,7 +93,7 @@ A peer that does not recognise a `kind` or `tag` must skip it rather than fail. 
 
 | Capability | Carrier | Notes |
 |---|---|---|
-| Native QUIC transport and connection migration | separate ALPN `nfrp-nlink` | bucketed apart from standard frp `nfrp-frp`; both can share one UDP port |
+| Native QUIC transport and connection migration | separate ALPN `frpx-nlink` | bucketed apart from standard frp `frp`; both can share one UDP port |
 | Multiplexing | QUIC streams | one QUIC connection carries several tunnels, free of TCP head-of-line blocking |
 | Session resume | `session_id` + one-time token + server-side table | keeps entries for `resume_ttl` seconds (default 30), restoring listeners, ports, vhosts and visitors |
 | ResumeCommit v2 encoding | `TAG_COMMIT_NAMES_V2`, negotiated via the `resume-commit-v2` capability | length-prefixed and unambiguous; sent only when the server echoes the bit, with a safe legacy fallback for old servers |
@@ -117,7 +117,7 @@ Resume preserves the session identity, listeners, ports, vhosts and visitors —
 A client may change its configuration while disconnected. After a successful resume it must report the proxies that still exist, and the server reclaims everything not mentioned. The frame is `ResumeCommit`, which supports two list encodings:
 
 - **legacy**: names in `TAG_DETAIL` separated by `\n`. Names must be non-empty, contain no `\n` / `\r`, fit inside one chunk budget, and have no leading or trailing whitespace (0.7.10 old servers `trim` every name).
-- **v2**: the length-prefixed list in `TAG_COMMIT_NAMES_V2` (magic `NFRPCMT2`, count, then `u32` length + bytes per name). It carries names containing newlines / carriage returns, leading or trailing whitespace, empty names, or oversized names losslessly; names may span chunks and are reassembled by the server.
+- **v2**: the length-prefixed list in `TAG_COMMIT_NAMES_V2` (magic `FRPXCMT2`, count, then `u32` length + bytes per name). It carries names containing newlines / carriage returns, leading or trailing whitespace, empty names, or oversized names losslessly; names may span chunks and are reassembled by the server.
 
 The sender uses v2 only when the server echoed the `resume-commit-v2` capability bit (`CAP_RESUME_COMMIT_V2`; declared automatically whenever `resume` is enabled, no separate setting needed) in `LoginResp._nlink.caps`; ordinary lists always stay on legacy regardless of negotiation. A 0.7.10 / 0.7.11 server does not know the new tag and reads only `TAG_DETAIL`; when that is missing it sees an empty list and closes every proxy in the session. Therefore, when the list contains any name legacy cannot represent safely and v2 was not negotiated, the client **skips reconciliation entirely**: it sends no frame, so the old server conservatively keeps all old proxies until its grace period / `resume_ttl` reclaims them instead of tearing down live proxies. Ordinary lists still reconcile immediately over legacy on old servers.
 

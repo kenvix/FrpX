@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Result;
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{conn::FrpConn, msg::FrpMessage, stream::BoxStream},
 };
@@ -74,7 +74,7 @@ fn client_with(conn_limit: Limit, registry: &Registry) -> Arc<ClientState> {
         Duration::from_secs(10),
         Default::default(),
         false,
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
         conn_limit,
         backlog,
         0,
@@ -97,7 +97,7 @@ fn client_named(run_id: &str, registry: &Registry) -> Arc<ClientState> {
         Duration::from_secs(10),
         Default::default(),
         false,
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
         Limit::unlimited(),
         backlog,
         0,
@@ -138,7 +138,7 @@ fn limits_from_映射全部上限字段() {
 async fn visitor_reject_文案带详情并计数() {
     let registry = Registry::unlimited();
     let (server_io, _peer_io) = tokio::io::duplex(4096);
-    let mut conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+    let mut conn = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
     let before = registry.metrics().visitor_rejected.get();
 
     let err = reject(&mut conn, "web", "代理名不存在".to_string(), &registry)
@@ -157,8 +157,8 @@ async fn visitor_reject_文案带详情并计数() {
 async fn visitor_reject_with_对端只看脱敏文案() {
     let registry = Registry::unlimited();
     let (server_io, peer_io) = tokio::io::duplex(4096);
-    let mut server = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
-    let mut peer = FrpConn::new(Box::pin(peer_io), nfrp_common::frp::WireVersion::V1);
+    let mut server = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
+    let mut peer = FrpConn::new(Box::pin(peer_io), frpx_common::frp::WireVersion::V1);
 
     let err = reject_with(
         &mut server,
@@ -191,8 +191,8 @@ async fn visitor_reject_with_对端只看脱敏文案() {
 async fn visitor_reject_with_缺省回详情() {
     let registry = Registry::unlimited();
     let (server_io, peer_io) = tokio::io::duplex(4096);
-    let mut server = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
-    let mut peer = FrpConn::new(Box::pin(peer_io), nfrp_common::frp::WireVersion::V1);
+    let mut server = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
+    let mut peer = FrpConn::new(Box::pin(peer_io), frpx_common::frp::WireVersion::V1);
 
     let err = reject_with(
         &mut server,
@@ -227,8 +227,8 @@ async fn 未认证闸门排满后排队超时放弃() {
 
 // ---- allowPorts / maxPortsPerClient ----
 
-fn tcp_proxy(name: &str, port: u16) -> nfrp_common::frp::msg::NewProxy {
-    nfrp_common::frp::msg::NewProxy {
+fn tcp_proxy(name: &str, port: u16) -> frpx_common::frp::msg::NewProxy {
+    frpx_common::frp::msg::NewProxy {
         proxy_name: name.to_string(),
         proxy_type: "tcp".to_string(),
         remote_port: port,
@@ -243,7 +243,7 @@ async fn allow_ports_拦下白名单外的端口() {
     let client = client_with(Limit::unlimited(), &registry);
     let cfg = Arc::new(ServerConfig {
         bind_addr: "127.0.0.1".into(),
-        allow_ports: nfrp_common::config::parse_port_ranges("20000-30000,8443").unwrap(),
+        allow_ports: frpx_common::config::parse_port_ranges("20000-30000,8443").unwrap(),
         ..Default::default()
     });
 
@@ -275,7 +275,7 @@ async fn allow_ports_放行白名单内的端口() {
     let client = client_with(Limit::unlimited(), &registry);
     let cfg = Arc::new(ServerConfig {
         bind_addr: "300.300.300.300".into(),
-        allow_ports: nfrp_common::config::parse_port_ranges("20000-30000").unwrap(),
+        allow_ports: frpx_common::config::parse_port_ranges("20000-30000").unwrap(),
         ..Default::default()
     });
 
@@ -344,7 +344,7 @@ async fn 没填端口时从白名单自动分配() {
     let registry = Arc::new(Registry::unlimited());
     let client = client_with(Limit::unlimited(), &registry);
     let cfg = Arc::new(ServerConfig {
-        allow_ports: nfrp_common::config::parse_port_ranges("20000-30000").unwrap(),
+        allow_ports: frpx_common::config::parse_port_ranges("20000-30000").unwrap(),
         ..Default::default()
     });
 
@@ -446,11 +446,11 @@ fn admit_user_queues_when_no_idle_work_conn() {
     assert_eq!(registry.metrics().conns_rejected.get(), 0);
 }
 
-/// 只有 `nfrp` 自研协议会被拒；v1 / v2 都放行 ——
+/// 只有 `frpx` 自研协议会被拒；v1 / v2 都放行 ——
 /// 服务端本来就按魔术字自动识别对端，同一端口同时服务两种客户端。
 #[test]
 fn ensure_protocol_allows_both_frp_wire_versions() {
-    use nfrp_common::config::Protocol;
+    use frpx_common::config::Protocol;
     // 默认就是 frp-v1（跟随官方 frpc 的默认值）
     let mut cfg = ServerConfig::default();
     assert_eq!(cfg.protocol, Protocol::FrpV1);
@@ -459,7 +459,7 @@ fn ensure_protocol_allows_both_frp_wire_versions() {
     cfg.protocol = Protocol::FrpV2;
     assert!(ensure_protocol(&cfg).is_ok(), "v2 也必须被接受");
 
-    cfg.protocol = Protocol::NFrp;
+    cfg.protocol = Protocol::FrpX;
     assert!(ensure_protocol(&cfg).is_err());
 }
 
@@ -621,7 +621,7 @@ async fn 已停止或已被替换的客户端拒绝迟到注册() {
 /// `max_clients` 拒绝时，OIDC pending 绑定不能留表，也不能覆盖已有绑定。
 #[tokio::test]
 async fn oidc_max_clients_拒绝时不提交_subject_绑定() {
-    use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+    use frpx_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
 
     let verifier = OidcVerifier::new(ServerOidcConfig {
         issuer: "https://idp.test".into(),
@@ -642,22 +642,22 @@ async fn oidc_max_clients_拒绝时不提交_subject_绑定() {
     {
         let sec = registry.security();
         *sec.auth.write().unwrap_or_else(|e| e.into_inner()) =
-            nfrp_common::security::AuthProvider::Oidc(verifier.clone());
+            frpx_common::security::AuthProvider::Oidc(verifier.clone());
     }
     let _keep = registry
         .insert(client_named("already-online", &registry))
         .expect("第一个客户端应当能登记");
     let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
-    let conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+    let conn = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
     let res = handle_control(
         conn,
-        nfrp_common::frp::msg::Login::default(),
+        frpx_common::frp::msg::Login::default(),
         "run-over-limit".into(),
         false,
         Default::default(),
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
         "127.0.0.1:41000".parse().unwrap(),
-        nfrp_common::security::Role::unrestricted(),
+        frpx_common::security::Role::unrestricted(),
         Arc::new(ServerConfig::default()),
         registry.clone(),
         Some(pending),
@@ -677,7 +677,7 @@ async fn oidc_max_clients_拒绝时不提交_subject_绑定() {
 /// 由 `ClientGuard` 清掉。
 #[tokio::test]
 async fn oidc_控制会话登记后提交绑定_退出时清理() {
-    use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+    use frpx_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
 
     let verifier = OidcVerifier::new(ServerOidcConfig {
         issuer: "https://idp.test".into(),
@@ -692,19 +692,19 @@ async fn oidc_控制会话登记后提交绑定_退出时清理() {
     {
         let sec = registry.security();
         *sec.auth.write().unwrap_or_else(|e| e.into_inner()) =
-            nfrp_common::security::AuthProvider::Oidc(verifier.clone());
+            frpx_common::security::AuthProvider::Oidc(verifier.clone());
     }
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+    let conn = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
     let task = tokio::spawn(handle_control(
         conn,
-        nfrp_common::frp::msg::Login::default(),
+        frpx_common::frp::msg::Login::default(),
         "run-ok".into(),
         false,
         Default::default(),
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
         "127.0.0.1:41001".parse().unwrap(),
-        nfrp_common::security::Role::unrestricted(),
+        frpx_common::security::Role::unrestricted(),
         Arc::new(ServerConfig::default()),
         registry.clone(),
         Some(pending),
@@ -785,15 +785,15 @@ async fn 服务端带宽限流真的生效且双向不丢字节() {
 
     let mut pending = test_pending("bw-server", None);
     pending.stream = Box::pin(user_server);
-    pending.bandwidth_limiter = Some(Arc::new(nfrp_common::throttle::SharedLimiter::new(rate)));
+    pending.bandwidth_limiter = Some(Arc::new(frpx_common::throttle::SharedLimiter::new(rate)));
     let work = crate::pool::WorkItem::new(FrpConn::new(
         Box::pin(work_server),
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
     ));
     let registry_for_task = registry.clone();
     let bridge_task = tokio::spawn(async move { bridge(pending, work, &registry_for_task).await });
 
-    let mut work_conn = FrpConn::new(Box::pin(work_client), nfrp_common::frp::WireVersion::V1);
+    let mut work_conn = FrpConn::new(Box::pin(work_client), frpx_common::frp::WireVersion::V1);
     match work_conn
         .recv_msg()
         .await
@@ -804,7 +804,7 @@ async fn 服务端带宽限流真的生效且双向不丢字节() {
         other => panic!("期望 StartWorkConn，得到 {}", other.name()),
     }
     let (stream, leftover) = work_conn.into_stream();
-    let mut echo_stream = nfrp_common::frp::stream::PrefixedStream::new(leftover, stream);
+    let mut echo_stream = frpx_common::frp::stream::PrefixedStream::new(leftover, stream);
     let payload = vec![0x5Au8; 20_000];
     let echo_len = payload.len();
     let echo_task = tokio::spawn(async move {
@@ -899,7 +899,7 @@ impl AsyncWrite for EofTap {
 async fn open_eof_mux(
     port: u16,
 ) -> (
-    nfrp_common::frp::mux::MuxSession,
+    frpx_common::frp::mux::MuxSession,
     Arc<std::sync::atomic::AtomicBool>,
 ) {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -912,7 +912,7 @@ async fn open_eof_mux(
         eof: eof.clone(),
     };
     (
-        nfrp_common::frp::mux::MuxSession::new(Box::pin(tap), None),
+        frpx_common::frp::mux::MuxSession::new(Box::pin(tap), None),
         eof,
     )
 }
@@ -947,7 +947,7 @@ async fn wait_eof(eof: &Arc<std::sync::atomic::AtomicBool>, timeout: Duration) -
 /// 伪造工作连接身份令牌。
 #[test]
 fn oidc无token时_nlink身份与续传密钥使用随机密钥() {
-    use nfrp_common::{
+    use frpx_common::{
         nlink::{
             session::{IdentityKey, ResumeKey},
             ConnectionId,
@@ -1086,7 +1086,7 @@ fn free_udp_port() -> u16 {
 /// 会话仍然存活（见 round 6 审计 `cross-cutting.md`）。
 #[tokio::test]
 async fn quic_登录前超过两条流时关闭会话() {
-    use nfrp_common::frp::{quic, wire::MAGIC_V2};
+    use frpx_common::frp::{quic, wire::MAGIC_V2};
 
     let qport = free_udp_port();
     let cfg = ServerConfig {
@@ -1127,10 +1127,10 @@ async fn quic_登录前超过两条流时关闭会话() {
     server.abort();
 }
 
-/// NLink 的独立 QUIC 监听（`nfrp-nlink` ALPN）必须走同一套登录前闸门。
+/// NLink 的独立 QUIC 监听（`frpx-nlink` ALPN）必须走同一套登录前闸门。
 #[tokio::test]
 async fn nlink_quic_登录前超过两条流时关闭会话() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::quic,
         nlink::{ALPN, MAGIC},
     };
@@ -1181,7 +1181,7 @@ async fn nlink_quic_登录前超过两条流时关闭会话() {
 /// 用短阈值直接驱动 `serve_quic_connection_with`，避免测试等 30 秒。
 #[tokio::test]
 async fn quic_登录期限内未登录的空闲会话被关闭() {
-    use nfrp_common::frp::quic;
+    use frpx_common::frp::quic;
 
     let endpoint = quic::listen(&"127.0.0.1:0".parse().expect("addr"))
         .await
@@ -1219,7 +1219,7 @@ async fn quic_登录期限内未登录的空闲会话被关闭() {
 /// 仍能以 `Bypassed` 无限开流、绕过 2 流/30 秒闸门与 `PREAUTH_MAX`。
 #[tokio::test]
 async fn yamux_max_clients拒绝后登录前流预算仍生效() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{conn, mux::MuxSession, wire::MAGIC_V2, WireVersion},
         security::Credential,
     };
@@ -1334,10 +1334,10 @@ async fn start_core_test_server(
 
 /// 在给定 mux 会话上做一次普通（非 NLink）v2 登录。
 async fn login_plain_mux(
-    mux: &nfrp_common::frp::mux::MuxSession,
+    mux: &frpx_common::frp::mux::MuxSession,
     previous_run_id: Option<&str>,
 ) -> (FrpConn, String) {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{conn, WireVersion},
         security::Credential,
     };
@@ -1379,7 +1379,7 @@ async fn 登录闸门_未实际登记前不永久提交且可回滚() {
     use super::conn::SessionLoginGate;
 
     let (srv, _cli) = tokio::io::duplex(4096);
-    let mut acc = nfrp_common::frp::mux::serve(Box::pin(srv), None);
+    let mut acc = frpx_common::frp::mux::serve(Box::pin(srv), None);
     let gate = SessionLoginGate::new_with_close(acc.close_handle());
 
     // 成功 LoginResp 已写：provisional 期间并发流免闸。
@@ -1434,7 +1434,7 @@ async fn yamux_登录闸门provisional超时回滚后重新武装截止() {
     use super::conn::{wait_next_mux_stream, NextMuxStream, SessionLoginGate};
 
     let (srv, _cli) = tokio::io::duplex(4096);
-    let mut acc = nfrp_common::frp::mux::serve(Box::pin(srv), None);
+    let mut acc = frpx_common::frp::mux::serve(Box::pin(srv), None);
     let gate = SessionLoginGate::new_with_close(acc.close_handle());
     gate.mark_login_resp("late-register", true);
     let short_deadline = tokio::time::Instant::now() + Duration::from_millis(60);
@@ -1512,7 +1512,7 @@ async fn yamux_控制退出后旧会话立即关闭() {
 /// 可用（不能误关新控制）。
 #[tokio::test]
 async fn yamux_同run_id替换后旧会话立即关闭新会话仍可用() {
-    use nfrp_common::frp::msg::{FrpMessage, Ping};
+    use frpx_common::frp::msg::{FrpMessage, Ping};
 
     let cfg = ServerConfig {
         bind_addr: "127.0.0.1".into(),
@@ -1572,7 +1572,7 @@ async fn yamux_同run_id替换后旧会话立即关闭新会话仍可用() {
 /// （旧实现只 break 接受循环，TCP 还要等 ~30s 空闲 / 握手超时）。
 #[tokio::test]
 async fn yamux_登录前第三条流立即关闭会话() {
-    use nfrp_common::frp::wire::MAGIC_V2;
+    use frpx_common::frp::wire::MAGIC_V2;
     use tokio::io::AsyncWriteExt;
 
     let cfg = ServerConfig {
@@ -1605,7 +1605,7 @@ async fn yamux_登录前第三条流立即关闭会话() {
 /// 否则登录前 2 流 / 30 秒网关就被绕过（官方只在控制登录时 `markLoggedIn`）。
 #[tokio::test]
 async fn yamux_工作连接不替代控制登录置位登录闸门() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{
             conn,
             msg::{FrpMessage, NewWorkConn},
@@ -1625,7 +1625,7 @@ async fn yamux_工作连接不替代控制登录置位登录闸门() {
     let registry = Arc::new(Registry::unlimited());
     let (port, server) = start_core_test_server(cfg, registry.clone()).await;
 
-    // victim：默认 NfrpCaps（不要求 workConnCred，官方 frpc 风格，空凭证走同源 IP）。
+    // victim：默认 FrpxCaps（不要求 workConnCred，官方 frpc 风格，空凭证走同源 IP）。
     let (victim_mux, _victim_eof) = open_eof_mux(port).await;
     let vstream = victim_mux.open_stream().await.expect("victim 控制流");
     let (victim_ctrl, run_id, _, _) = tokio::time::timeout(
@@ -1691,7 +1691,7 @@ async fn yamux_工作连接不替代控制登录置位登录闸门() {
 #[cfg(feature = "nlink")]
 #[tokio::test]
 async fn yamux_登录resp后并发流不再误触登录前上限() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{conn, WireVersion},
         nlink::{
             frame::Preamble, Caps, ConnectionId, CAP_IDENTITY, CAP_RESUME, CAP_RESUME_COMMIT_V2,
@@ -1807,7 +1807,7 @@ async fn yamux_登录resp后并发流不再误触登录前上限() {
 #[cfg(feature = "nlink")]
 #[tokio::test]
 async fn yamux_nlink续传被拒后仍受登录前流预算约束() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{conn, msg::FrpMessage, wire::MAGIC_V2, WireVersion},
         nlink::{frame::Preamble, Caps, ConnectionId, CAP_RESUME, FLAG_RESUME},
         security::Credential,
@@ -1898,7 +1898,7 @@ async fn yamux_nlink续传被拒后仍受登录前流预算约束() {
 /// 关闭句柄，`handle_control` 退出后 gate 永久已登录（无 30 秒截止、流无限）。
 #[tokio::test]
 async fn quic_控制退出后关闭整条会话() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{conn, quic, WireVersion},
         security::Credential,
     };
@@ -1962,7 +1962,7 @@ async fn quic_控制退出后关闭整条会话() {
 /// （不能只丢控制流，把 gate 留在半登录 / 无截止状态）。
 #[tokio::test]
 async fn quic_登录被max_clients拒绝后关闭会话() {
-    use nfrp_common::{
+    use frpx_common::{
         frp::{conn, msg::FrpMessage, quic, WireVersion},
         security::Credential,
     };
@@ -2048,7 +2048,7 @@ async fn quic_登录被max_clients拒绝后关闭会话() {
 #[tokio::test]
 async fn 登录闸门_quic未接纳控制失败关闭连接() {
     use super::conn::SessionLoginGate;
-    use nfrp_common::frp::quic;
+    use frpx_common::frp::quic;
 
     let endpoint = quic::listen(&"127.0.0.1:0".parse().expect("addr"))
         .await
@@ -2088,7 +2088,7 @@ async fn 登录闸门_quic未接纳控制失败关闭连接() {
 #[tokio::test]
 async fn quic_多控制流_先结束一条不能关掉仍在运行的另一条() {
     use super::conn::SessionLoginGate;
-    use nfrp_common::frp::quic;
+    use frpx_common::frp::quic;
 
     let endpoint = quic::listen(&"127.0.0.1:0".parse().expect("addr"))
         .await
@@ -2148,7 +2148,7 @@ async fn quic_多控制流_先结束一条不能关掉仍在运行的另一条()
 /// 线上命名空间与审计读的都是这个字段，不能是客户端自报值。
 #[tokio::test]
 async fn oidc_空_sub_登录后_session_user_是已验证_sub_不是自报_admin() {
-    use nfrp_common::{
+    use frpx_common::{
         auth::oidc::{OidcVerifier, ServerOidcConfig},
         frp::{conn, WireVersion},
         security::{AuthMethod, AuthProvider, Credential, RoleConfig},
@@ -2256,18 +2256,18 @@ fn free_loopback_port() -> u16 {
 
 /// 起一个已过 OIDC 认证的 `handle_control` 控制会话（跳过握手以单独测线上名
 /// 归一化）。`login_user` 是 OIDC 认证后**生效**的 `Login.user`（即 subject）；
-/// `nfrp` 为 `Some` 模拟 NFRP 客户端，`None` 模拟官方 frpc（不发 `_nfrp`）。
+/// `frpx` 为 `Some` 模拟 FrpX 客户端，`None` 模拟官方 frpc（不发 `_frpx`）。
 #[allow(clippy::type_complexity)]
 async fn spawn_oidc_control_for_wire_test(
     run_id: &str,
     login_user: &str,
-    nfrp: Option<nfrp_common::frp::msg::NfrpCaps>,
+    frpx: Option<frpx_common::frp::msg::FrpxCaps>,
 ) -> (
     Arc<ClientState>,
     FrpConn,
     tokio::task::JoinHandle<Result<()>>,
 ) {
-    use nfrp_common::{
+    use frpx_common::{
         auth::oidc::{OidcVerifier, ServerOidcConfig},
         security::{AuthMethod, AuthProvider, Role},
     };
@@ -2287,12 +2287,12 @@ async fn spawn_oidc_control_for_wire_test(
     registry.set_security(Arc::new(sec));
 
     let (server_io, client_io) = tokio::io::duplex(128 * 1024);
-    let server = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
-    let client = FrpConn::new(Box::pin(client_io), nfrp_common::frp::WireVersion::V1);
-    let login = nfrp_common::frp::msg::Login {
+    let server = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
+    let client = FrpConn::new(Box::pin(client_io), frpx_common::frp::WireVersion::V1);
+    let login = frpx_common::frp::msg::Login {
         user: login_user.into(),
         client_id: format!("cid-{run_id}"),
-        nfrp,
+        frpx,
         ..Default::default()
     };
     let task = tokio::spawn(handle_control(
@@ -2301,7 +2301,7 @@ async fn spawn_oidc_control_for_wire_test(
         run_id.to_string(),
         false,
         Default::default(),
-        nfrp_common::frp::WireVersion::V1,
+        frpx_common::frp::WireVersion::V1,
         "127.0.0.1:40000".parse().unwrap(),
         Role::unrestricted(),
         cfg,
@@ -2318,7 +2318,7 @@ async fn spawn_oidc_control_for_wire_test(
     panic!("OIDC 会话 `{run_id}` 未在超时内登记");
 }
 
-async fn recv_new_proxy_resp(client: &mut FrpConn) -> nfrp_common::frp::msg::NewProxyResp {
+async fn recv_new_proxy_resp(client: &mut FrpConn) -> frpx_common::frp::msg::NewProxyResp {
     let msg = tokio::time::timeout(Duration::from_secs(3), client.recv_msg())
         .await
         .expect("等待 NewProxyResp 超时")
@@ -2330,14 +2330,14 @@ async fn recv_new_proxy_resp(client: &mut FrpConn) -> nfrp_common::frp::msg::New
     }
 }
 
-/// **NS+OC（官方 frpc + NFRP OIDC 服务端）**：官方 frpc 在 OIDC 下仍按自己
+/// **NS+OC（官方 frpc + FrpX OIDC 服务端）**：官方 frpc 在 OIDC 下仍按自己
 /// 配置的顶层 `user` 拼线上名（默认空 ⇒ `echo`），且不认 `LoginResp.user`。
-/// NFRP 服务端把 `Login.user` 覆盖成 subject 后，不能用 subject 给线上名补
+/// FrpX 服务端把 `Login.user` 覆盖成 subject 后，不能用 subject 给线上名补
 /// 前缀；否则 `NewProxyResp.proxy_name` 变成 `subject.echo`，官方 frpc
 /// 的 `StartProxy("subject.echo")` 找不到本地 `echo` ⇒ 隧道无数据。
 #[tokio::test]
 async fn oidc_官方客户端线上名不能被_sub_前缀改写() {
-    use nfrp_common::frp::msg::CloseProxy;
+    use frpx_common::frp::msg::CloseProxy;
 
     let (client_state, mut client, task) =
         spawn_oidc_control_for_wire_test("run-oidc-official-wire", "alice", None).await;
@@ -2345,7 +2345,7 @@ async fn oidc_官方客户端线上名不能被_sub_前缀改写() {
     assert_eq!(
         client_state.wire_user(),
         "",
-        "官方 frpc（无 _nfrp）不认 LoginResp.user：线上名前缀必须原样接受，不拿 sub 补"
+        "官方 frpc（无 _frpx）不认 LoginResp.user：线上名前缀必须原样接受，不拿 sub 补"
     );
 
     // 官方 frpc 默认 user=""：发 `echo`，服务端必须原样注册 / 回显。
@@ -2401,23 +2401,23 @@ async fn oidc_官方客户端线上名不能被_sub_前缀改写() {
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 }
 
-/// **NS+NC（NFRP OIDC 客户端）**：NFRP 客户端按 `LoginResp.user` 回显的 subject
+/// **NS+NC（FrpX OIDC 客户端）**：FrpX 客户端按 `LoginResp.user` 回显的 subject
 /// 拼线上名；服务端仍必须按 subject 归一并保留旧的“原始名补前缀”行为。
 #[tokio::test]
-async fn oidc_nfrp_客户端线上名保持_sub_前缀() {
-    let caps = nfrp_common::frp::msg::NfrpCaps {
+async fn oidc_frpx_客户端线上名保持_sub_前缀() {
+    let caps = frpx_common::frp::msg::FrpxCaps {
         work_conn_cred: true,
         ..Default::default()
     };
     let (client_state, mut client, task) =
-        spawn_oidc_control_for_wire_test("run-oidc-nfrp-wire", "alice", Some(caps)).await;
+        spawn_oidc_control_for_wire_test("run-oidc-frpx-wire", "alice", Some(caps)).await;
     assert_eq!(
         client_state.wire_user(),
         "alice",
-        "NFRP OIDC 客户端按 LoginResp.user(subject) 拼全名，服务端沿用 subject 前缀"
+        "FrpX OIDC 客户端按 LoginResp.user(subject) 拼全名，服务端沿用 subject 前缀"
     );
 
-    // NFRP 客户端实际发的是 `{subject}.{name}`；不能叠成 alice.alice.echo。
+    // FrpX 客户端实际发的是 `{subject}.{name}`；不能叠成 alice.alice.echo。
     let port = free_loopback_port();
     client
         .send_msg(&FrpMessage::NewProxy(tcp_proxy("alice.echo", port)))
@@ -2427,7 +2427,7 @@ async fn oidc_nfrp_客户端线上名保持_sub_前缀() {
     assert_eq!(resp.proxy_name, "alice.echo");
     assert!(client_state.has_proxy("alice.echo"));
 
-    // 老 NFRP 客户端 / 手写报文只发原始名：仍按 subject 补全（保持旧行为）。
+    // 老 FrpX 客户端 / 手写报文只发原始名：仍按 subject 补全（保持旧行为）。
     let port2 = free_loopback_port();
     client
         .send_msg(&FrpMessage::NewProxy(tcp_proxy("raw", port2)))
@@ -2453,7 +2453,7 @@ async fn oidc_nfrp_客户端线上名保持_sub_前缀() {
 async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒绝() {
     use crate::pool::WorkItem;
     use crate::visitor::VisitorEntry;
-    use nfrp_common::{
+    use frpx_common::{
         auth::oidc::{OidcVerifier, ServerOidcConfig},
         frp::{
             conn,
@@ -2562,7 +2562,7 @@ async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒�
     let (vis_srv, vis_peer) = tokio::io::duplex(64 * 1024);
     let server_vis = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
     let mut visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
-    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let ts = frpx_common::util::now_unix_secs() as i64;
     let task = tokio::spawn(super::work::handle_visitor(
         server_vis,
         NewVisitorConn {
@@ -2635,7 +2635,7 @@ async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒�
     let (vis_srv, vis_peer) = tokio::io::duplex(64 * 1024);
     let server_vis = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
     let mut visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
-    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let ts = frpx_common::util::now_unix_secs() as i64;
     let named_task = tokio::spawn(super::work::handle_visitor(
         server_vis,
         NewVisitorConn {

@@ -4,7 +4,7 @@
 //! 官方默认值来自 `pkg/config/v1/common.go` 的 `QUICOptions.Complete()`：
 //! keepalivePeriod=10、maxIdleTimeout=30、maxIncomingStreams=100000。
 
-use nfrp_common::config::{parse_client_toml, parse_server_toml};
+use frpx_common::config::{parse_client_toml, parse_server_toml};
 
 #[test]
 fn client_transport_quic_options_are_hoisted() {

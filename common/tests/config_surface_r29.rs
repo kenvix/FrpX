@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use nfrp_common::config::{parse_client_toml, ClientConfig};
+use frpx_common::config::{parse_client_toml, ClientConfig};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -11,7 +11,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-r29-surface-{tag}-{}-{nanos}",
+        "frpx-r29-surface-{tag}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -26,7 +26,7 @@ fn slash(p: &std::path::Path) -> String {
 /// 官方 legacy INI 主配置的 `includes`：`legacy.ParseClientConfig` 用
 /// `getIncludeContents` 把 include 文件原文拼进主 INI 缓冲区，再交给
 /// `LoadAllProxyConfsFromIni` —— include 里只有代理段，**不要求 `[common]`**。
-/// NFRP 原先因 `is_legacy_ini` 要求 `[common]`，把这些 include 当 TOML 解析而
+/// FrpX 原先因 `is_legacy_ini` 要求 `[common]`，把这些 include 当 TOML 解析而
 /// 报 `invalid string expected`（官方 verify rc0）。
 #[test]
 fn legacy_include_files_are_parsed_as_ini_without_common() {
@@ -94,7 +94,7 @@ fn legacy_include_files_are_parsed_as_ini_without_common() {
 
 /// TOML 主配置的 include 走官方 `LoadConfigureFromFile`（TOML/JSON/YAML 解码），
 /// **不会**识别 legacy INI：include 里写 `[common]` 在官方 strict 下是未知字段
-/// （实测官方报错）。NFRP 原先的 `is_legacy_ini` 特判会放行，现改为只有 legacy
+/// （实测官方报错）。FrpX 原先的 `is_legacy_ini` 特判会放行，现改为只有 legacy
 /// 主配置才按 INI 解析 include。
 #[test]
 fn toml_include_with_legacy_common_is_rejected() {
@@ -146,7 +146,7 @@ fn toml_include_with_legacy_common_is_rejected() {
 
 /// 官方 `ProxyBackend.Complete()` 把 LocalIP 缺省补齐 127.0.0.1、LocalPort 保持
 /// 0；`[[proxies]]` 只写 `name/type/remotePort`（省略 localIP/localPort）是
-/// 合法官方配置。NFRP 原先只在插件代理上补 `127.0.0.1:0`，非插件代理报
+/// 合法官方配置。FrpX 原先只在插件代理上补 `127.0.0.1:0`，非插件代理报
 /// `missing field local_addr`。
 #[test]
 fn proxy_local_ip_port_defaults_match_official_complete() {
@@ -197,7 +197,7 @@ fn proxy_local_ip_port_defaults_match_official_complete() {
 
 /// 官方 `validateProxyBaseConfigForClient`：`proxyProtocolVersion` 只接受
 /// 大小写精确的 `""` / `"v1"` / `"v2"`。`"V2"` / `" v1 "` 在官方 verify 被拒
-/// （实测 v0.72.1）；NFRP 原先 `eq_ignore_ascii_case` + trim 会接受。
+/// （实测 v0.72.1）；FrpX 原先 `eq_ignore_ascii_case` + trim 会接受。
 #[test]
 fn proxy_protocol_version_is_case_and_space_exact() {
     for (value, ok) in [

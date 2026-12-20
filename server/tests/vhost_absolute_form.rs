@@ -19,7 +19,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn,
@@ -29,7 +29,7 @@ use nfrp_common::{
     security::Credential,
     util,
 };
-use nfrp_server::{serve_on, Registry};
+use frpx_server::{serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -274,7 +274,7 @@ async fn start_backed_server_on(
         token: TOKEN.into(),
         vhost_http_port: Some(http_port),
         vhost_http_timeout: 1,
-        http_sys: nfrp_common::config::HttpSysConfig {
+        http_sys: frpx_common::config::HttpSysConfig {
             enable: http_sys,
             ..Default::default()
         },
@@ -1131,7 +1131,7 @@ async fn upstream_error_status_matches_official_raw_and_httpsys() {
                     assert!(!r.contains("内网服务响应超时"), "{ctx}");
                 }
                 "hint103_close" => {
-                    // HTTP.sys consumes 1xx itself; raw NFRP must forward the
+                    // HTTP.sys consumes 1xx itself; raw FrpX must forward the
                     // interim 103 exactly like official frps.
                     if !http_sys {
                         let first = r.lines().next().unwrap_or("");

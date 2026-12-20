@@ -10,13 +10,13 @@
 //! * `vhostHTTPTimeout`：负数回落官方默认 60 秒；
 //! * `userConnTimeout`：负数 = 立即超时（Go `time.After(负数)`）；
 //! * `natholeAnalysisDataReserveHours`：负数 = 记录立即过期；
-//! * `udpPacketSize`：负数 = 未设置（NFRP 不 panic，退回默认 65507）；
+//! * `udpPacketSize`：负数 = 未设置（FrpX 不 panic，退回默认 65507）；
 //! * `transport.quic.{keepalivePeriod,maxIdleTimeout,maxIncomingStreams}`：
 //!   官方同样是不带无符号约束的 Go `int`，负数按未设置回落默认。
 
 use std::time::Duration;
 
-use nfrp_common::config::{clamp_udp_packet_size, parse_client_toml, parse_server_toml};
+use frpx_common::config::{clamp_udp_packet_size, parse_client_toml, parse_server_toml};
 
 #[test]
 fn client_signed_int_fields_keep_official_negative_values() {
@@ -89,14 +89,14 @@ transport.quic.maxIncomingStreams = -1
     assert_eq!(cfg.quic_max_incoming_streams, -1);
 
     // 官方运行期语义：
-    // `NewHTTPReverseProxy` 对 <= 0 回落默认 60s；NFRP 保留 0=不限，负值回落 60s。
+    // `NewHTTPReverseProxy` 对 <= 0 回落默认 60s；FrpX 保留 0=不限，负值回落 60s。
     assert_eq!(cfg.vhost_http_timeout(), Some(Duration::from_secs(60)));
     // 官方 `time.After(负数 * time.Second)` 立即到期。
     assert_eq!(cfg.user_conn_timeout(), Duration::ZERO);
-    // 负数/0 都当未设置 → NFRP 默认 65507（不会像 Go 的负长度 panic）。
+    // 负数/0 都当未设置 → FrpX 默认 65507（不会像 Go 的负长度 panic）。
     assert_eq!(
         clamp_udp_packet_size(cfg.udp_packet_size),
-        nfrp_common::config::MAX_UDP_PACKET_SIZE
+        frpx_common::config::MAX_UDP_PACKET_SIZE
     );
 
     let cfg = parse_server_toml(

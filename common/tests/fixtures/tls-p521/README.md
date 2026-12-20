@@ -9,7 +9,7 @@
 | `server-p521.pem` | secp521r1 | P-521 服务端叶（CN=localhost，SAN `localhost` / `127.0.0.1`，serverAuth），由该 CA 签发 |
 | `server-p521.key` / `server-p521-sec1.key` | secp521r1 | 同一把 P-521 服务端私钥的 PKCS#8 与 SEC1 两种 PEM 编码 |
 | `server-p384-by-p521ca.pem` / `server-p384.key` | secp384r1 / P-384 | P-384 服务端叶，由 **P-521 CA** 签发（验证 P-521 CA 签名路径） |
-| `client-p521.pem` / `client-p521.key` | secp521r1 | P-521 mTLS 客户端叶（CN=nfrp-p521-client，clientAuth），由该 CA 签发 |
+| `client-p521.pem` / `client-p521.key` | secp521r1 | P-521 mTLS 客户端叶（CN=frpx-p521-client，clientAuth），由该 CA 签发 |
 
 用 OpenSSL 3.4 生成。关键点：CA 与叶证书用 `-sha512`（ecdsa-with-SHA512），
 P-521 私钥经 `openssl pkey -traditional` 另存一份 SEC1；`server.ext` 包含

@@ -8,6 +8,24 @@
 > 每条列出问题、结论与回归测试名；找不到可命名的测试时写「未标注」，不拿
 > e2e 名称去冒充单元测试。
 
+## [1.4.0] - 2026-12-20
+
+### Added
+
+- **多档构建选项**：保留默认 `release`（全局 `z` + 热点依赖 `O3`）及原有无后缀资产名的同时，为 Linux/OpenWrt 的 `linux-amd64`（x86_64）、`linux-arm64`（aarch64）、`linux-arm-hf`（ARMv7 硬浮点）、`linux-mipsle`、`linux-mips` 新增 `performance`（Rust 目标 crate 全局 `opt-level=3`，性能优先）与 `min-size`（全局 `opt-level="s"`，对应 LLVM `-Os` 档，体积优先）构建。`min-size` 会把 `frpx-common` 与加密/压缩热点依赖从继承的 `O3` 显式重置为 `s`，保留 release 的 fat LTO、`codegen-units=1`、`panic=abort`、`strip`。Windows、Android 仍仅发布默认档。归档名为 `frpx-<variant>-<platform>.tar.gz`，OpenWrt 包为 `frpx-<variant>_<version>_<arch>.ipk`。
+- **MIPS 极限体积档**：`linux-mipsle` / `linux-mips` 在上述两档之外额外发布 `min-size-oz`，Rust 目标 crate 全局 `opt-level="z"`（对应 LLVM `-Oz` 档）。三档配置与选型见 [docs/build-profiles.md](docs/build-profiles.md)；原生 C 依赖、构建脚本与真机性能/内存需按各自工具链实测。
+- **UPX 条件压缩与互斥 OpenWrt 包**：仅 `min-size` / `min-size-oz` 在发布流水线尝试固定版本 UPX 5.3.1（`--no-env --best --lzma`）；只有压缩成功、`upx -t` 通过、`upx -d` 还原后的 SHA-256 与原件相同且严格小于原字节时才原子替换，每个二进制独立判定，失败、未变小或自检失败均保留原文件（`replace_failed` 硬失败）。`upx -t`/`-d` 只验证自解压完整性，不代替目标机/qemu 运行与资源测试；压缩后启动需要解压，可能增加启动时间、首次峰值内存并失去代码页共享。`ipk` 的 `Package` 为 `frpx-performance` / `frpx-min-size` / `frpx-min-size-oz`，变体声明 `Provides: frpx`、`Conflicts: frpx`，同一设备只装一个档位。`scripts/minify_binaries.py` 带单元测试；OpenWrt 安装器支持 `FRPX_VARIANT`，并同时识别 `SHA256SUMS` 与 `SHA256SUMS.txt`。
+
+### Changed
+
+- **品牌与标识统一为 FrpX**：crate、构建产物与命令改为 `frpx-common`、`frpx-server`、`frpx-client`，发行包统一 `frpx-*`（`frpx-linux-*.tar.gz`、`frpx-android.zip`、`frpx-src.tar.gz`、`frpx_<version>_<arch>.ipk`）；发行包/容器内可执行文件仍叫 `frps` / `frpc`。systemd/Wintun 示例与默认服务名、配置目录、环境变量统一为 `frpx` / `FRPX_*`（原有封禁/HoneyPot 的 `FRPX_*` 不变）。Prometheus 扩展指标改为 `frpx_*` / `frpxclient_*`，`go_info` 版本标签改为 `rust-frpx-*`。管理写请求头改为 `X-Frpx-Client` / `X-Frpx-Csrf`，原生列表/状态协商参数改为 `?format=frpx` / `?envelope=frpx`。私有能力字段 `_frpx` 与 NLink 标识 `FRPXLNK1` / `FRPXCMT2` / `FRPXKNOCK` / `frpx-nlink` 同步迁移；1.3.0 与本版混用时私有增强能力可能回退，NLink 两端需同时升级，标准 frp 的公开 ALPN 仍为 `frp`。仓库与文档站点统一到 `kenvix/FrpX` / `kenvix.github.io/FrpX`。
+- **全新纯图形网络主题 Logo（Orbital Relay／轨道中继）**：替换旧粉色 N 图标，以发光经纬线地球、连接路由节点与中继枢纽的轨道光弧表达全球网络与转发；仓库 32–512 px PNG、文档站 favicon/导航标及仪表盘登录/顶栏内嵌标志同步更新，文档主题强调色改为与 Logo 一致的薄荷/青色。
+- **版本**：`1.3.0` → `1.4.0`；`fuzz/Cargo.lock` 的 `frpx-common` 版本补齐并锁定到 `1.4.0`。
+
+### Removed
+
+- 移除旧品牌与历史个人署名：README 页脚的旧个人署名、个人域名、旧版权行、历史个人博客/账号链接全部清除；`NOTICE` 仅保留 FrpX 产品名、Apache-2.0 许可声明与第三方组件说明；`AUTHOR.md` 重写为 FrpX contributors 的项目归属说明，`Cargo.toml` 的 `authors` 改为 `FrpX contributors`。
+
 ## [0.7.11] - 2026-12-02
 
 ### Added
@@ -42,8 +60,8 @@
   "只要 tcp/http" 的部署也得带着这些代码；结论：四者各自成为 cargo feature，**默认全开**
   （发布产物的代码路径与 0.7.10 完全一致），关掉后配置里开启会在启动/`--check` 阶段明确报错；
   回归测试：CI `cargo check --workspace --no-default-features`。
-- **0.7.11 / 2026-12-02** —— 问题：品牌名在个别资源里写成 `NFRp`；结论：统一为 `NFrp`
-  （只改展示文案，crate 名 `nfrp-*`、二进制名 `frps`/`frpc`、协议输出不动）；
+- **0.7.11 / 2026-12-02** —— 问题：品牌名在个别资源里大小写不一致；结论：展示文案统一为 `FrpX`
+  （当时只改展示文案，crate 名 `nfrp-*`、二进制名 `frps`/`frpc`、协议输出不动；完整标识迁移见 1.4.0）；
   回归测试：未标注（纯文案）。
 
 ## [Unreleased]
@@ -51,16 +69,16 @@
 ### Added
 
 - **Round 29（xtcp 官方 NatHole 混合互操作 4 个阻断修复 + 1 个预检对齐）** —— 问题：用本地 STUN
-  mock 跑官方 frp v0.72.1 × NFRP 的 8 组 xtcp 互操作矩阵，发现三条只在混合拓扑
-  暴露的阻断：(1) NFRP frps 的官方 NatHole 控制器把 `StartWorkConn`+`NatHoleSid`
+  mock 跑官方 frp v0.72.1 × FrpX 的 8 组 xtcp 互操作矩阵，发现三条只在混合拓扑
+  暴露的阻断：(1) FrpX frps 的官方 NatHole 控制器把 `StartWorkConn`+`NatHoleSid`
   写到工作连接后直接 drop，官方 frpc（默认 tcpMux/yamux）的 `readNatHoleSid`
-  只看到 `connection reset`（NFRP frps + 官方 provider/visitor 修复前 4 次里
+  只看到 `connection reset`（FrpX frps + 官方 provider/visitor 修复前 4 次里
   首轮打洞全失败：2 次等重试 ~8s 后才成功、2 次 12s 超时）；
   (2) 客户端注册窗口 / BatchReq 里生成的 work conn 传 `p2p_route=None`，官方 frps
   登录后预取的那条 work conn 被 NatHole 选中时被当普通中继转发 SID（官方 frps +
-  NFRP provider/visitor 修复前 3/3 失败）；(3) 官方 frpc xtcp visitor 把 UDP 对端
+  FrpX provider/visitor 修复前 3/3 失败）；(3) 官方 frpc xtcp visitor 把 UDP 对端
   `raddr.String()`（`"IP:port"`）当 QUIC SNI，rustls 0.23 以
-  `ServerNameMustContainOneHostName` 拒绝（官方 Go TLS 接受），官方 visitor↔NFRP
+  `ServerNameMustContainOneHostName` 拒绝（官方 Go TLS 接受），官方 visitor↔FrpX
   provider 的 NNO/ONO QUIC 握手全部失败；(4) 同两组 KCP 在 Windows 上也会
   因向已关闭候选端口 `send_to` 触发 ICMP，随后 `recv_from` 返回
   WSAECONNRESET(10054) 被 `kcp_accept` 当致命错误（官方 KCP visitor 会先关
@@ -70,7 +88,7 @@
   单 hunk，`[patch.crates-io]`）把 Invalid SNI 按无 SNI 处理；`client/src/p2p.rs`
   的 `kcp_accept` 忽略 UDP 瞬时 `recv_from` 错误继续等首包。修复后 QUIC 与 KCP
   各 8 组 OOO/NOO/ONN/NNN/NNO/OON/ONO/NON 全部直连成功（数据面 0ms 往返）；
-  另：NFRP 的 visitors 表混合了 stcp/sudp/xtcp，官方 NatHoleController 只为
+  另：FrpX 的 visitors 表混合了 stcp/sudp/xtcp，官方 NatHoleController 只为
   xtcp 注册；对 stcp/sudp 名字的 precheck 原先会回成功再空等 10s，现与官方
   一样直接回 `xtcp server for [..] doesn't exist`。
   回归测试：`nat_hole_sid_work_conn_is_shutdown_gracefully`、
@@ -80,13 +98,13 @@
   `nathole_precheck_rejects_non_xtcp_visitor_entries`、`client/tests/nathole_sni.rs`；
   `cargo vet --locked` 通过。
 
-- **Round 29（官方 STCP VirtualNet 线协议互通）** —— 问题：NFrp 的 VirtualNet 是
+- **Round 29（官方 STCP VirtualNet 线协议互通）** —— 问题：FrpX 的 VirtualNet 是
   独立 `vnet_port` 控制面，官方 v0.72.1 是 STCP `virtual_net` 插件 + 本机 TUN
   controller（此前 README 明确写「不互通」）。结论：客户端新增 `virtualNet.mode =
   "official"`（默认仍为 native），复刻官方 `pkg/vnet/controller.go` 的源 IP 学习 /
   visitor `/32`、`/128` 主机路由 / 10s、60–300s 退避；帧仍为 `[u32 LE len][IP packet]`。
-  frps 无需改动：官方 frps 与未配 `vnet_port` 的 NFRP frps 都只转发普通 STCP。
-  WSL2 实测官方 frpc v0.72.1 与 NFRP 双向、NFRP↔NFRP、TLS/yamux 默认与关闭、IPv4
+  frps 无需改动：官方 frps 与未配 `vnet_port` 的 FrpX frps 都只转发普通 STCP。
+  WSL2 实测官方 frpc v0.72.1 与 FrpX 双向、FrpX↔FrpX、TLS/yamux 默认与关闭、IPv4
   与 IPv6 的 ping + HTTP 全部通过；集成测试 `client/src/vnet_wire.rs`（路由替换/旧
   连接清理/退避）与 `common/tests/vnet_ipv6_config.rs`（mode 校验与 strict 解析）。
 
@@ -199,7 +217,7 @@
 ### Fixed
 
 - **Round 32（Windows 服务管理 / SCM + NETWORK SERVICE + 客户端网络重试）** ——
-  新增仅 Windows 编译的原生 SCM 接入（`nfrp-server` / `nfrp-client` 的
+  新增仅 Windows 编译的原生 SCM 接入（`frpx-server` / `frpx-client` 的
   `service install|uninstall|start|stop|pause|continue|status|run`；非 Windows
   不构建该模块/子命令）。`install` 必须显式给出 `--name` 与 `-c/--config`，
   以 `NT AUTHORITY\NetworkService`（低权限、密码 NULL）运行；服务控制处理器
@@ -238,7 +256,7 @@
   `virtual_net_restart_fields_compare_all_runtime_fields`、
   `virtual_net_restart_message_covers_change_and_disable`。
 - **Round 30（NatHole mode-4 0/3 → 22/22 + 官方 `httpPlugins`/PROXY 协议）** ——
-  修复官方 frpc 作为 mode-4 receiver 时因 NFRP server 缺少 sender 侧 1s
+  修复官方 frpc 作为 mode-4 receiver 时因 FrpX server 缺少 sender 侧 1s
   `NatHoleResp` 延迟而丢结果（真实网络 NS+官方 visitor 0/3 → 22/22 mode-4 通过）；
   补齐 15ms/IP 随机端口后台节流、257×5×2ms 接收节奏、Windows `timeBeginPeriod(1)`、
   `recv_from` 瞬时错误容忍。httpPlugins 改为仅 200、跟随 301/302/303/307/308、
@@ -287,14 +305,14 @@
   只躺在仓库外，CI 上 `pack_android.py` 直接 raise），且该文件内容还停在 0.5.5；
   结论：把 README 收进 `assets/`，给 `pack_android.py` 加 `--out` / `--no-sync-release`，
   由 `release.yml` 的 `build-android` 在 ubuntu-latest 上编 aarch64 与 x86_64 并产出
-  `nfrp-android.zip`，checksums 与 cosign 自动覆盖；
+  `frpx-android.zip`，checksums 与 cosign 自动覆盖；
   回归测试：未标注（CI 工作流）。提交 `1169cc0`。
 
 ### Changed
 
 - **0.7.10 / 2026-11-21** —— 问题：32 位 MIPS 此前只验过 `-v`，属于「实验性 best effort」，
-  不能算可交付；结论：在 qemu 里对 mipsel_24kc / mips_24kc 各跑一遍 nfrp-server +
-  nfrp-client（token + `transport.tls.enable`），把本地 HTTP 经 remotePort 穿透并校验内容，
+  不能算可交付；结论：在 qemu 里对 mipsel_24kc / mips_24kc 各跑一遍 frpx-server +
+  frpx-client（token + `transport.tls.enable`），把本地 HTTP 经 remotePort 穿透并校验内容，
   MIPS 由此转为正式出包；CI cross-build 的 artifact 名也与 Release 包名对齐；
   回归测试：未标注（qemu 手工端到端穿透）。提交 `763a520`。
 - **0.7.10 / 2026-11-21** —— 问题：`make_src_tarball.py` 只排除 `target`，交叉编译产生的

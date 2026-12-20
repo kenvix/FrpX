@@ -15,7 +15,7 @@
 //! 需要 `wintun.dll`（**架构必须匹配**：amd64 进程用 `bin/amd64/wintun.dll`）。
 //! 下载：<https://www.wintun.net/>。本模块按以下顺序找它：
 //!
-//! 1. 显式环境变量 `NFRP_WINTUN_DLL` 指向的文件；
+//! 1. 显式环境变量 `FRPX_WINTUN_DLL` 指向的文件；
 //! 2. 可执行文件所在目录；
 //! 3. 当前工作目录；
 //! 4. 系统目录（`System32`）。
@@ -373,7 +373,7 @@ impl WintunApi {
     /// 按优先级找 `wintun.dll` 并取全函数表。
     fn load() -> anyhow::Result<Arc<Self>> {
         let mut candidates: Vec<String> = Vec::new();
-        if let Ok(p) = std::env::var("NFRP_WINTUN_DLL") {
+        if let Ok(p) = std::env::var("FRPX_WINTUN_DLL") {
             if !p.trim().is_empty() {
                 candidates.push(p);
             }
@@ -415,8 +415,8 @@ impl WintunApi {
             "找不到可用的 wintun.dll，VirtualNet 在 Windows 上需要它。\n\
              已尝试：{}\n\
              解决办法：从 https://www.wintun.net/ 下载对应架构的 wintun.dll\n\
-             （64 位程序用 bin/amd64/wintun.dll），放到 nfrp 可执行文件旁边，\n\
-             或用环境变量 NFRP_WINTUN_DLL 指定完整路径。",
+             （64 位程序用 bin/amd64/wintun.dll），放到 FrpX 可执行文件旁边，\n\
+             或用环境变量 FRPX_WINTUN_DLL 指定完整路径。",
             tried.join("、")
         )
     }
@@ -488,10 +488,10 @@ impl Tun {
         if mtu > WINTUN_MAX_IP_PACKET_SIZE as u32 {
             anyhow::bail!("Wintun MTU {mtu} 超过单包上限 {WINTUN_MAX_IP_PACKET_SIZE}（0xFFFF）");
         }
-        // 名字校验放在加载 wintun.dll 之前：`nfrp%d` 这种 Linux 模板在
+        // 名字校验放在加载 wintun.dll 之前：`frpx%d` 这种 Linux 模板在
         // Windows 上会原样变成适配器显示名（多实例撞名），无论 DLL 在不在
         // 都应该立刻报清楚。
-        let dev_name = if name.trim().is_empty() { "NFRP" } else { name };
+        let dev_name = if name.trim().is_empty() { "FrpX" } else { name };
         if let Err(e) = super::validate_wintun_adapter_name(dev_name) {
             return Err(anyhow::anyhow!("Wintun 适配器名非法：{e}"));
         }
@@ -537,18 +537,18 @@ impl Tun {
         // 名字留空就给个默认名。Wintun 的名字是**适配器显示名**，
         // 与 Linux 的 `tun0` 不同，它可以带空格。
         let dev_name = if name.trim().is_empty() {
-            "NFRP".to_string()
+            "FrpX".to_string()
         } else {
             name.to_string()
         };
         // Wintun 不展开 Linux 的 `%d` 模板：名字过长 / 带 `%`（说明调用方
-        // 把 `nfrp%d` 原样传了进来，多实例会撞同一块网卡）在这里就拒绝。
+        // 把 `frpx%d` 原样传了进来，多实例会撞同一块网卡）在这里就拒绝。
         if let Err(e) = super::validate_wintun_adapter_name(&dev_name) {
             return Err(anyhow::anyhow!("Wintun 适配器名非法：{e}"));
         }
         let wname = wide(&dev_name);
         // TunnelType 决定"网络连接"里显示的驱动类型名，用它标出是本工具建的
-        let wtype = wide("NFRP");
+        let wtype = wide("FrpX");
 
         let adapter =
             unsafe { (api.create_adapter)(wname.as_ptr(), wtype.as_ptr(), std::ptr::null()) };
@@ -557,7 +557,7 @@ impl Tun {
             return Err(match e.raw_os_error() {
                 Some(5) => anyhow::anyhow!(
                     "创建 Wintun 适配器 [{}] 被拒绝（拒绝访问）。\
-                     创建虚拟网卡需要管理员权限 —— 请以管理员身份运行 nfrp。",
+                     创建虚拟网卡需要管理员权限 —— 请以管理员身份运行 FrpX。",
                     dev_name
                 ),
                 _ => anyhow::anyhow!("创建 Wintun 适配器 [{}] 失败：{e}", dev_name),
@@ -1216,15 +1216,15 @@ mod tests {
 
     #[test]
     fn wintun_名字校验先于_dll_加载() {
-        // 旧实现把 `nfrp%d` 字面量传给 Wintun：多个实例都叫这个名字。
+        // 旧实现把 `frpx%d` 字面量传给 Wintun：多个实例都叫这个名字。
         // 现在它必须在加载 DLL / 调 CreateAdapter 之前就被拒绝。
-        let err = match Tun::create("nfrp%d", 1400) {
+        let err = match Tun::create("frpx%d", 1400) {
             Ok(_) => panic!("Windows 上字面量 %d 模板不是合法 Wintun 名"),
             Err(e) => e.to_string(),
         };
         assert!(err.contains("Wintun 适配器名"), "{err}");
-        assert!(crate::vnet::validate_wintun_adapter_name("nfrp-1234-0-abc").is_ok());
-        assert!(crate::vnet::validate_wintun_adapter_name("nfrp%d").is_err());
+        assert!(crate::vnet::validate_wintun_adapter_name("frpx-1234-0-abc").is_ok());
+        assert!(crate::vnet::validate_wintun_adapter_name("frpx%d").is_err());
         assert!(crate::vnet::validate_wintun_adapter_name(&"a".repeat(128)).is_err());
     }
 
@@ -1262,7 +1262,7 @@ mod tests {
         assert_eq!(required_exports.len(), 9);
 
         // 设备名要转成以 NUL 结尾的 UTF-16（含 ASCII 与中文）。
-        assert_eq!(wide("NFRP"), vec![0x4E, 0x46, 0x52, 0x50, 0]);
+        assert_eq!(wide("FrpX"), vec![0x46, 0x72, 0x70, 0x58, 0]);
         let w = wide("虚拟网卡");
         assert_eq!(w.last(), Some(&0));
         assert_eq!(&w[..4], &[0x865A, 0x62DF, 0x7F51, 0x5361]);
@@ -1381,7 +1381,7 @@ mod tests {
             adapter: std::ptr::null_mut(),
             session: std::ptr::null_mut(),
             stop_event: std::ptr::null_mut(),
-            name: "NFRP-TEST-FAKE".to_string(),
+            name: "FrpX-TEST-FAKE".to_string(),
             mtu: 1400,
             rx,
             rx_budget: Arc::new(RxBudget::new(RX_QUEUE_BYTES)),
@@ -1493,11 +1493,11 @@ mod tests {
 
         // 用唯一命名的真实事件做 stop_event；事后按对象名判断它是否被关闭。
         let stop_name = format!(
-            "Local\\NFRP-R22-WINTUN-{}-spawn-fail-stop",
+            "Local\\FrpX-R22-WINTUN-{}-spawn-fail-stop",
             std::process::id()
         );
         let res = Tun::create_inner(
-            "NFRP-TEST-SPAWN-FAIL",
+            "FrpX-TEST-SPAWN-FAIL",
             1400,
             api,
             |thread_name, _read_loop| {
@@ -1593,8 +1593,8 @@ mod tests {
         unsafe extern "system" fn send_packet(_: *mut c_void, _: *const u8) {}
 
         let pid = std::process::id();
-        let stop_name = format!("Local\\NFRP-R22-WINTUN-{pid}-spawn-ok-stop");
-        let read_name = format!("Local\\NFRP-R22-WINTUN-{pid}-spawn-ok-read");
+        let stop_name = format!("Local\\FrpX-R22-WINTUN-{pid}-spawn-ok-stop");
+        let read_name = format!("Local\\FrpX-R22-WINTUN-{pid}-spawn-ok-read");
         let read_wide = wide(&read_name);
         let read_event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, read_wide.as_ptr()) };
         assert!(!read_event.is_null(), "测试读事件创建失败");
@@ -1614,7 +1614,7 @@ mod tests {
         });
 
         let tun = Tun::create_inner(
-            "NFRP-TEST-SPAWN-OK",
+            "FrpX-TEST-SPAWN-OK",
             1400,
             api,
             |thread_name, read_loop| {
@@ -1682,7 +1682,7 @@ mod tests {
     /// 所以无 DLL 的环境也能稳定跑到。
     #[test]
     fn 创建时拒绝超过_65535_的_mtu() {
-        let err = match Tun::create("NFRP-TEST-MTU", 65536) {
+        let err = match Tun::create("FrpX-TEST-MTU", 65536) {
             Ok(_) => panic!("MTU 65536 应被拒绝"),
             Err(e) => e,
         };
@@ -1800,7 +1800,7 @@ mod tests {
         drop(first);
     }
 
-    /// 两个测试都会改进程级的 `NFRP_WINTUN_DLL`，cargo test 默认并行跑，
+    /// 两个测试都会改进程级的 `FRPX_WINTUN_DLL`，cargo test 默认并行跑，
     /// 不串行就会互相把对方的路径覆盖掉。这里只锁测试，不锁生产路径。
     fn dll_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -1815,19 +1815,19 @@ mod tests {
     fn 缺少_dll_时报错要可操作() {
         let _l = dll_env_lock();
         // 用一个一定不存在的路径逼出失败分支
-        std::env::set_var("NFRP_WINTUN_DLL", r"Z:\definitely\no\such\wintun.dll");
+        std::env::set_var("FRPX_WINTUN_DLL", r"Z:\definitely\no\such\wintun.dll");
         let e = match WintunApi::load() {
             Ok(_) => {
-                std::env::remove_var("NFRP_WINTUN_DLL");
+                std::env::remove_var("FRPX_WINTUN_DLL");
                 return; // 这台机器真的装了，跳过
             }
             Err(e) => e.to_string(),
         };
-        std::env::remove_var("NFRP_WINTUN_DLL");
+        std::env::remove_var("FRPX_WINTUN_DLL");
 
         assert!(e.contains("wintun.dll"), "要点名缺什么：{e}");
         assert!(e.contains("wintun.net"), "要给下载地址：{e}");
-        assert!(e.contains("NFRP_WINTUN_DLL"), "要给出覆盖方式：{e}");
+        assert!(e.contains("FRPX_WINTUN_DLL"), "要给出覆盖方式：{e}");
     }
 
     /// 非管理员创建虚拟网卡时，必须直接给出“以管理员身份运行”，
@@ -1845,10 +1845,10 @@ mod tests {
             eprintln!("跳过：没有测试用 wintun.dll（{}）", dll.display());
             return;
         }
-        std::env::set_var("NFRP_WINTUN_DLL", &dll);
-        let name = format!("NFRP-TEST-DENIED-{}", std::process::id());
+        std::env::set_var("FRPX_WINTUN_DLL", &dll);
+        let name = format!("FrpX-TEST-DENIED-{}", std::process::id());
         let res = Tun::create(&name, 1400);
-        std::env::remove_var("NFRP_WINTUN_DLL");
+        std::env::remove_var("FRPX_WINTUN_DLL");
 
         match res {
             // 管理员环境：真的建出来了，回收即可。
@@ -1874,7 +1874,7 @@ mod tests {
     #[test]
     #[ignore = "需要管理员权限与 wintun.dll，手动执行"]
     fn 真机_创建网卡_配地址_再回收() {
-        let name = "NFRP-TEST-UT";
+        let name = "FrpX-TEST-UT";
 
         // ① 创建
         let tun = match Tun::create(name, 1400) {
@@ -1944,7 +1944,7 @@ mod tests {
     #[test]
     #[ignore = "需要管理员权限与 wintun.dll，手动执行"]
     fn 真机_非法地址前缀要报错() {
-        let tun = match Tun::create("NFRP-TEST-BAD", 1400) {
+        let tun = match Tun::create("FrpX-TEST-BAD", 1400) {
             Ok(t) => t,
             Err(e) => panic!("创建 Wintun 适配器失败：{e}"),
         };
@@ -1984,7 +1984,7 @@ mod tests {
 
         const OUR_IP: &str = "100.127.99.1";
         const PEER_IP: &str = "100.127.99.2";
-        const DEV: &str = "NFRP-TEST-DP";
+        const DEV: &str = "FrpX-TEST-DP";
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

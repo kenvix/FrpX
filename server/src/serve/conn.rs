@@ -27,7 +27,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         self,
@@ -436,7 +436,7 @@ impl Drop for SessionControlGuard {
 /// })
 /// ```
 ///
-/// 官方只认固定路径 `/~!frp`；NFRP 额外提供了 `[transport.websocket] path`
+/// 官方只认固定路径 `/~!frp`；FrpX 额外提供了 `[transport.websocket] path`
 /// 配置，服务端实际嗅探的前缀由 [`ws_request_prefix`] 按
 /// `cfg.websocket.effective_path()` 动态计算（默认值就是这里的 10 字节）。
 ///
@@ -480,8 +480,8 @@ pub(super) enum UpgradeLineMatch {
 /// 若用户把两条路径配成同一个，则返回 [`UpgradeLineMatch::Ambiguous`]，
 /// 由调用者读完请求头后按 `Upgrade` 令牌（`frp` vs `websocket`）决定。
 pub(super) fn classify_upgrade_request_line(head: &[u8], cfg: &ServerConfig) -> UpgradeLineMatch {
-    use nfrp_common::http_upgrade::RequestLineMatch as Hu;
-    use nfrp_common::ws::RequestLineMatch as Ws;
+    use frpx_common::http_upgrade::RequestLineMatch as Hu;
+    use frpx_common::ws::RequestLineMatch as Ws;
 
     let ws = cfg.websocket.classify_request_line(head);
     let http_upgrade = cfg.http_upgrade.classify_request_line(head);
@@ -557,7 +557,7 @@ where
             Err(_) => break,
         }
     }
-    use nfrp_common::http_upgrade::UpgradeKind;
+    use frpx_common::http_upgrade::UpgradeKind;
     let resolved = match http_upgrade::upgrade_kind_from_head_bytes(&head) {
         // `frp` 令牌只可能是 HTTP Upgrade。
         Some(UpgradeKind::Frp) => UpgradeLineMatch::HttpUpgrade,
@@ -738,7 +738,7 @@ where
 /// 在已经完成 WebSocket / HTTP Upgrade 握手的流上按需再做一次 TLS。
 ///
 /// 官方 `websocket` + `transport.tls.enable=true` 的线序是「明文 WS → TLS →
-/// yamux/frp」；`wss` 与 `http-upgrade-tls`（以及旧版 NFRP 的 `websocket` +
+/// yamux/frp」；`wss` 与 `http-upgrade-tls`（以及旧版 FrpX 的 `websocket` +
 /// TLS）走「TLS → WS/HTTP Upgrade」，由 [`handle_after_tls`] 处理，不会再调用
 /// 这里。
 ///
@@ -1163,7 +1163,7 @@ pub(super) async fn handle_frp_stream(
     // 授权必须发生在**回 LoginResp 之前**：先回"登录成功"再断开的话，客户端
     // 会把它当成普通掉线而无限重连（`loginFailExit` 永远不触发，宿主看到的是
     // "进程活着"= 绿灯，但实际不可用）。所以把 role_for 作为闭包传进握手函数。
-    let authorize = |user: &str| -> std::result::Result<nfrp_common::security::Role, String> {
+    let authorize = |user: &str| -> std::result::Result<frpx_common::security::Role, String> {
         sec.role_for(user).map_err(|e| {
             registry.audit().record(
                 crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
@@ -1378,7 +1378,7 @@ pub(super) async fn handle_frp_stream(
                 //   是因为"登录失败"才是"可能需要刷新"的信号。
                 if matches!(
                     sec.auth(),
-                    nfrp_common::security::AuthProvider::OidcUnavailable(_)
+                    frpx_common::security::AuthProvider::OidcUnavailable(_)
                 ) {
                     match sec.refresh_oidc().await {
                         Ok(()) => info!("OIDC JWKS 重试拉取成功，后续登录可用了"),

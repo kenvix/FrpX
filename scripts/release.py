@@ -7,7 +7,7 @@
 # 0) 首次：生成一对 Ed25519 签名密钥（默认落在 dist/keys，私钥自己收好不外传）
 python scripts/release.py keygen
 
-# 1) 打包：每个目标平台的产物目录里找 nfrp-server / nfrp-client，
+# 1) 打包：每个目标平台的产物目录里找 frpx-server / frpx-client，
 #    统一改名成 frps / frpc 后和示例配置、README 一起打成压缩包
 python scripts/release.py pack \\
     --target windows-amd64:target/release \\
@@ -62,7 +62,10 @@ ASSET_CANDIDATES = [
 ]
 
 # 包内文件名 -> 构建产物名（按平台补 .exe）
-BINARIES = [("frps", "nfrp-server"), ("frpc", "nfrp-client")]
+BINARIES = [("frps", "frpx-server"), ("frpc", "frpx-client")]
+# 可选构建变体：默认 release 保持原名；其余变体在 frpx 与平台之间加变体名。
+# 例如 frpx-performance-linux-arm64.tar.gz / frpx-min-size-linux-mipsle.tar.gz。
+PACKAGE_VARIANTS = ("default", "performance", "min-size", "min-size-oz")
 # 随包附带的素材文件（README.md 由仓库 README 现场合成，见 build_readme）
 DOCS = ["frps.toml", "frpc.toml", "LICENSE", "NOTICE", "frpc-autostart.vbs"]
 # OpenWrt 交付物：procd 启动脚本 + 最小示例配置随每个 Linux 包一起发。
@@ -472,7 +475,7 @@ def build_readme(out_dir: Path) -> str:
         | `frps.toml` | 服务端配置示例（带全部可选项注释） |
         | `frpc.toml` | 客户端配置示例（含 stcp / xtcp / 插件 / 限流写法） |
         | `LICENSE` | Apache License 2.0 全文 |
-        | `NOTICE` | 版权声明与第三方组件许可说明 |
+        | `NOTICE` | 许可声明与第三方组件说明 |
         | `install-openwrt.sh` | OpenWrt 安装器（校验 SHA256 后安装） |
         | `openwrt/` | procd 启动脚本与最小示例配置（仅 Linux 包） |
 
@@ -599,7 +602,7 @@ def _arcname(f: Path) -> str:
     （`frps` / `frpc` / 示例配置都直接躺在包根）。
 
     唯一的例外是 `assets/` 下的素材：README 里用相对路径引用它们
-    （例如 `assets/icons/nfrp-icon-256.png`），平铺过去就对不上了，
+    （例如 `assets/icons/frpx-icon-256.png`），平铺过去就对不上了，
     包内 README 会显示裂图。所以这类文件**保留 `assets/...` 层级**。
     """
     parts = f.parts
@@ -694,8 +697,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
     staged, origins = collect(args.target, out, assets)
 
     produced: list[Path] = []
+    variant = getattr(args, "variant", "default")
     for platform, files in staged.items():
-        name = f"nfrp-{platform}"
+        name = f"frpx-{platform}" if variant == "default" else f"frpx-{variant}-{platform}"
         if platform.startswith("windows"):
             p = out / f"{name}.zip"
             make_zip(files, p)
@@ -956,6 +960,12 @@ def main() -> int:
     )
     p_pack.add_argument("--out", default=str(DEFAULT_OUT), help="输出目录")
     p_pack.add_argument("--assets", help="素材目录（默认自动探测）")
+    p_pack.add_argument(
+        "--variant",
+        choices=PACKAGE_VARIANTS,
+        default="default",
+        help="构建变体：default（默认 release）/ performance / min-size / min-size-oz",
+    )
     p_pack.add_argument(
         "--skip-verify",
         action="store_true",

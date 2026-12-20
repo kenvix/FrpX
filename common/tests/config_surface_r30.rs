@@ -12,14 +12,14 @@
 //! * `log.maxDays = 0` folds to default 3 (`LogConfig.Complete` EmptyOr).
 //! * `transport.maxPoolCount = 0` / unset folds to default 5 (`Complete` EmptyOr)
 //!   — API v2 and the data plane must agree.
-//! * Retained NFRP divergences (documented): `vhostHTTPTimeout = 0` = unlimited
+//! * Retained FrpX divergences (documented): `vhostHTTPTimeout = 0` = unlimited
 //!   (official folds 0→60); legacy malformed `allow_ports` errors instead of
 //!   official's silent "allow all".
 
-use nfrp_common::config::{
+use frpx_common::config::{
     parse_client, parse_client_toml, parse_server, parse_server_toml, ServerConfig,
 };
-use nfrp_common::plugin::PluginManager;
+use frpx_common::plugin::PluginManager;
 
 #[test]
 fn ssh_tunnel_gateway_bind_port_accepts_official_int_values() {
@@ -85,7 +85,7 @@ fn legacy_virtual_net_plugin_without_runtime_passes_preflight() {
     let legacy = "[common]\nserver_addr = 127.0.0.1\nserver_port = 7000\n\n[p]\ntype = tcp\nremote_port = 6000\nplugin = virtual_net\n";
     let cfg = parse_client(legacy).expect("legacy virtual_net 插件应能解析");
     assert!(
-        nfrp_common::config::validate_virtual_net_preflight(&cfg).is_ok(),
+        frpx_common::config::validate_virtual_net_preflight(&cfg).is_ok(),
         "官方 legacy verify 不要求同时启用 virtualNet 运行时"
     );
 
@@ -93,7 +93,7 @@ fn legacy_virtual_net_plugin_without_runtime_passes_preflight() {
     let toml = "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = 6000\nremotePort = 6000\nplugin = \"virtual_net\"\n";
     let cfg = parse_client_toml(toml).expect("virtual_net 插件 TOML 能解析");
     assert!(
-        nfrp_common::config::validate_virtual_net_preflight(&cfg).is_err(),
+        frpx_common::config::validate_virtual_net_preflight(&cfg).is_err(),
         "现代配置缺 virtualNet 运行时应继续拒绝"
     );
 }
@@ -144,10 +144,10 @@ fn max_pool_count_effective_default_is_five_like_official() {
 
 #[test]
 fn documented_divergences_remain_locked() {
-    // vhostHTTPTimeout=0：官方 Complete 折成 60；NFRP 文档约定 0 = 不限，保留。
+    // vhostHTTPTimeout=0：官方 Complete 折成 60；FrpX 文档约定 0 = 不限，保留。
     let cfg = parse_server_toml("bindPort = 7000\nvhostHTTPTimeout = 0\n").unwrap();
     assert_eq!(cfg.vhost_http_timeout, 0);
-    assert!(cfg.vhost_http_timeout().is_none(), "NFRP 文档：0 = 不限");
+    assert!(cfg.vhost_http_timeout().is_none(), "FrpX 文档：0 = 不限");
     let cfg = parse_server_toml("bindPort = 7000\nvhostHTTPTimeout = -1\n").unwrap();
     assert_eq!(
         cfg.vhost_http_timeout().map(|d| d.as_secs()),
@@ -155,28 +155,28 @@ fn documented_divergences_remain_locked() {
         "负值按官方 NewHTTPReverseProxy <=0 回落 60"
     );
 
-    // legacy 写错的 allow_ports：官方吞掉解析错误 → 全端口放开；NFRP 失败关闭。
+    // legacy 写错的 allow_ports：官方吞掉解析错误 → 全端口放开；FrpX 失败关闭。
     let err = parse_server("[common]\nbind_port = 7000\nallow_ports = 3000-2000\n")
-        .expect_err("NFRP 对 legacy malformed allow_ports 报错，不静默放开全部端口")
+        .expect_err("FrpX 对 legacy malformed allow_ports 报错，不静默放开全部端口")
         .to_string();
     assert!(err.contains("allow_ports"), "{err}");
 }
 
 /// Round 30 review P2：官方 legacy `LoadAllProxyConfsFromIni` 用
 /// `proxyConfs[name] = newConf` 的 map 语义，**两个 include 文件**里的同名
-/// 段也是后者覆盖前者（与主配置同名时一样）。NFRP 的 legacy merge 之前只在
+/// 段也是后者覆盖前者（与主配置同名时一样）。FrpX 的 legacy merge 之前只在
 /// `self.proxies` 里查重名，已进入 `extra_proxies` 的前一个 include 同名项
 /// 查不到 → 两条都追加 → 被重名检查误拒。
 #[test]
 fn legacy_duplicate_names_across_include_files_last_wins() {
-    use nfrp_common::config::ClientConfig;
+    use frpx_common::config::ClientConfig;
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-r30-legacy-dup-{}-{nanos}",
+        "frpx-r30-legacy-dup-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();

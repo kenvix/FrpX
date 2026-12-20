@@ -14,7 +14,7 @@
 //!   10s / 60s / 120s / 240s / 300s 退避重连。
 //!
 //! 因此兼容只需要 frpc 侧：本模块提供一份官方线协议的 TUN 控制器。frps 可
-//! 以是官方 frps，也可以是没有配置 `vnet_port` 的 NFRP server（实测两种都可
+//! 以是官方 frps，也可以是没有配置 `vnet_port` 的 FrpX server（实测两种都可
 //! 互通）。native `vnet_port` 路径保持原样，只有在配置
 //! `[virtualNet] mode = "official"` 时才会启用本模块。
 //! `virtualNet.address` / `mtu` 在 [`start`] 时一次性交给 `open_tun`；运行时没有
@@ -37,7 +37,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use nfrp_common::{
+use frpx_common::{
     config::ClientConfig,
     frp::stream::BoxStream,
     vnet::{
@@ -203,7 +203,7 @@ pub fn install(runtime: Arc<OfficialVnet>) {
 /// 把 `virtualNet.address` 规范化成 `ip/prefix`（与官方 `net.ParseCIDR` 一样
 /// 必须带前缀；FrpX 的 `virtualNet.address` 允许省略前缀，默认 /24、/64）。
 fn normalized_tun_address(raw: &str) -> Result<String> {
-    let (ip, prefix) = nfrp_common::vnet::parse_ip_spec(raw)?;
+    let (ip, prefix) = frpx_common::vnet::parse_ip_spec(raw)?;
     Ok(format!("{ip}/{prefix}"))
 }
 
@@ -480,7 +480,7 @@ async fn write_conn_loop<W: AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::Receive
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfrp_common::vnet::encode_frame;
+    use frpx_common::vnet::encode_frame;
     use tokio::io::AsyncWriteExt;
 
     fn conn(id: u64) -> (ConnSender, mpsc::Receiver<Vec<u8>>) {

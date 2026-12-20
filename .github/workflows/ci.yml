@@ -51,16 +51,16 @@ jobs:
 
       # 上面的 cargo check 只证明"能编"；这一步证明 `--no-default-features`
       # 真的把可选 feature 关掉了。server / client 以 default-features = false
-      # 依赖 nfrp-common（写在根 workspace.dependencies 里；edition 2021 下
+      # 依赖 frpx-common（写在根 workspace.dependencies 里；edition 2021 下
       # 成员里的 default-features 覆盖会被 Cargo 忽略），再在各自的 default
       # feature 列表里逐项转发 nlink / vnet / kcp / pprof。
-      # 少了这条断言，裁剪构建仍会偷偷编译 nfrp-common 的全部可选代码。
+      # 少了这条断言，裁剪构建仍会偷偷编译 frpx-common 的全部可选代码。
       - name: verify --no-default-features really disables optional features
         run: |
           set -euo pipefail
           cargo tree --workspace --no-default-features --locked -e features > no-default-features-tree.txt
-          if grep -E 'nfrp-common feature "(nlink|vnet|kcp|pprof)"' no-default-features-tree.txt; then
-            echo "nfrp-common optional feature still enabled under --no-default-features" >&2
+          if grep -E 'frpx-common feature "(nlink|vnet|kcp|pprof)"' no-default-features-tree.txt; then
+            echo "frpx-common optional feature still enabled under --no-default-features" >&2
             exit 1
           fi
           if grep -E 'russh v[0-9]|pprof v[0-9]' no-default-features-tree.txt; then
@@ -70,15 +70,15 @@ jobs:
 
           # 默认构建不能因此丢 feature：server / client 的 default 列表必须继续
           # 转发 nlink / vnet / kcp / pprof；server 还要保留 ssh_gateway。
-          for pkg in nfrp-server nfrp-client; do
-            cargo tree -p "$pkg" --locked -e features -i nfrp-common > "default-$pkg-common.txt"
+          for pkg in frpx-server frpx-client; do
+            cargo tree -p "$pkg" --locked -e features -i frpx-common > "default-$pkg-common.txt"
             for f in nlink vnet kcp pprof; do
-              grep -Fq "nfrp-common feature \"$f\"" "default-$pkg-common.txt" \
-                || { echo "$pkg default build lost nfrp-common feature $f" >&2; exit 1; }
+              grep -Fq "frpx-common feature \"$f\"" "default-$pkg-common.txt" \
+                || { echo "$pkg default build lost frpx-common feature $f" >&2; exit 1; }
             done
           done
-          grep -Fq 'nfrp-server feature "ssh_gateway"' default-nfrp-server-common.txt \
-            || { echo "nfrp-server default build lost ssh_gateway" >&2; exit 1; }
+          grep -Fq 'frpx-server feature "ssh_gateway"' default-frpx-server-common.txt \
+            || { echo "frpx-server default build lost ssh_gateway" >&2; exit 1; }
           echo "trimmed feature resolution verified"
 
       # 文档生成物漂移检查。
@@ -188,13 +188,13 @@ jobs:
         timeout-minutes: 20
 
       # 可选 Linux io_uring 后端默认不编进 release，但必须保持能编译、测试能通过，
-      # 否则它会悄悄腐烂。feature 会改变 nfrp-common 的 cfg 分支，server/client 也要
+      # 否则它会悄悄腐烂。feature 会改变 frpx-common 的 cfg 分支，server/client 也要
       # 一起 check；测试覆盖安装失败回退、SPLICE 降级、memlock 不足降级与模式解析。
       - name: optional Linux io_uring backend
         if: runner.os == 'Linux'
         run: |
-          cargo check -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
-          cargo test -p nfrp-common --features io-uring --lib io_uring_relay -- --test-threads=1
+          cargo check -p frpx-server -p frpx-client --features frpx-common/io-uring
+          cargo test -p frpx-common --features io-uring --lib io_uring_relay -- --test-threads=1
         timeout-minutes: 10
 
       # 文档数字一致性：Cargo.toml / 四份 README / docs 站 / QUALITY.md 的
@@ -257,14 +257,14 @@ jobs:
         timeout-minutes: 30
 
       # 上传构建产物，发版时直接从 CI 取，避免本地再交叉编一遍。
-      # 名字与 Release 里的包名对齐（nfrp-<asset>），打包脚本按名下载即可。
+      # 名字与 Release 里的包名对齐（frpx-<asset>），打包脚本按名下载即可。
       - name: upload binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nfrp-${{ matrix.asset }}
+          name: frpx-${{ matrix.asset }}
           path: |
-            target-cross/${{ matrix.target }}/release/nfrp-server
-            target-cross/${{ matrix.target }}/release/nfrp-client
+            target-cross/${{ matrix.target }}/release/frpx-server
+            target-cross/${{ matrix.target }}/release/frpx-client
           if-no-files-found: error
 
   # ---------------------------------------------------------------
@@ -319,9 +319,9 @@ jobs:
           python3 scripts/e2e_oidc.py --bin-dir target/release
         timeout-minutes: 8
 
-      # 反向互通：官方 frps 0.72.1 + nfrp frpc，tcp / http 各一条。
+      # 反向互通：官方 frps 0.72.1 + frpx frpc，tcp / http 各一条。
       # 下载失败必须红，不允许 SKIP 后当通过。
-      - name: official frps <-> nfrp frpc interop
+      - name: official frps <-> FrpX frpc interop
         run: python3 scripts/e2e_interop_reverse.py --bin-dir target/release
         timeout-minutes: 10
 
@@ -341,10 +341,10 @@ jobs:
 
       - name: check --gen-config works and produced config reloads
         run: |
-          ./target/release/nfrp-server --gen-config /tmp/frps.toml
-          ./target/release/nfrp-client --gen-config /tmp/frpc.toml
-          ./target/release/nfrp-server --check -c /tmp/frps.toml
-          ./target/release/nfrp-client --print-example > /dev/null
+          ./target/release/frpx-server --gen-config /tmp/frps.toml
+          ./target/release/frpx-client --gen-config /tmp/frpc.toml
+          ./target/release/frpx-server --check -c /tmp/frps.toml
+          ./target/release/frpx-client --print-example > /dev/null
 
   # ---------------------------------------------------------------
   # MSRV 门：Cargo.toml 声明 rust-version = "1.89"，这里用真 1.89.0 编译
@@ -403,7 +403,7 @@ jobs:
           set -euo pipefail
           for filter in protocol:: proxy_protocol:: security::tests::cidr; do
             echo "== $filter =="
-            cargo miri test -p nfrp-common --lib -- "$filter"
+            cargo miri test -p frpx-common --lib -- "$filter"
           done
         timeout-minutes: 40
 
@@ -549,15 +549,15 @@ jobs:
           cargo +nightly build --release --workspace \
             -Z build-std=std,panic_abort \
             --target ${{ matrix.target }} \
-            -p nfrp-server -p nfrp-client
+            -p frpx-server -p frpx-client
           D="target/${{ matrix.target }}/release"
-          file "$D/nfrp-server" "$D/nfrp-client"
+          file "$D/frpx-server" "$D/frpx-client"
           # 只校验"是 32 位 MIPS ELF 且能被 OpenWrt 的 musl 加载"。
           # 不再强求静态：SDK 的 gcc 默认产 PIE 动态链接，interpreter 是
           # /lib/ld-musl-<arch>-sf.so.1，这正是 OpenWrt 软件包的常态，
           # 而 OpenWrt 系统本身一定带这个 ld.so。之前那条
           # `statically linked|static-pie` 断言把正常产物判成了失败。
-          for b in nfrp-server nfrp-client; do
+          for b in frpx-server frpx-client; do
             F=$(file -b "$D/$b")
             echo "$F" | grep -Eq 'ELF 32-bit .*MIPS' \
               || { echo "$b 不是 32 位 MIPS ELF: $F"; exit 1; }
@@ -594,7 +594,7 @@ jobs:
           fi
           echo "qemu sysroot = $SYSROOT"
           ls -l "$SYSROOT"lib/ld-musl-* | head -n 3
-          for b in nfrp-server nfrp-client; do
+          for b in frpx-server frpx-client; do
             V=$("$QEMU" -L "$SYSROOT" "$D/$b" -v)
             echo "$b -v -> [$V]"
             test "$V" = "0.72.1" || { echo "-v 必须输出裸 0.72.1"; exit 1; }
@@ -603,10 +603,10 @@ jobs:
       - name: upload mips artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nfrp-${{ matrix.asset }}
+          name: frpx-${{ matrix.asset }}
           path: |
-            target/${{ matrix.target }}/release/nfrp-server
-            target/${{ matrix.target }}/release/nfrp-client
+            target/${{ matrix.target }}/release/frpx-server
+            target/${{ matrix.target }}/release/frpx-client
           if-no-files-found: warn
           retention-days: 30
 
@@ -636,7 +636,7 @@ jobs:
         # 传给 cross 的参数变成 " -p"，报 unexpected argument。
         run: |
           cross build --release --workspace --target x86_64-unknown-linux-musl \
-            -p nfrp-server -p nfrp-client
+            -p frpx-server -p frpx-client
 
       - name: import official OpenWrt rootfs
         env:
@@ -646,8 +646,8 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 3 -o rootfs.tar.gz "$ROOTFS_URL"
           echo "$ROOTFS_SHA  rootfs.tar.gz" | sha256sum -c -
-          docker import rootfs.tar.gz nfrp-openwrt:test
-          docker image inspect nfrp-openwrt:test >/dev/null
+          docker import rootfs.tar.gz frpx-openwrt:test
+          docker image inspect frpx-openwrt:test >/dev/null
 
       - name: shellcheck init scripts (dash/POSIX)
         run: |
@@ -665,7 +665,7 @@ jobs:
         run: |
           python3 scripts/e2e_openwrt.py \
             --bin-dir target-cross/x86_64-unknown-linux-musl/release \
-            --rootfs-image nfrp-openwrt:test
+            --rootfs-image frpx-openwrt:test
         timeout-minutes: 15
 
       - name: official frpc <-> FrpX frps interop
@@ -673,6 +673,6 @@ jobs:
         run: |
           python3 scripts/e2e_openwrt.py \
             --bin-dir target-cross/x86_64-unknown-linux-musl/release \
-            --rootfs-image nfrp-openwrt:test --official-interop-only
+            --rootfs-image frpx-openwrt:test --official-interop-only
         continue-on-error: true
         timeout-minutes: 10

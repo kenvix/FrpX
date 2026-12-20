@@ -509,10 +509,10 @@ mod tests {
     ///   这正是这台云机（root）把这颗测试跑红的原因。
     #[tokio::test]
     async fn 无权限时报错而不是恐慌() {
-        match Tun::create("nfrp-test-%d", 1400, None) {
+        match Tun::create("frpx-test-%d", 1400, None) {
             Ok(t) => {
                 // 有权限的环境（root）下真的建出来了，至少要能 self-consistent
-                assert!(t.name().starts_with("nfrp-test-"), "{}", t.name());
+                assert!(t.name().starts_with("frpx-test-"), "{}", t.name());
                 assert!(t.raw_fd() >= 0);
             }
             Err(e) => {

@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use nfrp_common::{config::ServerConfig, util};
+use frpx_common::{config::ServerConfig, util};
 use tokio::net::TcpListener;
 use tracing::{debug, info};
 
@@ -48,9 +48,9 @@ use super::work::admit_user;
 /// `allowPorts` / RBAC。`None` 与 `Some(vec![])` 必须在这里就分开。
 pub(super) fn effective_auto_ports(
     cfg: &ServerConfig,
-    role: &nfrp_common::security::Role,
-) -> Option<Vec<nfrp_common::config::PortRange>> {
-    use nfrp_common::config::PortRange;
+    role: &frpx_common::security::Role,
+) -> Option<Vec<frpx_common::config::PortRange>> {
+    use frpx_common::config::PortRange;
 
     let base: Option<Vec<PortRange>> = if cfg.allow_ports.is_empty() {
         // allowPorts 未配 = 这一层不限制；由角色决定是否收窄。
@@ -83,7 +83,7 @@ pub(super) fn effective_auto_ports(
 }
 
 /// 自动分配端口失败时的错误：显式空交集给出可排查的文案；其它情况保持原样。
-fn no_auto_port_error(auto_ports: &Option<Vec<nfrp_common::config::PortRange>>) -> anyhow::Error {
+fn no_auto_port_error(auto_ports: &Option<Vec<frpx_common::config::PortRange>>) -> anyhow::Error {
     match auto_ports {
         Some(ranges) if ranges.is_empty() => {
             anyhow!("没有可自动分配的端口：allowPorts 与角色 portRange 的可用范围为空（交集为空）")
@@ -151,7 +151,7 @@ pub(crate) async fn register_proxy(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
 ) -> Result<RegisterOutcome> {
     register_proxy_with_resume_port(cfg, registry, client, m, None).await
 }
@@ -165,7 +165,7 @@ pub(crate) async fn register_proxy_with_resume_port(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     resume_udp_auto_port_hint: Option<u16>,
 ) -> Result<RegisterOutcome> {
     if m.proxy_name.is_empty() {
@@ -315,7 +315,7 @@ pub(crate) async fn register_proxy_with_resume_port(
             anyhow::bail!(
                 "远端端口 {} 不在服务端 allowPorts 白名单内（已允许：{}）",
                 m.remote_port,
-                nfrp_common::config::format_port_ranges(&cfg.allow_ports)
+                frpx_common::config::format_port_ranges(&cfg.allow_ports)
             );
         }
         if cfg.max_ports_per_client > 0 {
@@ -441,7 +441,7 @@ fn close_proxy_by_name_with_teardown(
 async fn register_visitor_proxy(
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     kind: &str,
     slot: Permit,
 ) -> Result<String> {
@@ -473,7 +473,7 @@ async fn register_tcp(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     slot: Permit,
     auto_port_hint: Option<u16>,
 ) -> Result<String> {
@@ -733,7 +733,7 @@ const PORT_REBIND_BACKOFF: Duration = Duration::from_millis(25);
 ///
 /// 官方 v0.72.1 的格式：TCP / UDP 是 `:<port>`；http / https / tcpmux 是
 /// `host:port`（vhost 端口为 80 / 443 时官方只给裸域名，没有端口可解析）。
-/// 同时兼容旧版 NFRP 的 `host:port` 与 `host:port/udp`，旧注册条目在续传 /
+/// 同时兼容旧版 FrpX 的 `host:port` 与 `host:port/udp`，旧注册条目在续传 /
 /// 自动端口粘性路径上仍能取回端口。
 fn remote_addr_port(addr: &str) -> Option<u16> {
     let addr = addr.trim();
@@ -753,7 +753,7 @@ pub(super) fn udp_port_from_remote_addr(addr: &str) -> Option<u16> {
 /// 与 `Registry::pick_free_allowed_port` 同口径：`None`（两侧都不限）时自动
 /// 分配只从 1024 起；`Some(ranges)` 时必须落在某个范围内（空集 = 一个都不许）。
 /// 之前按旧范围自动分到的端口，在角色范围收窄后不能绕过新限制。
-fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>) -> bool {
+fn auto_port_allowed(port: u16, allow: Option<&[frpx_common::config::PortRange]>) -> bool {
     match allow {
         Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
         None => port >= 1024,
@@ -767,7 +767,7 @@ fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>
 fn remember_auto_assigned_port(
     registry: &Registry,
     client: &ClientState,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     addr: &str,
 ) {
     if m.remote_port == 0 && matches!(m.proxy_type.as_str(), "tcp" | "udp") {
@@ -869,7 +869,7 @@ async fn register_udp(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     slot: Permit,
 ) -> Result<String> {
     register_udp_with_resume(cfg, registry, client, m, slot, None).await
@@ -881,7 +881,7 @@ async fn register_udp_with_resume(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     slot: Permit,
     resume_auto_port: Option<u16>,
 ) -> Result<String> {
@@ -1027,7 +1027,7 @@ async fn spawn_udp_listener(
     cfg: &ServerConfig,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     remote_port: u16,
 ) -> bool {
     let handle = udp_proxy::spawn(
@@ -1035,7 +1035,7 @@ async fn spawn_udp_listener(
         m.proxy_name.clone(),
         client.clone(),
         registry.security(),
-        nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
+        frpx_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
         registry.metrics(),
     );
     match registry.attach_listener(
@@ -1064,7 +1064,7 @@ async fn register_vhost(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
-    m: &nfrp_common::frp::msg::NewProxy,
+    m: &frpx_common::frp::msg::NewProxy,
     kind: VhostKind,
     slot: Permit,
 ) -> Result<String> {
@@ -1103,7 +1103,7 @@ async fn register_vhost(
     // 放在这里（所有 http / https / tcpmux 共用的入口、且端口/多路复用器检查
     // 之后，与上游的校验顺序一致）而不是各类型分支里，保证三条路径同一口径、
     // 先于任何路由表写入执行。
-    nfrp_common::config::validate_domain_config_for_server(
+    frpx_common::config::validate_domain_config_for_server(
         &m.custom_domains,
         &m.subdomain,
         &cfg.subdomain_host,
@@ -1381,7 +1381,7 @@ where
                     },
                     data_key: {
                         let (e, _) = client.proxy_flags(&backend.proxy_name);
-                        e.then(|| nfrp_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()))
+                        e.then(|| frpx_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()))
                     },
                     bandwidth_limiter: client.proxy_bandwidth_limiter(&backend.proxy_name),
                     remote_port,
@@ -1420,7 +1420,7 @@ mod tests {
     use crate::limits::Limit;
     use crate::pool::CtrlCmd;
     use crate::registry::AUTO_PORT_RESERVATION_MAX_BYTES;
-    use nfrp_common::{
+    use frpx_common::{
         config::PortRange,
         frp::msg::NewProxy,
         security::{Role, RoleConfig},
@@ -1457,7 +1457,7 @@ mod tests {
             Duration::from_secs(10),
             Default::default(),
             false,
-            nfrp_common::frp::WireVersion::V1,
+            frpx_common::frp::WireVersion::V1,
             conn,
             backlog,
             0,
@@ -1468,7 +1468,7 @@ mod tests {
 
     fn role_with_range(lo: u16, hi: u16) -> Role {
         let mut role = Role::unrestricted();
-        role.port_range = Some(nfrp_common::security::PortRange { lo, hi });
+        role.port_range = Some(frpx_common::security::PortRange { lo, hi });
         role
     }
 
@@ -1484,7 +1484,7 @@ mod tests {
     fn bound_config(allow: &str) -> Arc<ServerConfig> {
         Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(allow).unwrap(),
+            allow_ports: frpx_common::config::parse_port_ranges(allow).unwrap(),
             ..Default::default()
         })
     }
@@ -1502,7 +1502,7 @@ mod tests {
     fn effective_auto_ports_把不限与空交集分开() {
         let no_allow = ServerConfig::default();
         let allow = ServerConfig {
-            allow_ports: nfrp_common::config::parse_port_ranges("20000-30000").unwrap(),
+            allow_ports: frpx_common::config::parse_port_ranges("20000-30000").unwrap(),
             ..Default::default()
         };
         let unrestricted = Role::unrestricted();
@@ -1544,7 +1544,7 @@ mod tests {
     #[test]
     fn auto_port_uses_intersection_when_ranges_overlap() {
         let cfg = ServerConfig {
-            allow_ports: nfrp_common::config::parse_port_ranges("32010-32020").unwrap(),
+            allow_ports: frpx_common::config::parse_port_ranges("32010-32020").unwrap(),
             ..Default::default()
         };
         let ranges =
@@ -1566,7 +1566,7 @@ mod tests {
     async fn assert_disjoint_ranges_rejected(kind: &str) {
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges("32200-32210").unwrap(),
+            allow_ports: frpx_common::config::parse_port_ranges("32200-32210").unwrap(),
             roles: vec![RoleConfig {
                 name: "restricted".into(),
                 users: vec!["alice".into()],
@@ -1833,8 +1833,8 @@ mod tests {
     /// `close_proxy_by_name` 必须立刻丢掉该 user + proxy 的 NLink 限流桶。
     #[test]
     fn close_proxy_by_name_forgets_nlink_rate_bucket() {
-        use nfrp_common::nlink::ratelimit::RateLimitRule;
-        use nfrp_common::nlink::ServerNLinkConfig;
+        use frpx_common::nlink::ratelimit::RateLimitRule;
+        use frpx_common::nlink::ServerNLinkConfig;
 
         let registry = Arc::new(Registry::unlimited());
         let client = test_client(&registry, "alice", Limit::unlimited());
@@ -2181,7 +2181,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nlink_resume_adoption_restarts_udp_listener_and_uses_new_backend() {
         use crate::pool::WorkItem;
-        use nfrp_common::frp::{
+        use frpx_common::frp::{
             conn::FrpConn,
             msg::{FrpMessage, UdpPacket},
             WireVersion,
@@ -2310,7 +2310,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn udp_listener_counts_payload_bytes_in_registry_metrics() {
         use crate::pool::WorkItem;
-        use nfrp_common::frp::{
+        use frpx_common::frp::{
             conn::FrpConn,
             msg::{FrpMessage, UdpPacket},
             WireVersion,
@@ -2453,7 +2453,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -2585,7 +2585,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -2671,7 +2671,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -2725,7 +2725,7 @@ mod tests {
     /// （从 1024 起）。
     #[test]
     fn auto_port_hint_must_stay_within_current_allowed_ports() {
-        let ranges = nfrp_common::config::parse_port_ranges("40000-40010").unwrap();
+        let ranges = frpx_common::config::parse_port_ranges("40000-40010").unwrap();
         assert!(auto_port_allowed(40000, Some(&ranges)));
         assert!(auto_port_allowed(40010, Some(&ranges)));
         assert!(!auto_port_allowed(40011, Some(&ranges)));
@@ -2739,7 +2739,7 @@ mod tests {
         assert!(
             auto_port_allowed(
                 80,
-                Some(&nfrp_common::config::parse_port_ranges("80").unwrap())
+                Some(&frpx_common::config::parse_port_ranges("80").unwrap())
             ),
             "显式 allowPorts 含低位端口时应允许"
         );
@@ -2754,7 +2754,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -2797,7 +2797,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -2871,7 +2871,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -2934,7 +2934,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -3003,7 +3003,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+            allow_ports: frpx_common::config::parse_port_ranges(&format!("{low}-{high}"))
                 .expect("解析 allowPorts"),
             ..Default::default()
         });
@@ -3607,7 +3607,7 @@ mod tests {
         assert_eq!(canonical_vhost_addr("::1", 8443), "[::1]:8443");
     }
 
-    /// 端口解析器要同时吃官方新格式（`:port` / `host:port`）和旧 NFRP 格式
+    /// 端口解析器要同时吃官方新格式（`:port` / `host:port`）和旧 FrpX 格式
     /// （`host:port` / `host:port/udp`），保证续传 / `reservedPorts` 粘性仍能
     /// 从 `remote_addr` 取回端口；80/443 的裸域名没有端口。
     #[test]
@@ -3660,7 +3660,7 @@ mod tests {
         let proxy_bind_cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
             proxy_bind_addr: "0.0.0.0".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!(
+            allow_ports: frpx_common::config::parse_port_ranges(&format!(
                 "{tcp_explicit},{tcp_auto}"
             ))
             .unwrap(),
@@ -3669,7 +3669,7 @@ mod tests {
         let udp_proxy_bind_cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
             proxy_bind_addr: "0.0.0.0".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&format!(
+            allow_ports: frpx_common::config::parse_port_ranges(&format!(
                 "{udp_explicit},{udp_auto}"
             ))
             .unwrap(),
@@ -3724,7 +3724,7 @@ mod tests {
         // proxyBindAddr 留空 = 跟随 bindAddr=0.0.0.0，同样不能出现在 remote_addr。
         let bind_cfg = Arc::new(ServerConfig {
             bind_addr: "0.0.0.0".into(),
-            allow_ports: nfrp_common::config::parse_port_ranges(&bind_only.to_string()).unwrap(),
+            allow_ports: frpx_common::config::parse_port_ranges(&bind_only.to_string()).unwrap(),
             ..Default::default()
         });
         let bind_client = test_client(&registry, "bob", Limit::unlimited());

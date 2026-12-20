@@ -2046,7 +2046,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "nfrp-httpc-{tag}-{}-{uniq}.pem",
+                "frpx-httpc-{tag}-{}-{uniq}.pem",
                 std::process::id()
             ));
             std::fs::write(&path, pem).unwrap();
@@ -2075,7 +2075,7 @@ mod tests {
         };
 
         let ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(vec!["nfrp-httpc-test-ca".to_string()]).unwrap();
+        let mut ca_params = CertificateParams::new(vec!["frpx-httpc-test-ca".to_string()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
@@ -3004,7 +3004,7 @@ mod tests {
     #[test]
     fn oidc_无效_trusted_ca_file_在构造_tls_时即报错且不回退系统根() {
         let missing =
-            std::env::temp_dir().join(format!("nfrp-oidc-missing-ca-{}.pem", std::process::id()));
+            std::env::temp_dir().join(format!("frpx-oidc-missing-ca-{}.pem", std::process::id()));
         let opts = oidc_options_with_ca(&missing.to_string_lossy());
         let err = tls_root_store_with_loader(&opts, || {
             panic!("trustedCaFile 读不到时不能悄悄改用系统根")

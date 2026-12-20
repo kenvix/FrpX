@@ -1,12 +1,13 @@
 [Unit]
 Description=FrpX client (frp-compatible tunnel client)
-Documentation=https://nu0vo1212.github.io/Rust-Frp/
+Documentation=https://kenvix.github.io/FrpX/
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/nfrp-client -c /etc/nfrp/frpc.toml
+# 发布包内的二进制名为 frps / frpc；请先安装到 /usr/local/bin，并复制配置到 /etc/frpx。
+ExecStart=/usr/local/bin/frpc -c /etc/frpx/frpc.toml
 Restart=on-failure
 RestartSec=5s
 # 客户端要给每个本地服务建连接，fd 上限同样放宽

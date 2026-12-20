@@ -31,7 +31,7 @@
 //! 根本不是 peer 之间通信用的那个。官方 frp 到这里就放弃、回退中继。
 //!
 //! 但现实里的对称 NAT 绝大多数是**顺序分配**（每条新流端口 +1 / +2），
-//! 于是 [`nfrp_common::p2p::predict_ports`] 用服务端观察到的端口序列
+//! 于是 [`frpx_common::p2p::predict_ports`] 用服务端观察到的端口序列
 //! 推步长、预测接下来会拿到哪些端口，两端把整批候选端口一起打 ——
 //! 命中任何一个就握手成功。
 //!
@@ -57,8 +57,8 @@ use std::{
 
 use anyhow::{anyhow, bail, Context as _, Result};
 #[cfg(feature = "kcp")]
-use nfrp_common::frp::kcp::{self, KcpStream};
-use nfrp_common::{
+use frpx_common::frp::kcp::{self, KcpStream};
+use frpx_common::{
     config::{ClientConfig, ProxyConfig, VisitorConfig},
     frp::{
         msg::{
@@ -106,7 +106,7 @@ extern "system" {
 }
 
 /// Windows 默认计时器粒度 ~15.6ms，会把 Tokio 的 `sleep(2ms)` 拉长到 ~15.6ms：
-/// 官方 receiver 的 257×5 个端口范围探测约 2.6s，不抬分辨率时 NFRP 会变成
+/// 官方 receiver 的 257×5 个端口范围探测约 2.6s，不抬分辨率时 FrpX 会变成
 /// ~20s，mode4 的时序窗口直接错过。`timeBeginPeriod(1)` 后约 2.1ms（与
 /// `common/src/vnet/tun_windows.rs` 的同类修复一致）；进程级设置，只需一次。
 fn ensure_high_resolution_timer() {
@@ -466,7 +466,7 @@ pub async fn setup(
     }
     let official = !cfg.nat_hole_stun_server.trim().is_empty();
     let addr = match cfg.p2p_port {
-        Some(port) => nfrp_common::dns::resolve_addr_with(
+        Some(port) => frpx_common::dns::resolve_addr_with(
             &cfg.dns_server,
             &format!("{}:{}", cfg.server_addr, port),
         )
@@ -520,7 +520,7 @@ fn transport_name(transport: Transport) -> &'static str {
 ///
 /// 官方 v0.72.1 的 `XTCPVisitorConfig.Protocol` 由 visitor 自己决定
 /// `NatHoleVisitor.protocol`，provider 按响应里的 protocol 选择 QUIC/KCP；
-/// 因此它覆盖 NFRP 私有扩展 `xtcp_transport`（后者继续用于 provider 的默认
+/// 因此它覆盖 FrpX 私有扩展 `xtcp_transport`（后者继续用于 provider 的默认
 /// 选择，并在 visitor 的 `protocol` 留空时作为兼容回退）。
 pub(crate) fn visitor_effective_transport(cfg: &VisitorConfig, fallback: Transport) -> Transport {
     parse_transport(cfg.effective_protocol(transport_name(fallback)))
@@ -588,8 +588,8 @@ pub(crate) fn wrap_p2p_data_stream(
     if !use_encryption && !use_compression {
         return stream;
     }
-    let key = use_encryption.then(|| nfrp_common::frp::v1::derive_key(secret_key.as_bytes()));
-    Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+    let key = use_encryption.then(|| frpx_common::frp::v1::derive_key(secret_key.as_bytes()));
+    Box::pin(frpx_common::frp::proxy_stream::ProxyStream::new(
         stream,
         key,
         use_compression,
@@ -598,7 +598,7 @@ pub(crate) fn wrap_p2p_data_stream(
 
 /// 一条 P2P 数据流在「已经打通」之后需要的来源信息。
 ///
-/// 官方 NatHole 路径从 `StartWorkConn` 取；私有 RTNL 路径从 NFRP 扩展的
+/// 官方 NatHole 路径从 `StartWorkConn` 取；私有 RTNL 路径从 FrpX 扩展的
 /// `NatHoleClient.src_*` 取（官方 frps 会忽略这些未知字段）。
 struct P2PStreamMeta {
     /// 服务端下发的线上全名（带 `{user}.` 前缀），插件 `Ctx.proxy_name` 用。
@@ -613,7 +613,7 @@ struct P2PStreamMeta {
 /// `shutdown` + `flush`）。对 QUIC 直连来说，立刻 drop 会让 endpoint 发
 /// `ApplicationClosed`，插件刚写完的响应可能还没被对端读到。这个包装在
 /// drop 时把流交给后台任务做一次优雅 shutdown/flush，再释放。
-struct GracefulShutdownStream(Option<nfrp_common::frp::stream::BoxStream>);
+struct GracefulShutdownStream(Option<frpx_common::frp::stream::BoxStream>);
 
 impl Drop for GracefulShutdownStream {
     fn drop(&mut self) {
@@ -688,7 +688,7 @@ async fn p2p_source_meta(
     let src = if src_addr.trim().is_empty() || src_port == 0 {
         None
     } else {
-        match nfrp_common::dns::resolve_addr_with(
+        match frpx_common::dns::resolve_addr_with(
             dns_server,
             &format!("{}:{}", src_addr.trim(), src_port),
         )
@@ -713,7 +713,7 @@ async fn p2p_source_meta(
     });
     let dst = match dst {
         Some((ip, port)) => {
-            match nfrp_common::dns::resolve_addr_with(dns_server, &format!("{ip}:{port}")).await {
+            match frpx_common::dns::resolve_addr_with(dns_server, &format!("{ip}:{port}")).await {
                 Ok(a) => Some(a),
                 Err(_) => Some("127.0.0.1:0".parse().expect("硬编码的回落地址必然合法")),
             }
@@ -732,7 +732,7 @@ async fn p2p_source_meta(
 /// 与中继时不一致。
 #[allow(clippy::too_many_arguments)]
 async fn handle_p2p_stream(
-    stream: nfrp_common::frp::stream::BoxStream,
+    stream: frpx_common::frp::stream::BoxStream,
     cfg: &ClientConfig,
     proxy: &ProxyConfig,
     local_proxy_name: &str,
@@ -768,7 +768,7 @@ async fn handle_p2p_stream(
         };
         // 插件路径没有 relay_between 的收尾 shutdown：用 wrapper 保证 QUIC
         // 上最后一段响应先 finish/flush，再释放 endpoint。
-        let mut stream: nfrp_common::frp::stream::BoxStream =
+        let mut stream: frpx_common::frp::stream::BoxStream =
             Box::pin(GracefulShutdownStream(Some(stream)));
         // 插件也跑在这条 P2P 数据流上：限流器同样套上（原先插件在限流前 return）。
         if let Some(lim) = limiter.clone() {
@@ -792,7 +792,7 @@ async fn handle_p2p_stream(
     // limiter 按代理共享（与中继连接同一份额度），不是每条 P2P 流各建一个。
     let result = match limiter {
         Some(lim) => throttle::relay_throttled_shared(local, stream, lim.clone()).await,
-        None => nfrp_common::util::relay_between(&mut local, &mut stream).await,
+        None => frpx_common::util::relay_between(&mut local, &mut stream).await,
     };
     match result {
         Ok((up, down)) => debug!(proxy = %proxy.name, "P2P 转发结束：上行 {up}B / 下行 {down}B"),
@@ -813,7 +813,7 @@ pub async fn serve_as_provider(
     let Some(port) = cfg.p2p_port else {
         bail!("收到打洞请求但未配置 p2p_port，忽略");
     };
-    let server_udp = nfrp_common::dns::resolve_addr_with(
+    let server_udp = frpx_common::dns::resolve_addr_with(
         &cfg.dns_server,
         &format!("{}:{}", cfg.server_addr, port),
     )
@@ -873,7 +873,7 @@ pub enum P2PSession {
     /// 官方 NatHole KCP：KCP 上跑 yamux，每个本地连接开一条 yamux stream。
     #[cfg(feature = "kcp")]
     OfficialKcp {
-        mux: nfrp_common::frp::mux::MuxSession,
+        mux: frpx_common::frp::mux::MuxSession,
     },
     /// 私有 RTNL 单流通道（尚未多流）：只能被消费一次。
     Single(tokio::sync::Mutex<Option<P2PStream>>),
@@ -911,7 +911,7 @@ impl P2PSession {
 /// `MuxSession::try_open_stream` 在达到软上限时直接返回该错误，不会让
 /// rust-yamux 走到 `TooManyStreams` 的整连接清理路径；已有流继续可用。
 pub(crate) fn is_session_full_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<nfrp_common::frp::mux::MuxOpenError>()
+    err.downcast_ref::<frpx_common::frp::mux::MuxOpenError>()
         .is_some_and(|e| e.is_stream_limit())
 }
 
@@ -973,13 +973,13 @@ async fn private_visitor_stream(
     secret_key: &str,
     transport: Transport,
 ) -> Result<P2PStream> {
-    let txn = nfrp_common::util::new_run_id();
-    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let txn = frpx_common::util::new_run_id();
+    let ts = frpx_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
         transaction_id: txn.clone(),
         proxy_name: target.to_string(),
         // 服务端用与 stcp 相同的规则校验：hex(md5(secret_key + timestamp))
-        sign_key: nfrp_common::frp::msg::auth_key(secret_key, ts),
+        sign_key: frpx_common::frp::msg::auth_key(secret_key, ts),
         timestamp: ts,
         protocol: match transport {
             Transport::Quic => "quic".to_string(),
@@ -1069,7 +1069,7 @@ async fn official_prepare_with_budget(
         } else {
             deadline
         };
-        match nfrp_common::stun::probe_with_all_until(&sock, servers, dns_server, pass_deadline)
+        match frpx_common::stun::probe_with_all_until(&sock, servers, dns_server, pass_deadline)
             .await
         {
             Ok(addrs) => {
@@ -1107,7 +1107,7 @@ async fn send_nathole_sid(
     response: bool,
     dns_server: &str,
 ) -> Result<()> {
-    let all = nfrp_common::dns::resolve_all_with(dns_server, addr)
+    let all = frpx_common::dns::resolve_all_with(dns_server, addr)
         .await
         .with_context(|| format!("解析 NatHole 候选地址 {addr} 失败"))?;
     // UDP socket 只能向同地址族的目标发包。候选可能是对端 mapped_addrs
@@ -1129,13 +1129,13 @@ async fn send_nathole_sid(
             if ipv4 { "IPv4" } else { "IPv6" }
         );
     }
-    let msg = nfrp_common::frp::msg::NatHoleSid {
+    let msg = frpx_common::frp::msg::NatHoleSid {
         transaction_id: txn.to_string(),
         sid: sid.to_string(),
         response,
-        nonce: nfrp_common::util::new_run_id(),
+        nonce: frpx_common::util::new_run_id(),
     };
-    let data = nfrp_common::nathole::encode_sid(&msg, key)?;
+    let data = frpx_common::nathole::encode_sid(&msg, key)?;
     let mut last_err: Option<anyhow::Error> = None;
     for dst in candidates {
         match sock.send_to(&data, dst).await {
@@ -1278,7 +1278,7 @@ async fn official_make_hole(
         }
         socks = originals;
     }
-    let txn = nfrp_common::util::new_run_id();
+    let txn = frpx_common::util::new_run_id();
     let orig_ttls: Vec<Option<u32>> = socks.iter().map(|s| s.ttl().ok()).collect();
     if b.ttl > 0 {
         for s in socks.iter().chain(random_socks.iter()) {
@@ -1384,7 +1384,7 @@ async fn official_make_hole(
                         continue;
                     }
                 };
-                let Ok(m) = nfrp_common::nathole::decode_sid(&buf[..n], &key) else {
+                let Ok(m) = frpx_common::nathole::decode_sid(&buf[..n], &key) else {
                     continue;
                 };
                 if m.sid != sid {
@@ -1396,7 +1396,7 @@ async fn official_make_hole(
                     }
                     let mut reply = m;
                     reply.response = true;
-                    let Ok(data) = nfrp_common::nathole::encode_sid(&reply, &key) else {
+                    let Ok(data) = frpx_common::nathole::encode_sid(&reply, &key) else {
                         continue;
                     };
                     let _ = s.send_to(&data, from).await;
@@ -1441,12 +1441,12 @@ async fn official_visitor_session(
         disable_assisted_addrs,
     )
     .await?;
-    let txn = nfrp_common::util::new_run_id();
-    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let txn = frpx_common::util::new_run_id();
+    let ts = frpx_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
         transaction_id: txn.clone(),
         proxy_name: target.to_string(),
-        sign_key: nfrp_common::frp::msg::auth_key(secret_key, ts),
+        sign_key: frpx_common::frp::msg::auth_key(secret_key, ts),
         timestamp: ts,
         protocol: transport_name(protocol).to_string(),
         mapped_addrs: mapped,
@@ -1484,9 +1484,9 @@ async fn official_visitor_session(
             // 以 `StreamLimit` 非破坏性拒绝（由 TunnelManager 换新隧道）。
             let conv = 1;
             let kcp_stream = kcp::KcpStream::spawn(Arc::new(sock), raddr, conv, None);
-            let mux = nfrp_common::frp::mux::MuxSession::new(
+            let mux = frpx_common::frp::mux::MuxSession::new(
                 Box::pin(kcp_stream),
-                nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
+                frpx_common::frp::mux::MuxKeepalive::from_secs(10),
             );
             // KCP 本身没有 QUIC 那样的握手：这里按“本地 KCP 会话已创建”先回报。
             // provider 在 kcp_accept 收到对端首包后才回报成功；若它一直没收到
@@ -1544,7 +1544,7 @@ pub async fn official_provider(
     health: &Arc<crate::health::Monitor>,
     link: &Arc<crate::link::ServerLink>,
     proxy_name: &str,
-    start: &nfrp_common::frp::msg::StartWorkConn,
+    start: &frpx_common::frp::msg::StartWorkConn,
     limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
     // provider 收到 sid 就算一次尝试开始：之后任何失败（STUN、配对、MakeHole、
@@ -1557,11 +1557,11 @@ pub async fn official_provider(
         proxy.nat_traversal.disable_assisted_addrs,
     )
     .await?;
-    let txn = nfrp_common::util::new_run_id();
+    let txn = frpx_common::util::new_run_id();
     // 服务端 `StartWorkConn` 里的线上名可能是插件改写后的；配对时服务端按
     // 注册的线上名校验 `NatHoleClient.proxy_name`，优先原样回传它。
     let wire_proxy_name = if start.proxy_name.is_empty() {
-        nfrp_common::util::add_user_prefix(&cfg.wire_user(), &proxy.name)
+        frpx_common::util::add_user_prefix(&cfg.wire_user(), &proxy.name)
     } else {
         start.proxy_name.clone()
     };
@@ -1591,7 +1591,7 @@ pub async fn official_provider(
     let proxy_name = proxy_name.to_string();
     let mut start = start.clone();
     // 官方 NatHole 的工作连接 `StartWorkConn` 是空源地址（服务端用
-    // `GetWorkConnFromPool(nil, nil)`）；NFRP 服务端会在配对的 `NatHoleResp`
+    // `GetWorkConnFromPool(nil, nil)`）；FrpX 服务端会在配对的 `NatHoleResp`
     // 里补上 visitor peer（官方服务器不会，字段缺失时保持原行为）。
     if start.src_addr.trim().is_empty() && !resp.src_addr.trim().is_empty() {
         start.src_addr = resp.src_addr.clone();
@@ -1612,9 +1612,9 @@ pub async fn official_provider(
                 kcp_accept(sock, &[raddr], &[raddr], "", PUNCH_TIMEOUT, 1),
             )
             .await?;
-            let mut acceptor = nfrp_common::frp::mux::serve(
+            let mut acceptor = frpx_common::frp::mux::serve(
                 Box::pin(kcp_stream),
-                nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
+                frpx_common::frp::mux::MuxKeepalive::from_secs(10),
             );
             while let Some(stream) = acceptor.accept().await {
                 let (cfg, proxy, proxy_name, start, health, link, limiter) = (
@@ -1659,7 +1659,7 @@ pub async fn official_provider(
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
-                let stream: nfrp_common::frp::stream::BoxStream = Box::pin(QuicStream {
+                let stream: frpx_common::frp::stream::BoxStream = Box::pin(QuicStream {
                     send,
                     recv,
                     _endpoint: endpoint.clone(),
@@ -1693,11 +1693,11 @@ pub async fn official_provider(
 
 #[allow(clippy::too_many_arguments)]
 async fn official_handle_stream(
-    stream: nfrp_common::frp::stream::BoxStream,
+    stream: frpx_common::frp::stream::BoxStream,
     cfg: ClientConfig,
     proxy: ProxyConfig,
     proxy_name: String,
-    start: nfrp_common::frp::msg::StartWorkConn,
+    start: frpx_common::frp::msg::StartWorkConn,
     health: Arc<crate::health::Monitor>,
     link: Arc<crate::link::ServerLink>,
     limiter: Option<Arc<SharedLimiter>>,
@@ -2085,7 +2085,7 @@ async fn kcp_accept(
                 // (10054) / WSAECONNREFUSED (10061)。NAT 打洞阶段这很常见
                 // （候选地址里总有对端还没 bind / 已关闭的端口，官方 frpc
                 // 的 KCP visitor 也会先关掉 listenConn 再重新 DialUDP），
-                // 不能当成致命错误退出 —— 否则官方 frpc visitor ↔ NFRP
+                // 不能当成致命错误退出 —— 否则官方 frpc visitor ↔ FrpX
                 // provider 的 KCP 打洞（NNO/ONO）会在 Windows 上稳定失败。
                 debug!(error = %e, "KCP 等待入站数据报时 recv_from 出错，忽略并继续");
                 continue;
@@ -2248,7 +2248,7 @@ fn client_config() -> Result<quinn::ClientConfig> {
 }
 
 fn common_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    nfrp_common::frp::tls::crypto_provider()
+    frpx_common::frp::tls::crypto_provider()
 }
 
 /// 两端共用的传输参数：P2P 链路上要有心跳，否则 NAT 的洞会悄悄关掉。
@@ -2321,7 +2321,7 @@ pub enum P2PStream {
     /// 官方 NatHole KCP：KCP 上跑 yamux，数据面是该会话的一条 stream；
     /// `_keep` 保活 MuxSession / MuxAcceptor 的后台驱动。
     Mux {
-        stream: nfrp_common::frp::stream::BoxStream,
+        stream: frpx_common::frp::stream::BoxStream,
         _keep: Box<dyn std::any::Any + Send>,
     },
 }
@@ -2383,7 +2383,7 @@ async fn stun_mapped_addr(route: &P2PRoute) -> Vec<String> {
     if servers.is_empty() {
         return Vec::new();
     }
-    match nfrp_common::stun::probe(servers, &route.dns_server).await {
+    match frpx_common::stun::probe(servers, &route.dns_server).await {
         Ok(addr) => {
             tracing::debug!(%addr, "STUN 探测到公网映射地址");
             vec![addr.to_string()]
@@ -3076,7 +3076,7 @@ mod tests {
             // 长度对但内容全错
             vec![b'A'; 64],
             // 猜错了 secret_key 的应答
-            nfrp_common::p2p::handshake_ack("wrong-key", sid).into_bytes(),
+            frpx_common::p2p::handshake_ack("wrong-key", sid).into_bytes(),
         ];
 
         for reply in fake_replies {
@@ -3224,8 +3224,8 @@ mod tests {
         let secret = "p2p-secret-key";
         let control_token = "control-auth-token";
         assert_ne!(
-            nfrp_common::frp::v1::derive_key(secret.as_bytes()),
-            nfrp_common::frp::v1::derive_key(control_token.as_bytes()),
+            frpx_common::frp::v1::derive_key(secret.as_bytes()),
+            frpx_common::frp::v1::derive_key(control_token.as_bytes()),
             "前提：secretKey 与 auth token 派生出的密钥必须不同，测试才有判别力"
         );
 
@@ -3234,9 +3234,9 @@ mod tests {
             // provider 侧：被测的 wrap_p2p_data_stream（密钥来自 secretKey）。
             let mut provider = wrap_p2p_data_stream(Box::pin(b), true, compress, secret);
             // visitor 侧：仿官方 `wrapVisitorConn`，同样用 secretKey。
-            let mut visitor = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+            let mut visitor = Box::pin(frpx_common::frp::proxy_stream::ProxyStream::new(
                 Box::pin(a),
-                Some(nfrp_common::frp::v1::derive_key(secret.as_bytes())),
+                Some(frpx_common::frp::v1::derive_key(secret.as_bytes())),
                 compress,
             ));
 
@@ -3279,7 +3279,7 @@ mod tests {
     // 私有 RTNL P2P provider 的共享后处理（Round 7）
     // -----------------------------------------------------------------------
 
-    /// 私有路径（无 STUN、默认 nfrp）的 `serve_as_provider` 必须走插件，
+    /// 私有路径（无 STUN、默认 frpx）的 `serve_as_provider` 必须走插件，
     /// 而不是忽略 `plugin = "static_file"` 去连空的 `local_addr`。
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
@@ -3289,7 +3289,7 @@ mod tests {
         tokio::spawn(mini_rendezvous(rd));
 
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-p2p-plugin-{}-{}",
+            "frpx-p2p-plugin-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3793,15 +3793,15 @@ mod tests {
     /// `TunnelOpenError::Full`（经 `anyhow` 的 downcast），而普通错误不能。
     #[test]
     fn session_full_error_is_recognized() {
-        let full: anyhow::Error = nfrp_common::frp::mux::MuxOpenError::StreamLimit {
-            limit: nfrp_common::frp::mux::MUX_SOFT_STREAM_LIMIT,
+        let full: anyhow::Error = frpx_common::frp::mux::MuxOpenError::StreamLimit {
+            limit: frpx_common::frp::mux::MUX_SOFT_STREAM_LIMIT,
         }
         .into();
         assert!(
             is_session_full_error(&full),
             "StreamLimit 必须被识别为会话满"
         );
-        let closed: anyhow::Error = nfrp_common::frp::mux::MuxOpenError::SessionClosed.into();
+        let closed: anyhow::Error = frpx_common::frp::mux::MuxOpenError::SessionClosed.into();
         assert!(!is_session_full_error(&closed));
         assert!(!is_session_full_error(&anyhow::anyhow!("其他错误")));
     }
@@ -4091,7 +4091,7 @@ mod tests {
         assert!(NATHOLE_STUN_BUDGET / 2 >= Duration::from_secs(3));
     }
 
-    /// 官方 `protocol` 显式配置时覆盖 NFRP `xtcp_transport`；留空时保持旧的
+    /// 官方 `protocol` 显式配置时覆盖 FrpX `xtcp_transport`；留空时保持旧的
     /// `xtcp_transport` 行为（默认 quic）。
     #[test]
     fn visitor_protocol_overrides_xtcp_transport_fallback_only_when_set() {
@@ -4178,7 +4178,7 @@ mod tests {
     /// 在等首包期间必须忽略这种瞬时错误，不能直接失败。
     ///
     /// 官方 frpc 的 KCP visitor 先关掉 listenConn 再重新 DialUDP；NNO/ONO
-    /// （官方 visitor ↔ NFRP provider）KCP 打洞在修复前稳定报
+    /// （官方 visitor ↔ FrpX provider）KCP 打洞在修复前稳定报
     /// 「读取 P2P 数据报失败: 远程主机强迫关闭了一个现有的连接」。
     #[cfg(feature = "kcp")]
     #[tokio::test]
@@ -4270,7 +4270,7 @@ mod tests {
     /// 不能像旧实现那样让唯一接收任务直接退出、提前回报 `success=false`。
     #[tokio::test]
     async fn official_make_hole_tolerates_udp_recv_icmp_error() {
-        use nfrp_common::frp::msg::{NatHoleDetectBehavior, NatHoleSid};
+        use frpx_common::frp::msg::{NatHoleDetectBehavior, NatHoleSid};
 
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sock_addr = sock.local_addr().unwrap();
@@ -4282,7 +4282,7 @@ mod tests {
         let peer_addr = peer.local_addr().unwrap();
         let key = b"r30-official-icmp-key";
         let sid = "sid-r30-icmp";
-        let packet = nfrp_common::nathole::encode_sid(
+        let packet = frpx_common::nathole::encode_sid(
             &NatHoleSid {
                 sid: sid.into(),
                 response: true,

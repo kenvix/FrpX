@@ -87,7 +87,7 @@ mod has_no_auth_tests {
 
     /// Round 23：`auth.tokenSource` 也是认证配置。
     ///
-    /// `nfrp-server --check` 与官方 `frps verify` 一样只校验 tokenSource 的
+    /// `frpx-server --check` 与官方 `frps verify` 一样只校验 tokenSource 的
     /// 形状、不读取文件；此时 `token` 仍是空串，不能因此把配置误判成"无认证"
     /// 而在显式对外监听时拒绝 `--check`。
     #[test]
@@ -100,7 +100,7 @@ mod has_no_auth_tests {
                 token_source: Some(ValueSource {
                     kind: "file".into(),
                     file: Some(FileSource {
-                        path: "/etc/nfrp/token".into(),
+                        path: "/etc/frpx/token".into(),
                     }),
                     ..Default::default()
                 }),
@@ -457,9 +457,9 @@ password = "pw"
 assetsDir = "/srv/assets"
 pprofEnable = true
 [webServer.tls]
-certFile = "/etc/nfrp/cert.pem"
-keyFile = "/etc/nfrp/key.pem"
-trustedCaFile = "/etc/nfrp/ca.pem"
+certFile = "/etc/frpx/cert.pem"
+keyFile = "/etc/frpx/key.pem"
+trustedCaFile = "/etc/frpx/ca.pem"
 serverName = "dashboard.example.com"
 "#;
     let cfg = parse_server_toml(raw).expect("官方 webServer 写法应能解析");
@@ -471,8 +471,8 @@ serverName = "dashboard.example.com"
     assert_eq!(cfg.effective_assets_dir(), "/srv/assets");
     assert!(cfg.effective_pprof_enable());
     let (cert, key) = cfg.web_tls().files().unwrap().expect("cert/key 成对");
-    assert_eq!(cert, "/etc/nfrp/cert.pem");
-    assert_eq!(key, "/etc/nfrp/key.pem");
+    assert_eq!(cert, "/etc/frpx/cert.pem");
+    assert_eq!(key, "/etc/frpx/key.pem");
 
     // 显式 dashboard_port 优先于 webServer.port
     let cfg2 =
@@ -713,7 +713,7 @@ localPort = 10701
 }
 
 /// Round 23：官方按代理类型分结构 unmarshal，strict 模式会对"不属于该类型"
-/// 的字段报 unknown field。NFRp 的扁平 `ProxyConfig` 原先会静默接受（值被
+/// 的字段报 unknown field。FrpX 的扁平 `ProxyConfig` 原先会静默接受（值被
 /// 忽略）并回 verify 绿灯。这里锁定按类型归属校验。
 #[test]
 fn 代理类型用错字段按官方报_unknown_field() {
@@ -793,7 +793,7 @@ fn 代理类型用错字段按官方报_unknown_field() {
 }
 
 /// Round 23 追加：官方 `validateAuthTokenSource` 要求 `auth.token` 与
-/// `auth.tokenSource` 互斥（`cannot specify both ...`）；NFRp 原先接受并
+/// `auth.tokenSource` 互斥（`cannot specify both ...`）；FrpX 原先接受并
 /// "tokenSource 优先 + 告警"，与 `frpc/frps verify` 不一致。
 #[test]
 fn token_与_tokensource_互斥() {
@@ -804,7 +804,7 @@ fn token_与_tokensource_互斥() {
              [auth.tokenSource.file]\npath = \"scripts/upstream-corpus/probe/fixtures/token-ok.txt\"\n"
         )
     };
-    // auth.token（官方写法）与 NFRp/旧版顶层 token 都算冲突。
+    // auth.token（官方写法）与 FrpX/旧版顶层 token 都算冲突。
     for token_field in ["auth.token = \"abc\"", "token = \"abc\""] {
         let err = parse_client_toml(&client(token_field))
             .unwrap_err()
@@ -1282,7 +1282,7 @@ fn glob_匹配语义对齐_go_filepath_match() {
 
 /// 造一个临时目录；返回目录路径。
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("nfrp-inc-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("frpx-inc-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -1443,7 +1443,7 @@ fn includes_相对路径按_cwd_解析而不是配置文件目录() {
     let cfg_dir = d.join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     let main = cfg_dir.join("frpc.toml");
-    let cwd_basename = format!("nfrp-cwd-inc-{}.toml", std::process::id());
+    let cwd_basename = format!("frpx-cwd-inc-{}.toml", std::process::id());
     let config_dir_inc = cfg_dir.join(&cwd_basename);
     std::fs::write(
         &config_dir_inc,
@@ -1787,7 +1787,7 @@ destinationIP = "100.86.0.1"
     assert!(validate_virtual_net_preflight(&cfg).is_ok());
 }
 
-/// NFRP 原生平铺写法（与 `ProxyConfig` 的 `plugin = "..."` 一致）也要能表达
+/// FrpX 原生平铺写法（与 `ProxyConfig` 的 `plugin = "..."` 一致）也要能表达
 /// virtual_net visitor；`normalize_visitor_record` 不能把它当子表强转报错。
 #[test]
 fn virtual_net_visitor_原生平铺写法也能解析() {
@@ -1850,7 +1850,7 @@ destinationIPP = "100.86.0.2""#,
     assert!(err.contains("destinationIPP"), "{err}");
 }
 
-/// 官方 address-only `virtualNet`（没有 NFRP 私有 `serverPort`）：
+/// 官方 address-only `virtualNet`（没有 FrpX 私有 `serverPort`）：
 /// verify / 启动共用的预检必须放行，并落到默认端口。
 #[test]
 fn 官方_address_only_virtual_net_配置通过预检并落到默认端口() {
@@ -1996,7 +1996,7 @@ fn max_clock_skew_secs_的文档写法与原生写法都生效() {
     let camel = parse_server_toml("bindPort = 7000\nmaxClockSkewSecs = 900\n").unwrap();
     assert_eq!(camel.max_clock_skew_secs, 900);
 
-    // NFRp 原生 snake_case 继续有效
+    // FrpX 原生 snake_case 继续有效
     let snake = parse_server_toml("bindPort = 7000\nmax_clock_skew_secs = 600\n").unwrap();
     assert_eq!(snake.max_clock_skew_secs, 600);
 
@@ -2061,7 +2061,7 @@ fn max_clock_skew_secs_的_json_别名与重复冲突() {
 // ---------------------------------------------------------------------------
 
 /// 官方 `validateLogConfig`（客户端 + 服务端）：非法级别必须拒绝，合法级别
-/// 与空串（`Complete()` 回落 info）必须接受。之前 NFRp 把非法级别交给
+/// 与空串（`Complete()` 回落 info）必须接受。之前 FrpX 把非法级别交给
 /// `EnvFilter`，解析失败后静默回落 info，`verify` 仍回绿灯。
 #[test]
 fn log_level_只认官方五个值且空串回落_info() {
@@ -2113,7 +2113,7 @@ fn 客户端心跳超时小于间隔按官方口径被拒() {
     }
 
     // 官方 v0.72.1：tcpMux 默认 true ⇒ 缺省 heartbeatInterval 归为 -1，
-    // 只写 heartbeatTimeout=10 是**合法官方配置**，不能被 NFRp 的 30 秒默认误拒。
+    // 只写 heartbeatTimeout=10 是**合法官方配置**，不能被 FrpX 的 30 秒默认误拒。
     let c = parse_client_toml("serverAddr = \"127.0.0.1\"\ntransport.heartbeatTimeout = 10\n")
         .expect("tcpMux=true 仅写 timeout 应接受");
     assert_eq!(c.heartbeat_interval, -1);
@@ -2265,7 +2265,7 @@ ops = ["Login", "NewProxy", "CloseProxy", "Ping", "NewWorkConn", "NewUserConn"]
 }
 
 /// 官方 `validateProxyBaseConfigForClient` 的客户端代理语义校验：这些配置
-/// 官方 `frpc verify` 拒绝，而 NFRp 之前回绿灯（值被忽略或运行期才暴露）。
+/// 官方 `frpc verify` 拒绝，而 FrpX 之前回绿灯（值被忽略或运行期才暴露）。
 #[test]
 fn 客户端代理语义非法值按官方报错() {
     let base = |extra: &str| {
@@ -2307,7 +2307,7 @@ fn 客户端代理语义非法值按官方报错() {
     .to_string();
     assert!(err.contains("name should not be empty"), "{err}");
 
-    // localPort 越界（官方 `ValidatePort` 0..65535）；NFRp 合并成 local_addr 后仍要查。
+    // localPort 越界（官方 `ValidatePort` 0..65535）；FrpX 合并成 local_addr 后仍要查。
     for (port, needle) in [(70000, "port number 70000"), (-1, "port number -1")] {
         let text = format!(
             "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = {port}\nremotePort = 6000\n"
@@ -2318,7 +2318,7 @@ fn 客户端代理语义非法值按官方报错() {
         assert!(err.contains(needle), "{port}: {err}");
     }
 
-    // 合法官方写法不能被误伤：NFRp 既有的带宽扩展单位依旧接受。
+    // 合法官方写法不能被误伤：FrpX 既有的带宽扩展单位依旧接受。
     for extra in [
         "transport.proxyProtocolVersion = \"v2\"\n",
         "transport.bandwidthLimitMode = \"server\"\n",
@@ -2339,7 +2339,7 @@ fn 客户端代理语义非法值按官方报错() {
         "transport.proxyProtocolVersion = \" v1 \"\n",
     ] {
         let err = parse_client_toml(&base(bad))
-            .expect_err(&format!("{bad} 官方 verify 拒绝，NFRP 也必须拒"))
+            .expect_err(&format!("{bad} 官方 verify 拒绝，FrpX 也必须拒"))
             .to_string();
         assert!(
             err.contains("not support proxy protocol version"),
@@ -2349,7 +2349,7 @@ fn 客户端代理语义非法值按官方报错() {
 }
 
 /// 白名单里的 11 条差异中，3 条 remotePort 范围属于**有意提前失败**：
-/// 官方 `int` 在 verify 接受 -1/65536/70000，NFRp `u16` 直接在解析拒绝。
+/// 官方 `int` 在 verify 接受 -1/65536/70000，FrpX `u16` 直接在解析拒绝。
 /// 这里锁定“拒绝早、合法值照常”的契约，避免有人把 u16 改成 int 后失去保护。
 #[test]
 fn remote_port_越界属于有意提前失败() {
@@ -2373,13 +2373,13 @@ fn remote_port_越界属于有意提前失败() {
 
 /// 白名单里的 VirtualNet 私有扩展（`autoAssign` / `serverPort`）是有意差异：
 /// 官方 v0.72.1 的 `VirtualNetConfig` 只有 `address`，会报 unknown field；
-/// NFRp 认识它们，并且仍要求 `featureGates.VirtualNet` 门控。
+/// FrpX 认识它们，并且仍要求 `featureGates.VirtualNet` 门控。
 #[test]
 fn virtual_net_私有扩展_autoassign_serverport_被识别但受门控() {
     let cfg = parse_client_toml(
         "serverAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = true }\n[virtualNet]\nautoAssign = true\n",
     )
-    .expect("autoAssign 是 NFRp 扩展，应被接受");
+    .expect("autoAssign 是 FrpX 扩展，应被接受");
     assert!(cfg.virtual_net.auto_assign);
     assert!(cfg.virtual_net.is_enabled());
     assert!(validate_virtual_net_preflight(&cfg).is_ok());
@@ -2392,7 +2392,7 @@ fn virtual_net_私有扩展_autoassign_serverport_被识别但受门控() {
     let cfg = parse_client_toml(
         "serverAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = true }\nvirtualNet.address = \"100.86.1.1/24\"\nvirtualNet.serverPort = 0\n",
     )
-    .expect("serverPort 是 NFRp 扩展，0 回落到默认端口");
+    .expect("serverPort 是 FrpX 扩展，0 回落到默认端口");
     assert_eq!(cfg.virtual_net.server_port, 0);
     assert_eq!(
         cfg.virtual_net.effective_server_port(),
@@ -2403,7 +2403,7 @@ fn virtual_net_私有扩展_autoassign_serverport_被识别但受门控() {
 
 /// 白名单里的三条 `gate-vnet-plugin-*` / `gate-vnet-visitor-only-no-gate`：
 /// 只有 `virtual_net` 插件、却没有 `featureGates.VirtualNet` + `virtualNet.address`
-/// 时，官方 verify 接受但运行时静默空转；NFRp 预检拒绝。三种形状分别锁定。
+/// 时，官方 verify 接受但运行时静默空转；FrpX 预检拒绝。三种形状分别锁定。
 #[test]
 fn virtual_net_插件缺运行时的三种形状都被预检拒绝() {
     let proxy_tail =
@@ -2767,7 +2767,7 @@ responseHeaders.set.x = "y"
         "{e}"
     );
 
-    // http 的 requestHeaders / responseHeaders 是官方合法字段（NFRp 解析接受、
+    // http 的 requestHeaders / responseHeaders 是官方合法字段（FrpX 解析接受、
     // 暂未实现具体头改写）。
     parse_client_toml(
         r#"

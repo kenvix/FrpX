@@ -76,7 +76,7 @@ pub struct ClientConfig {
     ///
     /// 类型是 `i64` 而非 `u16`：官方 `serverPort` 是 Go `int`，`verify` 接受
     /// `-1` / `65536` / `70000` 这类 int 值，范围错误到拨号时才暴露
-    /// （`dial tcp: address 65536: invalid port`）。NFRP 把范围校验放在
+    /// （`dial tcp: address 65536: invalid port`）。FrpX 把范围校验放在
     /// `client/src/dial.rs`，与官方一样属于运行期错误。
     #[serde(
         default = "default_server_port",
@@ -339,7 +339,7 @@ pub struct ClientConfig {
     /// 折算：写 0 的意图就是明确关掉。
     ///
     /// 有符号（官方 `int64`）：负数在官方会变成 Go `net.Dialer.Timeout < 0`
-    /// —— deadline 立即到期、拨号立刻以 `i/o timeout` 失败；NFRP 同样把
+    /// —— deadline 立即到期、拨号立刻以 `i/o timeout` 失败；FrpX 同样把
     /// 负数视为"立即超时"（`dial_deadline` 返回 `Some(Instant::now())`）。
     #[serde(default = "default_dial_server_timeout")]
     pub dial_server_timeout: i64,
@@ -348,7 +348,7 @@ pub struct ClientConfig {
     ///
     /// 多网卡 / 多出口的机器用它指定走哪块网卡。可以只写 IP
     /// （本地端口自动取 0），也可以写 `IP:端口`。官方注释：仅 TCP /
-    /// WebSocket 协议有效、KCP 不支持 —— nfrp 同样只在 TCP 拨号路径生效。
+    /// WebSocket 协议有效、KCP 不支持 —— frpx 同样只在 TCP 拨号路径生效。
     #[serde(default)]
     pub connect_server_local_ip: String,
 
@@ -356,7 +356,7 @@ pub struct ClientConfig {
     /// `dialServerKeepalive`，官方默认 7200）。
     ///
     /// 官方把它挂在拨号器上（`libnet.WithKeepAlive`），**控制连接与每条新拨的
-    /// 工作连接**都生效（`tcp_mux = true` 时只有一条 yamux 载体）。nfrp 在
+    /// 工作连接**都生效（`tcp_mux = true` 时只有一条 yamux 载体）。frpx 在
     /// 客户端 `dial_server`（main.rs）建连成功后给 socket 打开 `SO_KEEPALIVE`
     /// 并把空闲时长设为该值 —— 连接空闲这么久后内核开始探活，对端无响应则由
     /// 内核断开。
@@ -364,7 +364,7 @@ pub struct ClientConfig {
     /// `0` 表示**不打开**（内核默认行为）—— 项目约定"0 = 关掉这项"；
     /// 官方把 0 折算成 7200，这里不复刻。
     ///
-    /// 官方是 `int64`，注释明确**负数 = 关闭 keep-alive**；NFRP 用 `i64`
+    /// 官方是 `int64`，注释明确**负数 = 关闭 keep-alive**；FrpX 用 `i64`
     /// 保留原始负值，运行期只对 `> 0` 打开（负数与 0 都等于不打开）。
     ///
     /// 只对 TCP / WebSocket 拨号生效；KCP / QUIC 是 UDP，没有 TCP keepalive。
@@ -380,7 +380,7 @@ pub struct ClientConfig {
     /// `0`（以及官方允许的负数）= 关闭看门狗。
     ///
     /// 官方字段是 `int64`；负数会原样交给 Go yamux 的
-    /// `KeepAliveInterval`（`time.After(负数)` 立即到期）。NFRP 用 `i64`
+    /// `KeepAliveInterval`（`time.After(负数)` 立即到期）。FrpX 用 `i64`
     /// 保留负值，运行期按 `<= 0` 统一当"关闭"。
     #[serde(default = "default_tcp_mux_keepalive_interval")]
     pub tcp_mux_keepalive_interval: i64,
@@ -389,7 +389,7 @@ pub struct ClientConfig {
     ///
     /// 仅 `transport.protocol = "quic"` 生效；0 按官方 `util.EmptyOr` 语义
     /// 回落默认值 10。官方 `QUICOptions` 三个字段都是 Go `int`（`int64`
-    /// 可写负值，`verify` 接受）；NFRP 用 `i64` 保留负值，运行期按 `<= 0`
+    /// 可写负值，`verify` 接受）；FrpX 用 `i64` 保留负值，运行期按 `<= 0`
     /// 当"未设置"回落默认。
     #[serde(default = "default_quic_keepalive_period")]
     pub quic_keepalive_period: i64,
@@ -500,7 +500,7 @@ pub struct ClientConfig {
     ///
     /// 相对路径按**进程当前工作目录**解析 —— 官方 `LoadAdditionalClientConfigs`
     /// 对原始 include 项执行 `filepath.Abs(filepath.Dir(path))`，所以
-    /// `-c /etc/nfrp/frpc.toml` 并不会把相对 includes 改到 `/etc/nfrp/`；
+    /// `-c /etc/frpx/frpc.toml` 并不会把相对 includes 改到 `/etc/frpx/`；
     /// 它和普通相对路径一样相对 cwd。要按配置目录请写绝对路径。
     #[serde(default, alias = "include", alias = "IncludeConfigFiles")]
     pub includes: Vec<String>,
@@ -568,9 +568,9 @@ pub struct ClientConfig {
     /// 与服务端同名字段同义、同默认（65507，官方默认 1500 但要保持现状
     /// 以免截断现有用户的大报文）。详见 `ServerConfig::udp_packet_size`。
     ///
-    /// 官方字段是 `int64`：`-1` 也能通过 `verify`。NFRP 用 `i64` 接收，
+    /// 官方字段是 `int64`：`-1` 也能通过 `verify`。FrpX 用 `i64` 接收，
     /// 运行期经 [`super::clamp_udp_packet_size`] 把 `<= 0` 当作未设置、
-    /// 退回 NFRP 默认的 65507，超限夹到 65507。
+    /// 退回 FrpX 默认的 65507，超限夹到 65507。
     #[serde(
         default = "default_udp_packet_size",
         rename = "udpPacketSize",
@@ -673,7 +673,7 @@ impl Default for ClientConfig {
             tls_trusted_ca_file: String::new(),
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
-            // 官方默认 disableCustomTLSFirstByte=true ⇔ NFRp 的
+            // 官方默认 disableCustomTLSFirstByte=true ⇔ FrpX 的
             // tls_custom_first_byte=false（不发送伪装用的 0x17 前缀）。
             tls_custom_first_byte: false,
             log_level: default_log_level(),
@@ -918,7 +918,7 @@ pub struct WebServerConfig {
 
     /// 静态资源目录（官方 frpc 的 `webServer.assetsDir`）。
     ///
-    /// 官方支持、nfrp **未实现**：声明它只是为了"官方配置能解析通过"——
+    /// 官方支持、frpx **未实现**：声明它只是为了"官方配置能解析通过"——
     /// 本结构开了 `deny_unknown_fields`，不声明的话官方配置会**直接解析失败**。
     /// 值不会被使用（FrpX 用内置页面），启动时会明确告警。
     #[serde(default, alias = "assetsDir", alias = "AssetsDir", alias = "ASSETSDIR")]
@@ -1037,7 +1037,7 @@ impl ClientConfig {
     ///
     /// Go 的 `util.EmptyOr` 把**零值**当成未设置，所以官方 frpc 的
     /// `serverPort = 0` 会变成 `7000`、`serverAddr = ""` 会变成 `0.0.0.0`；
-    /// NFRP 原先只靠 serde `default`，它只在键**不存在**时生效，显式 0 / 空串
+    /// FrpX 原先只靠 serde `default`，它只在键**不存在**时生效，显式 0 / 空串
     /// 会原样留下 —— `serverPort = 0` 时拨号地址是 `host:0`，内核直接拒连
     /// （`WSAEADDRNOTAVAIL`，os error 10049），永远登录不上。
     ///
@@ -1046,7 +1046,7 @@ impl ClientConfig {
     /// 官方 `Complete()` 写的是 `util.EmptyOr(c.ServerAddr, "0.0.0.0")`，但 Go
     /// 的 `net.Dial` 把未指定地址 `0.0.0.0` 解释为**本机**（`net/dial.go`：
     /// "If host is empty or a literal unspecified IP address ... the local
-    /// system is assumed"），所以官方 frpc 实际连的是回环。NFRP 的 dial 直接把
+    /// system is assumed"），所以官方 frpc 实际连的是回环。FrpX 的 dial 直接把
     /// `server_addr:server_port` 交给 `resolve_all_with` + TCP connect；在 Windows
     /// 上 `connect(0.0.0.0)` 会报 `WSAEADDRNOTAVAIL`（os error 10049），实测
     /// 不连通。这里取行为等价：空 / 全空白 → `127.0.0.1`，verify 打印与 dial
@@ -1055,9 +1055,9 @@ impl ClientConfig {
     /// 用户**显式**写 `serverAddr = "0.0.0.0"` 时保持原样（不擅自改写），该值
     /// 在 Linux 上可连本机，在 Windows 上仍受 `connect(0.0.0.0)` 限制。
     ///
-    /// NFRP 对 `dialServerTimeout` / `dialServerKeepalive` /
+    /// FrpX 对 `dialServerTimeout` / `dialServerKeepalive` /
     /// `tcpMuxKeepaliveInterval` 等的 “0 = 关闭” 语义是刻意的（见各字段文档），
-    /// 不能照搬官方 `Complete()` 的全部 0→默认折算（例如 UDP 包长仍保留 NFRP
+    /// 不能照搬官方 `Complete()` 的全部 0→默认折算（例如 UDP 包长仍保留 FrpX
     /// 自己的默认值 65507）。`log.maxDays = 0` 则与官方一致折成默认 3。
     ///
     /// 由 [`finalize_client_config`] 在【解析收尾】调用：`parse_client` /
@@ -1259,7 +1259,7 @@ impl ClientConfig {
     /// 必须在 [`Self::complete`] 之后调用，这样缺省值/显式 0 已按 `tcpMux`
     /// 归一成官方口径：例如 `tcpMux = true`（默认）且只写
     /// `heartbeatTimeout = 10` 时，heartbeatInterval 已归为 `-1`，不能拿
-    /// NFRp 的 30 秒默认去误判超时小于间隔。
+    /// FrpX 的 30 秒默认去误判超时小于间隔。
     pub fn validate_heartbeat_timeout(&self) -> Result<()> {
         if self.heartbeat_interval > 0
             && self.heartbeat_timeout > 0
@@ -1443,9 +1443,9 @@ impl ClientConfig {
     /// 示例配置文本。
     /// 示例配置（手写的原因同 [`ServerConfig::example_toml`]）。
     pub fn example_toml() -> String {
-        r##"# nfrp-client 示例配置
-# 用法：nfrp-client -c client.toml
-# 生成：nfrp-client --gen-config client.toml
+        r##"# frpx-client 示例配置
+# 用法：frpx-client -c client.toml
+# 生成：frpx-client --gen-config client.toml
 
 server_addr = "1.2.3.4"
 server_port = 7000
@@ -1465,7 +1465,7 @@ log_level = "info"
 # v1：原版 frp 至今的默认协议，无魔术字、消息体是裸 JSON、登录后套 AES-128-CFB。
 #     樱花 / 各类第三方 frps 分支基本只认它 —— 这也是 FrpX 的默认值。
 # v2：v0.70 引入的新协议，魔术字 + Hello 协商 + AES-256-GCM AEAD 帧流，
-#     需要服务端也支持（nfrp-server 会自动识别，无需配置）。
+#     需要服务端也支持（frpx-server 会自动识别，无需配置）。
 # 写错的表现是"连上就断"，日志里不会告诉你原因，所以拿不准就别写。
 # protocol = "frp-v1"
 # protocol = "frp-v2"

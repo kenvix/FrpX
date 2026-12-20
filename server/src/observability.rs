@@ -10,7 +10,7 @@
 //!
 //! 导出同时包含两套指标：
 //!
-//! * `nfrp_*`：NFRP 自己的聚合指标（历史字段，保持向后兼容）；
+//! * `frpx_*`：FrpX 自己的聚合指标（历史字段，保持向后兼容）；
 //! * `frp_server_*`：官方 frps v0.72.1 的业务指标名与标签
 //!   （`pkg/metrics/prometheus/server.go`），让官方 dashboard / 告警规则可以
 //!   直接复用。它们由同一份注册表计数派生，不额外维护第二套“真相”。
@@ -1119,7 +1119,7 @@ fn to_metric_u64(v: u64) -> i64 {
 
 /// Prometheus 文本格式的 label value 转义：`\`、`"`、换行。
 ///
-/// 代理名由客户端控制，可能包含引号 / 反斜杠 / 换行（`nfrp` 的线上全名不做
+/// 代理名由客户端控制，可能包含引号 / 反斜杠 / 换行（`frpx` 的线上全名不做
 /// 字符集限制）。不转义会破坏整段 exposition，导致 Prometheus 抓取失败。
 fn escape_label_value(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
@@ -1196,10 +1196,10 @@ fn push_official_family(
 /// * `frp_server_proxy_counts_detailed{name,type}` — 当前各代理（0/1，保留历史 0）；
 /// * `frp_server_connection_counts{name,type}` — 当前活跃连接数；
 /// * `frp_server_traffic_in{name,type}` / `frp_server_traffic_out{name,type}`
-///   — 累计上下行字节（与 `nfrp_bytes_up_total` / `nfrp_bytes_down_total` 同口径：
+///   — 累计上下行字节（与 `frpx_bytes_up_total` / `frpx_bytes_down_total` 同口径：
 ///   上行 = 用户 → 内网服务，下行 = 内网服务 → 用户）。
 ///
-/// 值来自与 `nfrp_*` 相同的原子计数器 / 按代理句柄，因此两套指标不会出现
+/// 值来自与 `frpx_*` 相同的原子计数器 / 按代理句柄，因此两套指标不会出现
 /// “同一事件只记一边”的分叉。`proxy_counts*` 来自真实在线代理表（避免
 /// `proxies_active` 的计数漂移影响新指标），`connection_counts` / `traffic_*`
 /// 来自有界序列表（见 [`MAX_PROXY_SERIES`]）。
@@ -1354,7 +1354,7 @@ fn encode_official_server_metrics(out: &mut String, snap: &Snapshot) {
 // * `go_threads`：当前 OS 线程数（Go 的 HELP 写的是 created，但 dashboard
 //   通常按线程数使用）；Linux 读 `/proc/self/status` 的 `Threads`，Windows 用
 //   Toolhelp32 枚举本进程线程；其它平台退化为 `available_parallelism()`。
-// * `go_info{version}`：版本标签是 `rust-nfrp-<crate version>`，不是 `go1.x`。
+// * `go_info{version}`：版本标签是 `rust-frpx-<crate version>`，不是 `go1.x`。
 // * `go_sched_gomaxprocs_threads`：`available_parallelism()`（约等于 GOMAXPROCS）。
 // * `process_cpu_seconds_total`：Linux 用 `/proc/self/stat` 的 utime+stime
 //   （USER_HZ=100，Linux procfs 对用户态固定用 100）；Windows 用
@@ -2054,7 +2054,7 @@ fn encode_go_runtime_metrics(out: &mut String, stats: &RuntimeStats) {
     );
     let info = [labeled_sample(
         "go_info",
-        &[("version", concat!("rust-nfrp-", env!("CARGO_PKG_VERSION")))],
+        &[("version", concat!("rust-frpx-", env!("CARGO_PKG_VERSION")))],
         1u64,
     )];
     push_labeled_family(
@@ -2209,7 +2209,7 @@ fn encode_runtime_metrics(out: &mut String, stats: &RuntimeStats, in_flight: u64
 
 /// 把快照编码成 Prometheus exposition format。
 ///
-/// `namespace` 为空时 `nfrp_*` 旧指标不加前缀（测试与实践里都更方便拼）；
+/// `namespace` 为空时 `frpx_*` 旧指标不加前缀（测试与实践里都更方便拼）；
 /// 官方 `frp_server_*` 别名始终使用官方固定名字。
 pub fn encode_prometheus(snap: &Snapshot, namespace: &str) -> String {
     let ns = if namespace.is_empty() {
@@ -2376,7 +2376,7 @@ mod tests {
 
     #[test]
     fn prometheus_output_has_help_and_type_lines() {
-        let out = encode_prometheus(&snap_with(7), "nfrp");
+        let out = encode_prometheus(&snap_with(7), "frpx");
         // 每个指标都必须有 HELP 与 TYPE，否则 Prometheus 会把它当 untyped
         for line in out.lines() {
             if line.is_empty() {
@@ -2384,7 +2384,7 @@ mod tests {
             }
             assert!(
                 line.starts_with("# ")
-                    || line.starts_with("nfrp_")
+                    || line.starts_with("frpx_")
                     || line.starts_with("frp_server_")
                     || line.starts_with("go_")
                     || line.starts_with("process_")
@@ -2392,10 +2392,10 @@ mod tests {
                 "出现了既不是注释也不是已知前缀的指标行：{line:?}"
             );
         }
-        assert!(out.contains("# HELP nfrp_conns_active "));
-        assert!(out.contains("# TYPE nfrp_conns_active gauge"));
-        assert!(out.contains("nfrp_conns_active 7\n"));
-        assert!(out.contains("# TYPE nfrp_clients_total counter"));
+        assert!(out.contains("# HELP frpx_conns_active "));
+        assert!(out.contains("# TYPE frpx_conns_active gauge"));
+        assert!(out.contains("frpx_conns_active 7\n"));
+        assert!(out.contains("# TYPE frpx_clients_total counter"));
     }
 
     #[test]
@@ -2444,8 +2444,8 @@ mod tests {
         m.record_p2p_outcome(true);
         let s = reg.snapshot();
         assert_eq!((s.p2p_success, s.p2p_failed), (1, 0));
-        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_success_total 1\n"));
-        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 0\n"));
+        assert!(encode_prometheus(&s, "frpx").contains("frpx_p2p_success_total 1\n"));
+        assert!(encode_prometheus(&s, "frpx").contains("frpx_p2p_failed_total 0\n"));
         assert!(encode_json(&s).contains("\"p2p_success\":1"));
         assert!(encode_json(&s).contains("\"p2p_failed\":0"));
 
@@ -2453,14 +2453,14 @@ mod tests {
         m.record_p2p_outcome(false);
         let s = reg.snapshot();
         assert_eq!((s.p2p_success, s.p2p_failed), (1, 2));
-        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 2\n"));
+        assert!(encode_prometheus(&s, "frpx").contains("frpx_p2p_failed_total 2\n"));
 
         // 同一尝试先记成功、随后被失败回报改判：成功 -1、失败 +1，净增量仍是 1。
         m.reclassify_p2p_success_as_failed();
         let s = reg.snapshot();
         assert_eq!((s.p2p_success, s.p2p_failed), (0, 3));
-        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_success_total 0\n"));
-        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 3\n"));
+        assert!(encode_prometheus(&s, "frpx").contains("frpx_p2p_success_total 0\n"));
+        assert!(encode_prometheus(&s, "frpx").contains("frpx_p2p_failed_total 3\n"));
     }
 
     // ------------------------------------------------------------------
@@ -2495,7 +2495,7 @@ mod tests {
             clients_total: u64::MAX,
             ..Default::default()
         };
-        let s = encode_prometheus(&snap, "nfrp");
+        let s = encode_prometheus(&snap, "frpx");
 
         for line in s.lines() {
             if line.starts_with('#') || line.is_empty() {
@@ -2629,7 +2629,7 @@ mod tests {
         );
     }
 
-    /// 六组官方系列名、HELP/TYPE、标签顺序与旧 `nfrp_*` 必须同时出现。
+    /// 六组官方系列名、HELP/TYPE、标签顺序与旧 `frpx_*` 必须同时出现。
     #[test]
     fn official_frp_server_metrics_use_official_names_labels_and_values() {
         let snap = Snapshot {
@@ -2664,7 +2664,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
 
         assert_help_and_type(
             &out,
@@ -2729,19 +2729,19 @@ mod tests {
         );
 
         // 向后兼容：旧的聚合指标一个不少。
-        assert!(out.contains("nfrp_clients_active 1\n"), "{out}");
-        assert!(out.contains("nfrp_proxies_active 2\n"), "{out}");
-        assert!(out.contains("nfrp_conns_active 0\n"), "{out}");
-        assert!(out.contains("nfrp_bytes_up_total 123\n"), "{out}");
-        assert!(out.contains("nfrp_bytes_down_total 45\n"), "{out}");
-        assert!(out.contains("nfrp_uptime_seconds 9\n"), "{out}");
+        assert!(out.contains("frpx_clients_active 1\n"), "{out}");
+        assert!(out.contains("frpx_proxies_active 2\n"), "{out}");
+        assert!(out.contains("frpx_conns_active 0\n"), "{out}");
+        assert!(out.contains("frpx_bytes_up_total 123\n"), "{out}");
+        assert!(out.contains("frpx_bytes_down_total 45\n"), "{out}");
+        assert!(out.contains("frpx_uptime_seconds 9\n"), "{out}");
     }
 
     /// 没有任何代理 / 序列时，官方只输出恒存在的 `client_counts`（与实测一致），
     /// 空 GaugeVec / CounterVec 不输出空 family。
     #[test]
     fn official_empty_vectors_emit_no_family_like_go_client() {
-        let out = encode_prometheus(&Snapshot::default(), "nfrp");
+        let out = encode_prometheus(&Snapshot::default(), "frpx");
         assert!(out.contains("frp_server_client_counts 0\n"), "{out}");
         for metric in [
             "connection_counts",
@@ -2766,7 +2766,7 @@ mod tests {
             active_proxies: vec![proxy_label(evil, "tcp")],
             ..Default::default()
         };
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains(r#"frp_server_proxy_counts_detailed{name="a\"b\\c\nd",type="tcp"} 1"#),
             "{out}"
@@ -2800,7 +2800,7 @@ mod tests {
         assert_eq!((series.traffic_in, series.traffic_out), (10, 6));
         assert!(series.saw_connection && series.saw_traffic);
 
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains("frp_server_connection_counts{name=\"alice.echo\",type=\"tcp\"} 2\n"),
             "{out}"
@@ -2821,7 +2821,7 @@ mod tests {
         let series = &snap.proxy_series[0];
         assert_eq!(series.connections_active, 0);
         assert_eq!((series.traffic_in, series.traffic_out), (15, 13));
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains("frp_server_connection_counts{name=\"alice.echo\",type=\"tcp\"} 0\n"),
             "{out}"
@@ -2837,7 +2837,7 @@ mod tests {
         reg.remember_active_proxies(&labels);
         let mut snap = reg.snapshot();
         snap.active_proxies = labels.clone();
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains("frp_server_proxy_counts{type=\"tcp\"} 1\n"),
             "{out}"
@@ -2852,7 +2852,7 @@ mod tests {
 
         // 代理关闭：active 清空，但序列保留为 0。
         snap.active_proxies.clear();
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains("frp_server_proxy_counts{type=\"tcp\"} 0\n"),
             "{out}"
@@ -3092,12 +3092,12 @@ mod tests {
         }
     }
 
-    /// 官方 v0.72.1 `/metrics` 里的 go_* / process_* / promhttp_* 族在 NFRP
+    /// 官方 v0.72.1 `/metrics` 里的 go_* / process_* / promhttp_* 族在 FrpX
     /// 输出中都存在，名称、HELP、TYPE 与 client_golang v1.25.0 一致；
-    /// `nfrp_*` / `frp_server_*` 旧指标一个不少且不被 namespace 串改。
+    /// `frpx_*` / `frp_server_*` 旧指标一个不少且不被 namespace 串改。
     #[test]
     fn go_process_and_promhttp_families_use_official_names_help_and_types() {
-        let out = encode_prometheus(&snap_with(11), "nfrp");
+        let out = encode_prometheus(&snap_with(11), "frpx");
         assert_family_headers(&out, EXPECTED_GO_FAMILIES);
         assert_family_headers(&out, EXPECTED_PROMHTTP_FAMILIES);
         #[cfg(any(target_os = "linux", windows))]
@@ -3117,10 +3117,10 @@ mod tests {
         }
         assert_prometheus_exposition_well_formed(&out);
 
-        let version = concat!("rust-nfrp-", env!("CARGO_PKG_VERSION"));
+        let version = concat!("rust-frpx-", env!("CARGO_PKG_VERSION"));
         assert!(
             out.contains(&format!("go_info{{version=\"{version}\"}} 1\n")),
-            "go_info 的版本 label 应为 rust-nfrp 版本：\n{out}"
+            "go_info 的版本 label 应为 rust-frpx 版本：\n{out}"
         );
         for quantile in ["0", "0.25", "0.5", "0.75", "1"] {
             assert!(
@@ -3136,12 +3136,12 @@ mod tests {
         assert!(out.contains("promhttp_metric_handler_requests_total{code=\"500\"} 0\n"));
         assert!(out.contains("promhttp_metric_handler_requests_total{code=\"503\"} 0\n"));
 
-        // 运行时族使用官方固定名，不跟 `nfrp_` namespace 走。
-        assert!(!out.contains("nfrp_go_"), "{out}");
-        assert!(!out.contains("nfrp_process_"), "{out}");
-        assert!(!out.contains("nfrp_promhttp_"), "{out}");
+        // 运行时族使用官方固定名，不跟 `frpx_` namespace 走。
+        assert!(!out.contains("frpx_go_"), "{out}");
+        assert!(!out.contains("frpx_process_"), "{out}");
+        assert!(!out.contains("frpx_promhttp_"), "{out}");
         // 既有业务指标保留。
-        assert!(out.contains("nfrp_clients_active 11\n"), "{out}");
+        assert!(out.contains("frpx_clients_active 11\n"), "{out}");
         assert!(out.contains("frp_server_client_counts 11\n"), "{out}");
     }
 
@@ -3400,7 +3400,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺样本 {prefix}：\n{out}"))
         }
 
-        let first = encode_prometheus(&Snapshot::default(), "nfrp");
+        let first = encode_prometheus(&Snapshot::default(), "frpx");
         let first_200 = read_counter(
             &first,
             "promhttp_metric_handler_requests_total{code=\"200\"} ",
@@ -3409,7 +3409,7 @@ mod tests {
         assert!(first.contains("promhttp_metric_handler_requests_total{code=\"500\"} 0\n"));
         assert!(first.contains("promhttp_metric_handler_requests_total{code=\"503\"} 0\n"));
 
-        let second = encode_prometheus(&Snapshot::default(), "nfrp");
+        let second = encode_prometheus(&Snapshot::default(), "frpx");
         let second_200 = read_counter(
             &second,
             "promhttp_metric_handler_requests_total{code=\"200\"} ",
@@ -3482,7 +3482,7 @@ mod tests {
                 .any(|s| s.name == "p" && s.proxy_type == "tcp"),
             "note_proxy_started 应立即建零值序列：{snap:?}"
         );
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains("frp_server_proxy_counts{type=\"tcp\"} 0\n"),
             "{out}"
@@ -3503,7 +3503,7 @@ mod tests {
                 .any(|s| s.name == "p" && s.proxy_type == "tcp"),
             "prune 后零值序列应保留：{snap:?}"
         );
-        let out = encode_prometheus(&snap, "nfrp");
+        let out = encode_prometheus(&snap, "frpx");
         assert!(
             out.contains("frp_server_proxy_counts{type=\"tcp\"} 0\n"),
             "{out}"

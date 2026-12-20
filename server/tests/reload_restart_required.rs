@@ -11,9 +11,9 @@
 
 use std::sync::{Arc, RwLock};
 
-use nfrp_common::config::ServerConfig;
-use nfrp_server::dashboard::DashboardAuth;
-use nfrp_server::reload::apply_dynamic;
+use frpx_common::config::ServerConfig;
+use frpx_server::dashboard::DashboardAuth;
+use frpx_server::reload::apply_dynamic;
 
 fn empty_auth() -> DashboardAuth {
     Arc::new(RwLock::new(None))
@@ -28,7 +28,7 @@ fn finding2_startup_only_fields_are_reported_as_needing_restart() {
     new.acl.deny.push("10.0.0.0/8".into());
     new.roles.push(Default::default());
     new.audit.enable = true;
-    new.audit.path = "/tmp/nfrp-audit.jsonl".into();
+    new.audit.path = "/tmp/frpx-audit.jsonl".into();
     new.nlink.enable = true;
     new.nlink.features.push("resume".into());
     new.enable_prometheus = true;
@@ -65,8 +65,8 @@ fn finding2_more_startup_only_sections_are_reported() {
     let mut new = ServerConfig::default();
 
     new.auth.oidc.issuer = "https://idp.example".into();
-    new.tls_cert_file = "/tmp/nfrp-server.crt".into();
-    new.tls_key_file = "/tmp/nfrp-server.key".into();
+    new.tls_cert_file = "/tmp/frpx-server.crt".into();
+    new.tls_key_file = "/tmp/frpx-server.key".into();
     new.metrics_server.port = 7600;
     new.ssh_tunnel_gateway.bind_port = 2222;
     new.http_plugins.push(Default::default());
@@ -139,7 +139,7 @@ fn finding2_dashboard_credentials_remain_hot() {
 /// 过滤器时不能报成功（`fields` 必须非空，`applied` 里不能有它）。
 #[test]
 fn finding2_log_level_hot_and_invalid_format_is_not_success() {
-    let handle = nfrp_common::util::init_tracing_reloadable("info", "", 3, true)
+    let handle = frpx_common::util::init_tracing_reloadable("info", "", 3, true)
         .expect("应能初始化可热重载的日志订阅者");
     let old = ServerConfig::default();
     let auth = empty_auth();
@@ -157,7 +157,7 @@ fn finding2_log_level_hot_and_invalid_format_is_not_success() {
     assert_eq!(pending.applied, vec!["log_level"]);
 
     let bad = ServerConfig {
-        log_level: "nfrp=definitely-not-a-level".into(),
+        log_level: "frpx=definitely-not-a-level".into(),
         ..Default::default()
     };
     let pending = apply_dynamic(&old, &bad, Some(&handle), &auth);

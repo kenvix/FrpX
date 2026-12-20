@@ -88,7 +88,7 @@ impl PluginManager {
             // 官方 `NewHTTPPluginOptions`：`url = fmt.Sprintf("%s%s", addr, path)`，
             // 空 `addr` 在 verify 阶段照常放行（`ValidateServerConfig` 只校验
             // ops 枚举）。空 addr 时这里保留相对 / 空 URL，运行期 HTTP 请求
-            // 才会失败（NFRP 的 `handle_mutable` 对失败 fail-closed，与官方
+            // 才会失败（FrpX 的 `handle_mutable` 对失败 fail-closed，与官方
             // “warning 后继续”不同，但同样是明确的运行期错误而非假绿灯）。
             let base = if addr.is_empty() {
                 String::new()

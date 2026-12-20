@@ -77,7 +77,7 @@ pub struct VirtualNetConfig {
     ///   此时需要显式 `address`，不使用 `autoAssign` / `serverPort`。
     ///
     /// **官方 frpc v0.72.1 不认这个字段**（实测会打印 `json: unknown field "mode"`
-    /// 并停止加载）；这一行只加在 NFRP 客户端上，官方 frpc 对端保持标准配置
+    /// 并停止加载）；这一行只加在 FrpX 客户端上，官方 frpc 对端保持标准配置
     /// （`virtualNet.address` / `featureGates.VirtualNet` / 两个 `virtual_net` 插件）即可。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mode: String,

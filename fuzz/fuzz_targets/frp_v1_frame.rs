@@ -2,11 +2,11 @@
 
 //! frp v1 帧解析 fuzz。
 //!
-//! 真实入口：`nfrp_common::frp::v1::take_msg`（`[type u8][i64 大端长度][json]`），
+//! 真实入口：`frpx_common::frp::v1::take_msg`（`[type u8][i64 大端长度][json]`），
 //! 以及 `type_byte` / `type_id` 映射。断言恶意长度不会 panic、也不会触发超大分配。
 
 use libfuzzer_sys::fuzz_target;
-use nfrp_common::frp::v1;
+use frpx_common::frp::v1;
 use std::sync::Once;
 
 static LIMITS: Once = Once::new();

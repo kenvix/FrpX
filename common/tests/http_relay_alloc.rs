@@ -21,7 +21,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use nfrp_common::http_relay::{
+use frpx_common::http_relay::{
     relay_chunked_stream, relay_fixed, relay_request_body, relay_until_eof, HeadParts, HttpIo,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};

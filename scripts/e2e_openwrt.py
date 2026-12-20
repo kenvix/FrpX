@@ -19,7 +19,7 @@
 
 用法：
     python3 scripts/e2e_openwrt.py --bin-dir target/x86_64-unknown-linux-musl/release \
-        --rootfs-image nfrp-openwrt:test
+        --rootfs-image frpx-openwrt:test
     python3 scripts/e2e_openwrt.py ... --official-interop-only
 退出码 0 = 全部通过（或官方互通明确跳过）。
 """
@@ -48,7 +48,7 @@ OFFICIAL_URL = (
     "https://github.com/fatedier/frp/releases/download/"
     f"v{OFFICIAL_VERSION}/frp_{OFFICIAL_VERSION}_linux_amd64.tar.gz"
 )
-CONTAINER = "nfrp-openwrt-e2e"
+CONTAINER = "frpx-openwrt-e2e"
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -138,7 +138,7 @@ def start_container(image: str) -> None:
 
 def stage_files(bin_dir: Path, work: Path) -> None:
     """把 musl 二进制、init 脚本、示例配置拷到临时目录供 docker cp。"""
-    for name in ("nfrp-server", "nfrp-client"):
+    for name in ("frpx-server", "frpx-client"):
         src = bin_dir / name
         if not src.is_file():
             raise RuntimeError(f"找不到产物 {src}")
@@ -149,7 +149,7 @@ def stage_files(bin_dir: Path, work: Path) -> None:
 
 
 def check_versions() -> None:
-    for name in ("nfrp-server", "nfrp-client"):
+    for name in ("frpx-server", "frpx-client"):
         p = dexec(f"/usr/bin/{name}", "-v")
         v = p.stdout.strip()
         report(f"{name} -v 裸版本", v == OFFICIAL_VERSION, f"[{v}]")
@@ -276,12 +276,12 @@ def tcp_proxy_e2e(work: Path) -> tuple[bool, str]:
     run(["docker", "cp", str(work / "frps-test.toml"), f"{CONTAINER}:/etc/frp/frps.toml"])
     run(["docker", "cp", str(work / "frpc-test.toml"), f"{CONTAINER}:/etc/frp/frpc.toml"])
 
-    srv = dexec("sh", "-c", "/usr/bin/nfrp-server -c /etc/frp/frps.toml >/tmp/frps.log 2>&1 & echo $!")
+    srv = dexec("sh", "-c", "/usr/bin/frpx-server -c /etc/frp/frps.toml >/tmp/frps.log 2>&1 & echo $!")
     srv_pid = srv.stdout.strip()
     if not wait_port(bind_port, 10):
         echo_sock.close()
         return False, "frps 未监听 bind_port: " + dexec("cat", "/tmp/frps.log", check=False).stdout[:200]
-    cli = dexec("sh", "-c", "/usr/bin/nfrp-client -c /etc/frp/frpc.toml >/tmp/frpc.log 2>&1 & echo $!")
+    cli = dexec("sh", "-c", "/usr/bin/frpx-client -c /etc/frp/frpc.toml >/tmp/frpc.log 2>&1 & echo $!")
     if not wait_port(remote_port, 10):
         echo_sock.close()
         dexec("kill", srv_pid, check=False)
@@ -296,10 +296,10 @@ def tcp_proxy_e2e(work: Path) -> tuple[bool, str]:
         detail = f"收到 {data!r}"
     except OSError as e:
         detail = f"连接失败: {e}"
-    rss_srv = read_rss("nfrp-server")
-    rss_cli = read_rss("nfrp-client")
+    rss_srv = read_rss("frpx-server")
+    rss_cli = read_rss("frpx-client")
     detail += f" | frps {rss_srv}, frpc {rss_cli}"
-    dexec("sh", "-c", f'kill {srv_pid} 2>/dev/null; pkill -f nfrp-client 2>/dev/null; true', check=False)
+    dexec("sh", "-c", f'kill {srv_pid} 2>/dev/null; pkill -f frpx-client 2>/dev/null; true', check=False)
     echo_sock.close()
     return ok, detail
 
@@ -308,7 +308,7 @@ def download_official_frpc(dest: Path) -> Path | None:
     """下载官方 frpc；失败返回 None 并写明原因（不伪造通过）。"""
     archive = dest / "official-frp.tar.gz"
     try:
-        req = urllib.request.Request(OFFICIAL_URL, headers={"User-Agent": "nfrp-e2e/1.0"})
+        req = urllib.request.Request(OFFICIAL_URL, headers={"User-Agent": "frpx-e2e/1.0"})
         with urllib.request.urlopen(req, timeout=60) as resp, open(archive, "wb") as f:
             shutil.copyfileobj(resp, f)
     except Exception as e:  # noqa: BLE001 - 明确跳过，记录原因
@@ -351,7 +351,7 @@ def official_interop(work: Path) -> None:
     )
     dexec("mkdir", "-p", "/etc/frp")
     run(["docker", "cp", str(work / "frps-test.toml"), f"{CONTAINER}:/etc/frp/frps.toml"])
-    srv = dexec("sh", "-c", "/usr/bin/nfrp-server -c /etc/frp/frps.toml >/tmp/frps-of.log 2>&1 & echo $!")
+    srv = dexec("sh", "-c", "/usr/bin/frpx-server -c /etc/frp/frps.toml >/tmp/frps-of.log 2>&1 & echo $!")
     if not wait_port(bind_port, 10):
         echo_sock.close()
         dexec("kill", srv.stdout.strip(), check=False)
@@ -385,7 +385,7 @@ def official_interop(work: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin-dir", required=True, help="musl 构建产物目录")
-    ap.add_argument("--rootfs-image", default="nfrp-openwrt:test", help="docker import 的 rootfs 镜像")
+    ap.add_argument("--rootfs-image", default="frpx-openwrt:test", help="docker import 的 rootfs 镜像")
     ap.add_argument("--official-interop-only", action="store_true", help="只跑官方 frpc 互通")
     args = ap.parse_args()
 
@@ -397,13 +397,13 @@ def main() -> int:
         print("找不到 docker，无法跑 OpenWrt rootfs 冒烟", file=sys.stderr)
         return 2
 
-    with tempfile.TemporaryDirectory(prefix="nfrp-openwrt-") as td:
+    with tempfile.TemporaryDirectory(prefix="frpx-openwrt-") as td:
         work = Path(td)
         try:
             start_container(args.rootfs_image)
             stage_files(bin_dir, work)
-            run(["docker", "cp", str(work / "nfrp-server"), f"{CONTAINER}:/usr/bin/nfrp-server"])
-            run(["docker", "cp", str(work / "nfrp-client"), f"{CONTAINER}:/usr/bin/nfrp-client"])
+            run(["docker", "cp", str(work / "frpx-server"), f"{CONTAINER}:/usr/bin/frpx-server"])
+            run(["docker", "cp", str(work / "frpx-client"), f"{CONTAINER}:/usr/bin/frpx-client"])
             for name in ("frpc", "frps"):
                 run(["docker", "cp", str(work / f"init-{name}"), f"{CONTAINER}:/etc/init.d/{name}"])
                 dexec("chmod", "+x", f"/etc/init.d/{name}")

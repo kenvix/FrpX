@@ -1,7 +1,7 @@
 //! Round 28：优雅关闭的**有界排空**回归测试。
 //!
 //! 背景：官方 frp v0.72.1 收到 SIGINT 时由 Go 运行时直接终止进程，并不排空
-//! 在途连接；NFRP 的 `serve_on_with` 原先也只是退出主 accept 循环后让
+//! 在途连接；FrpX 的 `serve_on_with` 原先也只是退出主 accept 循环后让
 //! `StartupTasks` abort 掉监听任务，detached 的 relay / vhost 连接当场被切。
 //! Round 27 给 Windows HTTP.sys 加了 5s drain；这里覆盖同一语义在 raw TCP
 //! proxy 与 vhost 上的实现：
@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nfrp_common::{
+use frpx_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
@@ -32,7 +32,7 @@ use nfrp_common::{
     },
     util,
 };
-use nfrp_server::{serve_on_with_shutdown, Registry, ServeExtras};
+use frpx_server::{serve_on_with_shutdown, Registry, ServeExtras};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -75,7 +75,7 @@ fn base_cfg() -> ServerConfig {
         // 测试的是 raw listener（vhost / TCP proxy）的排空路径；Windows 上
         // HTTP.sys 默认开启，若不关掉 vhost 端口会被 HTTP.sys 接管，走的
         // 是另一条（Round 27 已覆盖的）drain 路径。
-        http_sys: nfrp_common::config::HttpSysConfig {
+        http_sys: frpx_common::config::HttpSysConfig {
             enable: false,
             ..Default::default()
         },
@@ -143,7 +143,7 @@ async fn login(port: u16, user: &str) -> (FrpConn, String) {
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         Box::pin(stream),
         WireVersion::V2,
-        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        &frpx_common::security::Credential::Token(TOKEN.to_string()),
         "shutdown-drain-client",
         user,
         &empty_metas(),

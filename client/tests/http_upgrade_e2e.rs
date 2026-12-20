@@ -1,4 +1,4 @@
-//! 真实 `nfrp-server` 二进制 + 真实 `nfrp-client` 二进制的 HTTP Upgrade
+//! 真实 `frpx-server` 二进制 + 真实 `frpx-client` 二进制的 HTTP Upgrade
 //! 端到端回归：控制登录、TCP 代理注册、工作连接建立与回显全部走
 //! `http-upgrade` / `http-upgrade-tls`。
 //!
@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 const TOKEN: &str = "http-upgrade-binary-e2e-token";
 
 fn server_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) {
-        "nfrp-server.exe"
+        "frpx-server.exe"
     } else {
-        "nfrp-server"
+        "frpx-server"
     };
     let next_to_client = Path::new(CLIENT_BIN).with_file_name(name);
     if next_to_client.is_file() {
@@ -42,7 +42,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-http-upgrade-e2e-{tag}-{}-{nanos}",
+        "frpx-http-upgrade-e2e-{tag}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("创建临时目录");
@@ -192,7 +192,7 @@ fn run_binary_case(
         .stdout(Stdio::from(fs::File::create(&server_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&server_err).unwrap()));
     hide_window(&mut srv_cmd);
-    let _srv = KillOnDrop(srv_cmd.spawn().expect("启动 nfrp-server"));
+    let _srv = KillOnDrop(srv_cmd.spawn().expect("启动 frpx-server"));
 
     std::thread::sleep(Duration::from_millis(500));
 
@@ -203,7 +203,7 @@ fn run_binary_case(
         .stdout(Stdio::from(fs::File::create(&client_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&client_err).unwrap()));
     hide_window(&mut cli_cmd);
-    let _cli = KillOnDrop(cli_cmd.spawn().expect("启动 nfrp-client"));
+    let _cli = KillOnDrop(cli_cmd.spawn().expect("启动 frpx-client"));
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut client_text;
@@ -220,10 +220,10 @@ fn run_binary_case(
         if Instant::now() >= deadline {
             panic!(
                 "{name}: 20 秒内没有完成 HTTP Upgrade 登录。\n\
-                 --- nfrp-client stdout ---\n{client_text}\n\
-                 --- nfrp-client stderr ---\n{}\n\
-                 --- nfrp-server stdout ---\n{server_text}\n\
-                 --- nfrp-server stderr ---\n{}",
+                 --- frpx-client stdout ---\n{client_text}\n\
+                 --- frpx-client stderr ---\n{}\n\
+                 --- frpx-server stdout ---\n{server_text}\n\
+                 --- frpx-server stderr ---\n{}",
                 read_lossy(&client_err),
                 read_lossy(&server_err),
             );
@@ -262,10 +262,10 @@ fn run_binary_case(
         if Instant::now() >= echo_deadline {
             panic!(
                 "{name}: 真实二进制经 HTTP Upgrade 的代理回显失败。\n\
-                 --- nfrp-client stdout ---\n{}\n\
-                 --- nfrp-client stderr ---\n{}\n\
-                 --- nfrp-server stdout ---\n{}\n\
-                 --- nfrp-server stderr ---\n{}",
+                 --- frpx-client stdout ---\n{}\n\
+                 --- frpx-client stderr ---\n{}\n\
+                 --- frpx-server stdout ---\n{}\n\
+                 --- frpx-server stderr ---\n{}",
                 read_lossy(&client_out),
                 read_lossy(&client_err),
                 read_lossy(&server_out),
@@ -283,7 +283,7 @@ fn run_binary_case(
 #[test]
 fn real_client_and_server_echo_over_http_upgrade_and_http_upgrade_tls() {
     let Some(server_bin) = server_binary() else {
-        eprintln!("skip: 找不到同目录的 nfrp-server 二进制（先构建整个 workspace 再跑此测试）");
+        eprintln!("skip: 找不到同目录的 frpx-server 二进制（先构建整个 workspace 再跑此测试）");
         return;
     };
 

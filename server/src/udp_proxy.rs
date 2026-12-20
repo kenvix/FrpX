@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use nfrp_common::frp::{
+use frpx_common::frp::{
     conn::FrpConn,
     msg::{canonicalize_udp_ip, FrpMessage, Ping, StartWorkConn, UdpPacket},
 };
@@ -195,7 +195,7 @@ async fn run_session(
     packet_size: usize,
     use_encryption: bool,
     use_compression: bool,
-    bandwidth_limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
+    bandwidth_limiter: Option<Arc<frpx_common::throttle::SharedLimiter>>,
     metrics: &Metrics,
 ) -> Result<()> {
     conn.send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
@@ -219,8 +219,8 @@ async fn run_session(
         let udp_large = conn.udp_large_cap();
         let (stream, leftover) = conn.into_stream();
         let key =
-            use_encryption.then(|| nfrp_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()));
-        let wrapped = nfrp_common::throttle::wrap_udp_work_stream(
+            use_encryption.then(|| frpx_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()));
+        let wrapped = frpx_common::throttle::wrap_udp_work_stream(
             stream,
             leftover,
             key,
@@ -498,7 +498,7 @@ where
 /// 会让 Windows 上的 `proxyBindAddr="::"` 只收 IPv6，IPv4 访客根本到不了
 /// `recv_from`，也就无法得到 mapped 地址归一。这里按官方口径显式打开双栈。
 pub async fn bind_udp(bind_addr: &str, port: u16) -> Result<UdpSocket> {
-    let addr: SocketAddr = nfrp_common::util::resolve_addr(&format!("{bind_addr}:{port}")).await?;
+    let addr: SocketAddr = frpx_common::util::resolve_addr(&format!("{bind_addr}:{port}")).await?;
     bind_udp_addr(addr).with_context(|| format!("监听 UDP {addr} 失败"))
 }
 
@@ -759,7 +759,7 @@ mod tests {
     /// 且 `to_socket` 归一成 V4 后能真的把响应写回 IPv4 访客。
     #[tokio::test]
     async fn 双栈_udp_监听上的_ipv4_访客被归一且可回写() {
-        use nfrp_common::frp::msg::UdpAddr;
+        use frpx_common::frp::msg::UdpAddr;
 
         // 走生产路径 `bind_udp`：Windows 上它会把 `::` 的 IPV6_V6ONLY 设为 0，
         // 与官方 frp（Go ListenUDP "::"）一致；Linux/macOS 默认即双栈。
@@ -838,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn reader_exit_wakes_relay_loop() {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
-        let mut conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+        let mut conn = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
         let (_tx, mut rx) = mpsc::channel::<UdpPacket>(4);
         // 模拟读循环已经因致命错误退出（它返回退出原因）。
         let reader = async { "UDP 读取失败（模拟）".to_string() };
@@ -875,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn idle_udp_work_conn_read_timeout_ends_session() {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
-        let mut conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+        let mut conn = FrpConn::new(Box::pin(server_io), frpx_common::frp::WireVersion::V1);
         let (_tx, mut rx) = mpsc::channel::<UdpPacket>(4);
         let reader = std::future::pending::<String>();
         tokio::pin!(reader);
@@ -916,7 +916,7 @@ mod tests {
     /// 实际吞吐超过配置速率约 5 倍。
     #[tokio::test]
     async fn 服务端udp带宽限流按带帧工作流字节计费() {
-        use nfrp_common::frp::WireVersion;
+        use frpx_common::frp::WireVersion;
         use std::time::Instant;
 
         let rate = 500u64;
@@ -927,7 +927,7 @@ mod tests {
         let visitor = UdpSocket::bind("127.0.0.1:0").await.expect("bind visitor");
         let visitor_addr = visitor.local_addr().unwrap();
 
-        let limiter = Arc::new(nfrp_common::throttle::SharedLimiter::new(rate));
+        let limiter = Arc::new(frpx_common::throttle::SharedLimiter::new(rate));
         let task = tokio::spawn({
             let udp = udp.clone();
             async move {
@@ -980,8 +980,8 @@ mod tests {
 
         // 与 run_session 相同的 v1 JSON 帧（含类型/长度头与 remote_addr）。
         let pkt = UdpPacket::new(&payload, &visitor_addr);
-        let frame_len = nfrp_common::frp::v1::encode_msg(
-            nfrp_common::frp::v1::TYPE_UDP_PACKET,
+        let frame_len = frpx_common::frp::v1::encode_msg(
+            frpx_common::frp::v1::TYPE_UDP_PACKET,
             &FrpMessage::UdpPacket(pkt)
                 .encode_body()
                 .expect("encode body"),
@@ -1010,7 +1010,7 @@ mod tests {
     /// v1 JSON/base64 的信封字节和心跳都不计入。
     #[tokio::test]
     async fn 普通udp转发按payload字节累计上下行流量指标() {
-        use nfrp_common::frp::WireVersion;
+        use frpx_common::frp::WireVersion;
 
         let metrics = Arc::new(Metrics::new());
         let (work_server, work_client) = tokio::io::duplex(64 * 1024);

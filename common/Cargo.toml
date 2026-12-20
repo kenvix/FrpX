@@ -1,5 +1,5 @@
 [package]
-name = "nfrp-common"
+name = "frpx-common"
 description = "FrpX 公共库：协议、配置、错误、工具与传输层抽象"
 version.workspace = true
 edition.workspace = true
@@ -20,7 +20,7 @@ categories = ["network-programming"]
 # "只要 tcp/http、不要 vnet/kcp/pprof" 的部署减体积和攻击面。
 #
 # ★ 依赖本 crate 的 server / client 通过根 Cargo.toml 的
-#   `[workspace.dependencies] nfrp-common = { ..., default-features = false }`
+#   `[workspace.dependencies] frpx-common = { ..., default-features = false }`
 #   引入（edition 2021 下成员里写 default-features 会被 Cargo 忽略），再在
 #   各自的 default 列表里按需转发下面这些 feature。否则 Cargo 的
 #   `--no-default-features` 只关掉顶层 crate 的默认值，普通依赖边仍会
@@ -34,8 +34,8 @@ kcp = []
 # CPU profiling 端点（官方 pprofEnable）
 pprof = ["dep:pprof"]
 # Linux io_uring 原始 TCP 中继快路径（默认关闭）。只影响 Linux；打开后还需要
-# 运行期设置 NFRP_IO_URING=1|auto|require 才会启用，未设置时行为不变。
-# 启用方式：cargo build --features nfrp-common/io-uring
+# 运行期设置 FRPX_IO_URING=1|auto|require 才会启用，未设置时行为不变。
+# 启用方式：cargo build --features frpx-common/io-uring
 io-uring = ["dep:io-uring"]
 
 [dependencies]

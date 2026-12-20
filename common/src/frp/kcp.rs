@@ -30,7 +30,7 @@
 //! 其余参数也跟随官方：KCP MTU 取 1350（含 8 字节 FEC 头，对应 kcp-go
 //! `SetMtu(1350)`；纯 KCP 部分为 1342），nodelay `(1, 20, 2, 1)`。接收侧同时
 //! 放行不带 FEC 头的裸 KCP 数据报（与 kcp-go `kcpInput` 的 default 分支一致）；
-//! 这是兼容旧 NFRP 报文 / 测试构造裸包的降级路径，新版发出的一律是 FEC 包。
+//! 这是兼容旧 FrpX 报文 / 测试构造裸包的降级路径，新版发出的一律是 FEC 包。
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -1286,7 +1286,7 @@ fn conversation_id(pkt: &[u8]) -> Option<u32> {
             Some(u32::from_le_bytes(body[..4].try_into().ok()?))
         }
         Some(kcp_fec::TYPE_OOB) => {
-            // OOB 只要求 conv（4 字节）；NFRP 不发送 OOB，但别把合法首包挡掉。
+            // OOB 只要求 conv（4 字节）；FrpX 不发送 OOB，但别把合法首包挡掉。
             let body = pkt.get(kcp_fec::FEC_HEADER_SIZE_PLUS2..)?;
             if body.len() < 4 {
                 return None;

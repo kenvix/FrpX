@@ -7,7 +7,7 @@
 //! ```text
 //! 本地程序 -> visitor(bind_addr:bind_port)
 //!         -> [新建连接 + magic + NewVisitorConn{sk 签名}]
-//!         -> nfrp-server（校验 + 与 provider 工作连接配对）
+//!         -> frpx-server（校验 + 与 provider 工作连接配对）
 //!         -> provider frpc -> provider 的 local_addr
 //! ```
 //!
@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use nfrp_common::{
+use frpx_common::{
     config::{ClientConfig, VisitorConfig},
     frp::{
         conn,
@@ -137,7 +137,7 @@ async fn run_official_virtual_net_visitor(
             let stream: BoxStream = if leftover.is_empty() {
                 stream
             } else {
-                Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+                Box::pin(frpx_common::frp::stream::PrefixedStream::new(
                     leftover, stream,
                 ))
             };
@@ -681,7 +681,7 @@ fn tunnel_manager_for(
     user: &str,
     target: &str,
 ) -> Arc<TunnelManager> {
-    // 官方 `protocol` 显式配置时覆盖 NFRP 顶层 `xtcp_transport`；留空仍按
+    // 官方 `protocol` 显式配置时覆盖 FrpX 顶层 `xtcp_transport`；留空仍按
     // `xtcp_transport`（两者默认都是 quic）。`disableAssistedAddrs` 透传给
     // 官方 NatHole Prepare（私有 RTNL 路径无 assisted addresses）。
     let protocol = p2p::visitor_effective_transport(cfg, route.transport);
@@ -915,7 +915,7 @@ fn current_route_generation(
 /// `keepTunnelOpen` 后台任务：主动打洞 + 每个 `minRetryInterval` 探测一次；
 /// 失败后按 `maxRetriesAnHour` 令牌桶等待，且相邻真实打洞至少隔 10 秒。
 ///
-/// 与官方不同的是：会话重连后 NFRP 的 `P2PRoute` 会换代，这里会丢弃旧 manager
+/// 与官方不同的是：会话重连后 FrpX 的 `P2PRoute` 会换代，这里会丢弃旧 manager
 /// 并在新 route 上重新主动打洞（官方 visitor 随 frpc 重启）。
 async fn keep_tunnel_open_worker(
     mut session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
@@ -1163,7 +1163,7 @@ async fn run_inner<U: Into<WireIdentity>>(
     }
 
     let listen = format!("{}:{}", cfg.bind_addr, cfg.bind_port);
-    let addr = nfrp_common::dns::resolve_addr_with(&dns_server, &listen)
+    let addr = frpx_common::dns::resolve_addr_with(&dns_server, &listen)
         .await
         .with_context(|| format!("解析 visitor 监听地址 {listen} 失败"))?;
 
@@ -1176,7 +1176,7 @@ async fn run_inner<U: Into<WireIdentity>>(
     // 签名校验，未持密钥者用不了这条隧道 ⇒ 暴露的残余风险是
     // "可被端口扫描指纹识别 + DoS 面"，不构成越权。
     // 但它**确实**是一个不该默认发生的暴露，所以要说出来。
-    if !nfrp_common::util::is_loopback_addr(&cfg.bind_addr) {
+    if !frpx_common::util::is_loopback_addr(&cfg.bind_addr) {
         warn!(
             visitor = %cfg.name,
             bind_addr = %cfg.bind_addr,
@@ -1290,7 +1290,7 @@ async fn run_sudp(
         // 官方 SUDP visitor **不向服务端发 Ping**（`client/visitor/sudp.go`
         // 没有 heartbeat），只在工作连接上设 60 秒读超时；provider 侧 frpc 每
         // 30 秒发的 Ping 经 frps 转发过来，刷新这个超时。旧实现每 30 秒给
-        // visitor 连接发 Ping：接 NFRP frps 时被 relay 丢弃还行，但接官方
+        // visitor 连接发 Ping：接 FrpX frps 时被 relay 丢弃还行，但接官方
         // frps 时（同编码走 raw relay）Ping 会被原样送给官方 provider frpc，
         // 其 `ReadMsgInto(&udpMsg)` 对 v2 binary 的 Ping 直接报错并拆掉
         // SUDP 通道（v1 JSON 则误当成空 UDPPacket）。因此这里与官方一致：
@@ -1415,7 +1415,7 @@ async fn handle_user(
     // `fallbackTo` 是官方 frps 下唯一可用的回退：官方只为 stcp/sudp 注册
     // visitor listener，往 xtcp 名字发 `NewVisitorConn` 会直接被拒。
     if cfg.visitor_type == "xtcp" {
-        use nfrp_common::nlink::policy::{
+        use frpx_common::nlink::policy::{
             decide_direct, DirectContext, DirectDecision, XtcpPolicy,
         };
         let fallback_name = cfg.fallback_to.trim();
@@ -1425,7 +1425,7 @@ async fn handle_user(
             peer_has_policy: session
                 .link
                 .nlink_caps()
-                .contains(nfrp_common::nlink::CAP_XTCP_POLICY),
+                .contains(frpx_common::nlink::CAP_XTCP_POLICY),
             // 有 P2P hub 才谈得上打洞（否则 xtcp 本来就只能中继）。
             have_public_addr: session.p2p.is_some(),
             // 对称 NAT 只有实际探测才知道，这里不预判；真失败会由打洞返回。
@@ -1828,7 +1828,7 @@ mod tests {
     /// PunchBus 打洞并失败；必须按 P2PRoute 代号隔离，并在会话结束时清掉。
     #[tokio::test]
     async fn reconnect_same_run_id_rebuilds_manager_and_session_end_clears_it() {
-        let cc = nfrp_common::config::ClientConfig {
+        let cc = frpx_common::config::ClientConfig {
             server_addr: "127.0.0.1".into(),
             p2p_enable: true,
             p2p_port: Some(12345),
@@ -2033,7 +2033,7 @@ mod tests {
             }
         });
 
-        let cc = Arc::new(nfrp_common::config::ClientConfig {
+        let cc = Arc::new(frpx_common::config::ClientConfig {
             server_addr: "127.0.0.1".into(),
             server_port: i64::from(server_port),
             tcp_mux: false,
@@ -2328,9 +2328,9 @@ mod tests {
     /// 生效身份拼目标名。
     #[tokio::test]
     async fn late_effective_user_is_used_for_visitor_target_and_fallback_lookup() {
-        use nfrp_common::frp::conn::{self, ServerAccept};
-        use nfrp_common::frp::msg::NewVisitorConnResp;
-        use nfrp_common::security::{AuthProvider, Role};
+        use frpx_common::frp::conn::{self, ServerAccept};
+        use frpx_common::frp::msg::NewVisitorConnResp;
+        use frpx_common::security::{AuthProvider, Role};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -1,7 +1,7 @@
 //! 官方 frp 的 **TOML / YAML** 路径是 TOML/YAML → map[string]any →
 //! `json.Marshal` → `encoding/json.Unmarshal` → Go struct：float64(7000) 被
 //! 编码成 JSON `7000`（无小数点），Go 的 `int` / `int64` 字段能接收，所以
-//! `serverPort = 7000.0` / `1e3` 合法。NFRP 原先直接把 `toml::Value` 交给
+//! `serverPort = 7000.0` / `1e3` 合法。FrpX 原先直接把 `toml::Value` 交给
 //! serde，`7000.0` 是 Float，会被 `expected u16` / `expected i64` 拒绝。
 //! `frp_config::normalize_*` 在 TOML/YAML 路径先把整值 float 折成 Integer。
 //!
@@ -15,7 +15,7 @@
 //! 拒绝（TOML/YAML 在官方 `json.Marshal` 阶段报 unsupported value，JSON 语法
 //! 本身不接受 NaN/Infinity 字面量）。
 
-use nfrp_common::config::{parse_client, parse_client_toml, parse_server_toml};
+use frpx_common::config::{parse_client, parse_client_toml, parse_server_toml};
 
 #[test]
 fn client_integral_floats_are_accepted_for_go_int_fields() {
@@ -221,7 +221,7 @@ fn toml_and_yaml_integral_floats_accepted_but_json_rejects() {
 /// NaN / Inf：三条路径都拒绝（TOML/YAML 的 float NaN/Inf 在官方
 /// `json.Marshal` 时报 `json: unsupported value: NaN/+Inf`；JSON 语法本身
 /// 不允许 NaN/Infinity 字面量，Go 报 `invalid character 'N' ...`）。
-/// NFRP 的拒绝路径不同（serde 报 invalid type floating point / JSON 语法错误），
+/// FrpX 的拒绝路径不同（serde 报 invalid type floating point / JSON 语法错误），
 /// 但 verdict 一致：全部 reject。
 #[test]
 fn nan_inf_are_rejected_in_all_formats() {

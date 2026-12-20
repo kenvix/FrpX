@@ -844,7 +844,7 @@ fn hex_val(c: u8) -> Option<u8> {
 /// Go 的 `r.URL.Path` 就是这样（`url.PathUnescape`）：路径里的 `+` 不是
 /// 空格。query 才把 `+` 当空格，所以不能复用 [`percent_decode`]。
 /// 非法 `%XX` 原样保留（`net/http` 会在更早的 URL 解析阶段拒绝，这里保持
-/// 既有宽松行为，避免影响 NFRP 自己的非官方路径）。
+/// 既有宽松行为，避免影响 FrpX 自己的非官方路径）。
 pub fn percent_decode_path(s: &str) -> String {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());

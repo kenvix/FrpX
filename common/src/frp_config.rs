@@ -6,7 +6,7 @@
 //! `frpc -c frpc.toml`，换成 FrpX 之后最好连配置都不用改。但两边的字段名
 //! 并不一样：
 //!
-//! | 语义 | 原版 frp | nfrp |
+//! | 语义 | 原版 frp | frpx |
 //! |---|---|---|
 //! | 服务端地址 | `serverAddr` / `serverPort` | `server_addr` / `server_port` |
 //! | 内网服务 | `localIP` + `localPort`（两段） | `local_addr = "ip:port"`（合并） |
@@ -445,7 +445,7 @@ fn hoist_disable_custom_first_byte(
     Ok(())
 }
 
-/// NFRP 扩展的 `[transport.websocket]`（`host` / `path` / `enable`）。
+/// FrpX 扩展的 `[transport.websocket]`（`host` / `path` / `enable`）。
 ///
 /// 把它搬成顶层 `websocket` / `websocketEnable`：`ClientConfig` 里的字段本来
 /// 就写着 `[transport.websocket]`，但此前 normalize 没做映射，`host`/`path`
@@ -480,7 +480,7 @@ fn hoist_websocket_table(
     Ok(())
 }
 
-/// NFRP 扩展的 `[transport.httpUpgrade]`（`host` / `path` / `upgrade`）。
+/// FrpX 扩展的 `[transport.httpUpgrade]`（`host` / `path` / `upgrade`）。
 ///
 /// 表名同时接受 camelCase `httpUpgrade` 与 snake_case `http_upgrade`；
 /// 搬成顶层 `http_upgrade`（serde 字段同名的 snake_case 形式）。
@@ -505,7 +505,7 @@ fn hoist_http_upgrade_table(t: &mut toml::Table, tr: &mut toml::Table, kind: &st
     Ok(())
 }
 
-/// 官方 `transport.quic.*` + NFRP 的 `transport.websocket.*` 与
+/// 官方 `transport.quic.*` + FrpX 的 `transport.websocket.*` 与
 /// `transport.httpUpgrade.*`。都接受官方/项目已知字段，未知字段照样拒绝。
 fn check_transport_extras(
     t: &mut toml::Table,
@@ -720,9 +720,9 @@ fn normalize_web_and_metrics_server_tables(t: &mut toml::Table) {
 /// * **JSON**：官方直接 `encoding/json` 解原始 `1.0`，Go 对 int 字段只认
 ///   整数字面量，`1.0` 会报 `cannot unmarshal number 1.0 into int`。
 ///
-/// 字符串 / 布尔 / 非整浮点两种格式都报错。NFRP 以前用 `port_text` 把任意
+/// 字符串 / 布尔 / 非整浮点两种格式都报错。FrpX 以前用 `port_text` 把任意
 /// 字符串也当端口拼进 `local_addr`，导致 `localPort: "22"` / `true` 在官方
-/// 被拒而 NFRP 放行；这里按官方类型语义收紧，错误里点名 `localPort` 与类型。
+/// 被拒而 FrpX 放行；这里按官方类型语义收紧，错误里点名 `localPort` 与类型。
 fn port_text(v: &Value, path: &str, integral_floats_allowed: bool) -> Result<String> {
     if let Some(i) = v.as_integer() {
         return Ok(i.to_string());
@@ -755,7 +755,7 @@ fn port_text(v: &Value, path: &str, integral_floats_allowed: bool) -> Result<Str
 }
 
 /// 官方 `localIP` 的 Go 类型是 `string`；数字 / 布尔 / 数组等进 string 字段
-/// 会被 JSON 解码拒绝（NFRP 以前 `as_str().unwrap_or("")` 把它们当空串）。
+/// 会被 JSON 解码拒绝（FrpX 以前 `as_str().unwrap_or("")` 把它们当空串）。
 fn local_ip_text(v: &Value, path: &str) -> Result<String> {
     v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| {
         crate::error::Error::Protocol(format!(
@@ -821,7 +821,7 @@ fn merge_local_addr(p: &mut toml::Table, path: &str, integral_floats_allowed: bo
         }
         // frp 的 localIP/localPort 都带默认值（LocalIP=127.0.0.1、LocalPort=0），
         // 可以全省略 —— 官方对非插件代理同样接受（`ValidatePort(0)` 合法）。
-        // 以前 NFRP 只在插件代理上补 `127.0.0.1:0`，导致 `[[proxies]]` 省略
+        // 以前 FrpX 只在插件代理上补 `127.0.0.1:0`，导致 `[[proxies]]` 省略
         // localIP/localPort 的合法官方配置报 "missing field local_addr"。
         (None, None) => "127.0.0.1:0".to_string(),
         (None, Some(port_v)) => format!(
@@ -853,7 +853,7 @@ fn normalize_hoisted_table(
 }
 
 /// 官方 `HeaderOperations`（`requestHeaders` / `responseHeaders`）只有 `set`；
-/// NFRP 只为插件实现 `requestHeaders.set`（普通 HTTP 代理的请求/响应头改写
+/// FrpX 只为插件实现 `requestHeaders.set`（普通 HTTP 代理的请求/响应头改写
 /// 尚未实现），这里负责严格校验后分别返回 `set` 或丢弃。
 fn take_header_operations(
     t: &mut toml::Table,
@@ -948,7 +948,7 @@ const PLUGIN_OPTION_FIELDS: &[&str] = &[
 /// 平铺字段。
 fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
     let plugin_path = format!("{path}.plugin");
-    // NFRP 原生写法 `plugin = "socks5"`（字符串）不归这里管，留给 serde。
+    // FrpX 原生写法 `plugin = "socks5"`（字符串）不归这里管，留给 serde。
     let Some(actual) = find_key_ci(p, "plugin") else {
         return Ok(());
     };
@@ -1163,7 +1163,7 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
         }
     }
     let plugin_path = format!("{path}.plugin");
-    // NFRP 原生写法允许平铺 `plugin = "virtual_net"`（与 `ProxyConfig` 一致）；
+    // FrpX 原生写法允许平铺 `plugin = "virtual_net"`（与 `ProxyConfig` 一致）；
     // 官方写法是 `[visitors.plugin] type = "virtual_net"` 子表。只有子表才需要
     // 搬字段，平铺字符串留给 serde 直接反序列化。
     let plugin_is_table = find_key_ci(v, "plugin")
@@ -1271,7 +1271,7 @@ fn for_each_record(
 // 客户端
 // ---------------------------------------------------------------------------
 
-/// 官方 frp **支持**、但 nfrp **未实现**的配置字段。
+/// 官方 frp **支持**、但 frpx **未实现**的配置字段。
 ///
 /// # 为什么要有这个清单
 ///
@@ -1310,7 +1310,7 @@ pub fn unsupported_fields(root: &Value) -> Vec<String> {
     found
 }
 
-/// 官方 frps **支持**、但 nfrp **未实现**的服务端配置字段。
+/// 官方 frps **支持**、但 frpx **未实现**的服务端配置字段。
 ///
 /// 与 [`UNSUPPORTED_CLIENT_FIELDS`] 同样的道理：`ServerConfig` 的 serde 不拒绝
 /// 未知字段，官方 frps 配置里的这些项会被**静默忽略** —— 其中 `tokenSource`
@@ -1329,7 +1329,7 @@ const UNSUPPORTED_SERVER_FIELDS: &[&str] = &[
 /// 从 **legacy INI 原文**里扫未实现字段（返回出现的原始键名）。
 ///
 /// INI 不能复用 [`unsupported_fields`]：`frp_legacy::legacy_client_to_value`
-/// 只把 nfrp **认识**的键搬进 `toml::Value`，不认识的当场丢掉 ——
+/// 只把 frpx **认识**的键搬进 `toml::Value`，不认识的当场丢掉 ——
 /// 扫"转换后的 value"必然一个都扫不到。所以只能读原文。
 pub fn unsupported_fields_ini(text: &str) -> Vec<String> {
     scan_ini_keys(text, UNSUPPORTED_CLIENT_FIELDS)
@@ -1510,10 +1510,10 @@ const VISITOR_FIELDS: Renames = &[
 /// 所以调用方只在 TOML/YAML 路径传 `integral_floats_allowed = true`；
 /// JSON 路径必须让 Float 原样留给 serde / `port_text` 拒绝。
 ///
-/// NFRP 直接把 `toml::Value` 交给 serde：`7000.0` 是 `Float`，serde 不会为
+/// FrpX 直接把 `toml::Value` 交给 serde：`7000.0` 是 `Float`，serde 不会为
 /// 整型字段做这个折算，于是 `serverPort = 7000.0` / `bindPort = 7096.0` /
 /// `vhostHTTPTimeout = 60.0` / `remotePort = 6000.0` / `kcpBindPort = 0.0` /
-/// `webServer.port = 7405.0` 这些**官方 verify 都通过**的写法被 NFRP 拒绝。
+/// `webServer.port = 7405.0` 这些**官方 verify 都通过**的写法被 FrpX 拒绝。
 ///
 /// 官方配置 schema 里的数字字段（v1 与 legacy 的 `int` / `int64`，包括
 /// `types.PortsRange`、插件选项里的整数字段）全部是整数；没有任何 float
@@ -1709,9 +1709,9 @@ pub fn normalize_server(root: &mut toml::Value, integral_floats_allowed: bool) -
 /// Round 23：按代理类型拒绝"不属于该类型"的字段。
 ///
 /// 官方 Go 按代理类型分别 unmarshal，strict 模式会报
-/// `json: unknown field "..."`；NFRp 的 `ProxyConfig` 是扁平结构，serde 在
+/// `json: unknown field "..."`；FrpX 的 `ProxyConfig` 是扁平结构，serde 在
 /// 结构体层面认识所有字段 —— 于是 `http` 写 `remotePort`、`tcp` 写
-/// `customDomains` 这类"类型用错字段"的配置：官方 `frpc verify` 拒绝，NFRp
+/// `customDomains` 这类"类型用错字段"的配置：官方 `frpc verify` 拒绝，FrpX
 /// 却回绿灯并把值静默忽略（Round 22 扩展探针 7 条失配）。
 ///
 /// 这里在 normalize **之后**按规范化键名检查（normalize 已把 camelCase 搬成
@@ -2250,7 +2250,7 @@ value = "Bearer secret-token"
 
 [[proxies.healthCheck.httpHeaders]]
 name = "X-Health-Source"
-value = "nfrp"
+value = "frpx"
 "#;
         let cfg = parse_client_toml(text).expect("官方写法应当能解析");
         let p = &cfg.proxies[0];
@@ -2266,7 +2266,7 @@ value = "nfrp"
         assert_eq!(p.health_check_http_headers[0].name, "Authorization");
         assert_eq!(p.health_check_http_headers[0].value, "Bearer secret-token");
         assert_eq!(p.health_check_http_headers[1].name, "X-Health-Source");
-        assert_eq!(p.health_check_http_headers[1].value, "nfrp");
+        assert_eq!(p.health_check_http_headers[1].value, "frpx");
     }
 
     /// Round 29：普通 `http` 代理的 `requestHeaders.set` / `responseHeaders.set`
@@ -2335,7 +2335,7 @@ path = "/healthz"
     }
 
     #[test]
-    fn nfrp_原生写法完全不受影响() {
+    fn frpx_原生写法完全不受影响() {
         let text = r#"
 server_addr = "127.0.0.1"
 server_port = 17000
@@ -2353,7 +2353,7 @@ remote_port = 6000
     }
 
     #[test]
-    fn 两种写法混用时以_nfrp_原生字段为准() {
+    fn 两种写法混用时以_frpx_原生字段为准() {
         let text = r#"
 serverAddr = "frp.example.com"
 server_addr = "native.example.com"

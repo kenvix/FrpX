@@ -2,13 +2,13 @@
 //!
 //! 覆盖本轮修复的、只在真实 socket + 真进程上才能验证的部分：
 //! 1. 官方 v0.72.1 `frpc status` 的 SDK 形状：`GET /api/status` 顶层是
-//!    `proxyType -> []ProxyStatusResp`（没有 `{"data":...}`）；`?format=nfrp`
-//!    仍回 NFRP 富状态；
+//!    `proxyType -> []ProxyStatusResp`（没有 `{"data":...}`）；`?format=frpx`
+//!    仍回 FrpX 富状态；
 //! 2. 官方 `frpc stop` 的请求形状（Basic Auth + POST /api/stop，**不带**
-//!    `X-Nfrp-Client`）能停掉客户端；`nfrp-client stop` 成功后打印 `stop success`；
+//!    `X-Frpx-Client`）能停掉客户端；`frpx-client stop` 成功后打印 `stop success`；
 //! 3. `webServer.assetsDir` 的官方布局：`/` → 301 `/static/`、`/static/` →
 //!    assetsDir/index.html、目录穿越不泄露 assets 外文件、HEAD 静态路由 405；
-//! 4. `nfrp-client status` 查询官方形状时按官方表格输出（含列宽、顺序）。
+//! 4. `frpx-client status` 查询官方形状时按官方表格输出（含列宽、顺序）。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
-const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 
 fn unique_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -27,7 +27,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-client-admin-{tag}-{}-{nanos}",
+        "frpx-client-admin-{tag}-{}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -179,7 +179,7 @@ fn cli_exit_codes_and_nathole_help_match_official() {
     let bad = Command::new(CLIENT_BIN)
         .arg("--definitely-not-a-flag")
         .output()
-        .expect("run nfrp-client --badflag");
+        .expect("run frpx-client --badflag");
     assert_eq!(
         bad.status.code(),
         Some(1),
@@ -189,7 +189,7 @@ fn cli_exit_codes_and_nathole_help_match_official() {
     let help = Command::new(CLIENT_BIN)
         .arg("--help")
         .output()
-        .expect("run nfrp-client --help");
+        .expect("run frpx-client --help");
     assert_eq!(help.status.code(), Some(0), "--help 必须仍退出 0");
     assert!(
         String::from_utf8_lossy(&help.stdout)
@@ -223,7 +223,7 @@ fn cli_exit_codes_and_nathole_help_match_official() {
 
     // Go duration 的非法值：即使配置不存在，也应先报 flag 错误并退出 1。
     let missing = std::env::temp_dir().join(format!(
-        "nfrp-client-admin-no-such-config-{}.toml",
+        "frpx-client-admin-no-such-config-{}.toml",
         std::process::id()
     ));
     for sub in ["status", "stop", "reload"] {
@@ -241,8 +241,8 @@ fn cli_exit_codes_and_nathole_help_match_official() {
     }
 }
 
-/// 官方 `frpc status`（SDK）的 JSON 形状 → NFRP `status` 命令按官方表格打印；
-/// 官方 `frpc stop` 没有 `X-Nfrp-Client`，`nfrp-client stop` 仍必须能停。
+/// 官方 `frpc status`（SDK）的 JSON 形状 → FrpX `status` 命令按官方表格打印；
+/// 官方 `frpc stop` 没有 `X-Frpx-Client`，`frpx-client stop` 仍必须能停。
 #[test]
 fn status_renders_official_table_and_stop_omits_custom_header() {
     let dir = unique_dir("mock");
@@ -269,7 +269,7 @@ fn status_renders_official_table_and_stop_omits_custom_header() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("run nfrp-client status");
+        .expect("run frpx-client status");
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(
         status.status.success(),
@@ -294,7 +294,7 @@ fn status_renders_official_table_and_stop_omits_custom_header() {
         .arg("-c")
         .arg(&cfg)
         .output()
-        .expect("run nfrp-client stop");
+        .expect("run frpx-client stop");
     assert!(
         stop.status.success(),
         "stop 应成功：stdout={} stderr={}",
@@ -314,14 +314,14 @@ fn status_renders_official_table_and_stop_omits_custom_header() {
             "必须带 Basic Auth：{req}"
         );
         assert!(
-            !req.to_ascii_lowercase().contains("x-nfrp-client"),
-            "NFRP 自己的 stop/status 也不该依赖自定义头（兼容官方 frpc）：{req}"
+            !req.to_ascii_lowercase().contains("x-frpx-client"),
+            "FrpX 自己的 stop/status 也不该依赖自定义头（兼容官方 frpc）：{req}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 真进程：`/api/status` 官方形状、`?format=nfrp`、assetsDir 布局、官方停止请求。
+/// 真进程：`/api/status` 官方形状、`?format=frpx`、assetsDir 布局、官方停止请求。
 #[test]
 fn client_web_official_status_assets_and_stop_contract() {
     let dir = unique_dir("live");
@@ -344,7 +344,7 @@ fn client_web_official_status_assets_and_stop_contract() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_window(&mut cmd);
-    let child = KillOnDrop(cmd.spawn().expect("启动 nfrp-client"));
+    let child = KillOnDrop(cmd.spawn().expect("启动 frpx-client"));
     let mut child = child;
     assert!(
         wait_port(web_port, Duration::from_secs(20)),
@@ -365,13 +365,13 @@ fn client_web_official_status_assets_and_stop_contract() {
     let (_, body) = resp.split_once("\r\n\r\n").unwrap_or(("", ""));
     let v: serde_json::Value = serde_json::from_str(body).expect("官方状态 JSON");
     assert!(v.is_object(), "顶层必须是 map：{body}");
-    assert!(v.get("data").is_none(), "默认不能是 NFRP 信封：{body}");
+    assert!(v.get("data").is_none(), "默认不能是 FrpX 信封：{body}");
 
-    // NFRP 自身 UI 的富状态仍可用（显式协商）。
-    let (code, resp) = get("/api/status?format=nfrp");
+    // FrpX 自身 UI 的富状态仍可用（显式协商）。
+    let (code, resp) = get("/api/status?format=frpx");
     assert_eq!(code, 200, "{resp}");
     let (_, body) = resp.split_once("\r\n\r\n").unwrap_or(("", ""));
-    let v: serde_json::Value = serde_json::from_str(body).expect("NFRP 状态 JSON");
+    let v: serde_json::Value = serde_json::from_str(body).expect("FrpX 状态 JSON");
     assert_eq!(v["data"]["connected"], false, "{body}");
     assert_eq!(v["data"]["proxies"], serde_json::json!([]), "{body}");
 
@@ -401,7 +401,7 @@ fn client_web_official_status_assets_and_stop_contract() {
     );
     assert_eq!(code, 405, "官方静态路由只认 GET（HEAD 也是 405）：{resp}");
 
-    // 官方 frpc stop 的请求：Basic Auth，无 X-Nfrp-Client。
+    // 官方 frpc stop 的请求：Basic Auth，无 X-Frpx-Client。
     let (code, resp) = raw_http(
         web_port,
         &format!(

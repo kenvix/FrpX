@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icons/nfrp-icon-256.png" alt="FrpX Logo" width="120">
+  <img src="assets/icons/frpx-icon-256.png" alt="FrpX Logo" width="120">
   <h1>FrpX</h1>
   <p><b>frp の Rust 再実装。公式の wire protocol と互換</b></p>
 </div>
@@ -11,17 +11,17 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.3.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
 </p>
 
 <p align="center">
-  <a href="https://crates.io/crates/nfrp-common"><img src="https://img.shields.io/crates/v/nfrp-common.svg?label=nfrp-common" alt="nfrp-common"></a>
-  <a href="https://crates.io/crates/nfrp-server"><img src="https://img.shields.io/crates/v/nfrp-server.svg?label=nfrp-server" alt="nfrp-server"></a>
-  <a href="https://crates.io/crates/nfrp-client"><img src="https://img.shields.io/crates/v/nfrp-client.svg?label=nfrp-client" alt="nfrp-client"></a>
-  <a href="https://docs.rs/nfrp-common"><img src="https://docs.rs/nfrp-common/badge.svg" alt="docs.rs"></a>
+  <a href="https://crates.io/crates/frpx-common"><img src="https://img.shields.io/crates/v/frpx-common.svg?label=frpx-common" alt="frpx-common"></a>
+  <a href="https://crates.io/crates/frpx-server"><img src="https://img.shields.io/crates/v/frpx-server.svg?label=frpx-server" alt="frpx-server"></a>
+  <a href="https://crates.io/crates/frpx-client"><img src="https://img.shields.io/crates/v/frpx-client.svg?label=frpx-client" alt="frpx-client"></a>
+  <a href="https://docs.rs/frpx-common"><img src="https://docs.rs/frpx-common/badge.svg" alt="docs.rs"></a>
 </p>
 
 ---
@@ -36,9 +36,9 @@ FrpX は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装で�
 
 メモリ使用量は小さく、ただし負荷によって変わります。ある WSL2 ベンチマーク
 ホスト（論理 32 CPU）では、クライアント未接続のサーバーが常駐メモリ約 3.5 MB
-（3,528 KiB）、nfrp-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。
+（3,528 KiB）、frpx-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。
 同じホストの公式 frps 0.72.1 はクライアント未接続時 17.6 MiB、100 本で
-21.2〜24.3 MiB（公式側は nfrp-client で接続）で、2.1〜5.1 倍の差であり、
+21.2〜24.3 MiB（公式側は frpx-client で接続）で、2.1〜5.1 倍の差であり、
 桁違いではありません。これらは round-11 の commit `493e35d` での測定で、
 Round 26 以降は未再測定です。単一バイナリで、実行時依存はありません。測定方法と
 注意点は [QUALITY.md](QUALITY.md) を参照してください。
@@ -50,7 +50,7 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 [NLink v1](#nlink-v1-ネゴシエーションで有効化する拡張レイヤーデフォルトは無効)
 を参照してください。
 
-> **完全なドキュメント**: <https://nu0vo1212.github.io/Rust-Frp/>
+> **完全なドキュメント**: <https://kenvix.github.io/FrpX/>
 > インストール、設定リファレンス（v0.72.1 の追加項目を含む）、8 種類のプロキシ、v1 / v2 の wire protocol、
 > ACL / RBAC、監査ログ、HTTP API、セキュリティ修正履歴を収録しています。
 > ソースは [`docs/`](docs/) にあり、ローカルでは
@@ -63,44 +63,46 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 
 ### 方法 1: crates.io（Rust ユーザーに推奨）
 
-3 つのクレートはすべて公開済みです。プロトコルライブラリだけに依存し、
+3 つの `frpx-*` クレートはワークスペースバージョン `1.4.0` を使用しており、
+**crates.io にはまだ公開されていません**。リリースが crates.io に公開された
+後に利用可能になります。それまでは
+[Releases](https://github.com/kenvix/FrpX/releases) からバイナリを取得してください
+（方法 2）。公開後は、プロトコルライブラリだけに依存し、
 **トンネルサーバーを動かさない**使い方もできます。
 
 ```bash
-# 実行ファイルを 2 つインストール
-cargo install nfrp-server nfrp-client
+# frpx-* クレートが crates.io に公開されたら:
+cargo install frpx-server frpx-client
 ```
 
 ```toml
-# あるいは: プロトコル / 設定 / 暗号だけをライブラリとして使う
+# または公開後: プロトコル / 設定 / 暗号だけをライブラリとして使う
 [dependencies]
-nfrp-common = "0.7"
+frpx-common = "1.4"
 ```
+
+下記の crates.io / docs.rs へのリンクは公開後に有効になります。
 
 | クレート | 用途 | リンク |
 |---|---|---|
-| **nfrp-common** | プロトコル、設定、暗号、ACL/RBAC、ログ、トランスポート抽象 | [crates.io](https://crates.io/crates/nfrp-common) · [docs.rs](https://docs.rs/nfrp-common) |
-| **nfrp-server** | サーバー実行ファイル（公式 `frps` 相当） | [crates.io](https://crates.io/crates/nfrp-server) |
-| **nfrp-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/nfrp-client) |
+| **frpx-common** | プロトコル、設定、暗号、ACL/RBAC、ログ、トランスポート抽象 | [crates.io](https://crates.io/crates/frpx-common) · [docs.rs](https://docs.rs/frpx-common) |
+| **frpx-server** | サーバー実行ファイル（公式 `frps` 相当） | [crates.io](https://crates.io/crates/frpx-server) |
+| **frpx-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/frpx-client) |
 
-> **バージョン番号について**: crates.io のバージョンとこのページの
-> Release のバージョンは**独立**しています。たとえば Release が `v0.7.1`
-> でも crates.io は `0.7.2` のことがあります。crates.io は同じバージョン
-> 番号の再公開を許さないため、README の修正だけでもバージョンを上げる
-> 必要があるからです。**コードの挙動は Release を基準**にしてください。
-> `cargo install` は常にそのクレートの最新公開版を取得します。
+> **バージョンと提供状況**: `frpx-*` は新しいクレート名で、crates.io には
+> まだ公開されていません。ワークスペースバージョンは `1.4.0` です。
+> 1.4.0 より前のリリースは `nfrp-*` というクレート名を使用しており、こちらは
+> crates.io に残っています（最新は `0.7.11`）。再現可能な成果物が必要なら
+> [方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード) を使ってください。
 >
-> ★ **`cargo install` で得たバイナリは、同じバージョンの Release 内の
-> バイナリと同じビルドではありません。** `0.6.6` を例にすると、crates.io の
-> 0.6.6 は Release より前に作られ、その後に数か所変更してから `v0.6.6` を
-> タグ付けしました（バージョン番号は既に使われていたため再公開できません）。
-> したがって **`cargo install nfrp-server@0.6.6` と Release パッケージ内の
-> `frps` は挙動が異なる可能性があります**。再現可能で issue に引用できる
-> 成果物が必要なら[方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード)
-> を使ってください。以降のバージョンでは、リリース手順を「まず crates.io に
-> 公開し、**同じビルド**で Release をパッケージする」に固定しています。
+> **履歴メモ（1.4.0 より前）**: crates.io の `nfrp-server@0.6.6` は `v0.6.6`
+> GitHub Release より前に作られたため、両者の挙動は異なる可能性があります。
+> `0.7.8` 以降は「まず crates.io に公開し、**同じビルド**で Release を
+> パッケージする」という順序を意図していますが、実際には `0.7.8` と `0.7.10`
+> は GitHub Releases のみで配布され、旧 `nfrp-*` クレートはその後 `0.7.11`
+> まで公開されました。
 
-`nfrp-common` のモジュール一覧:
+`frpx-common` のモジュール一覧:
 
 | 目的 | 入口 |
 |---|---|
@@ -116,7 +118,7 @@ nfrp-common = "0.7"
 
 ### 方法 2: バイナリをダウンロード
 
-[Releases](https://github.com/kenvix/Rust-Frp/releases) からお使いの
+[Releases](https://github.com/kenvix/FrpX/releases) からお使いの
 プラットフォームのパッケージを取得してください
 （Windows / Linux amd64 / Linux arm64 / Android、およびソース tarball）。
 内部のバイナリ名は `frps` / `frpc` で、公式と同じです。
@@ -248,13 +250,14 @@ NLink は標準 frp wire protocol の上に重ねるレイヤーで、2 つの�
    非対応なら、挙動は 0.6.x と完全に同一です
 
 **追加のラウンドトリップはゼロ。** クライアントは最初のプロトコルメッセージの
-前に能力宣言を便乗させ（`NFRPLNK1` preamble）、サーバーは本来送る
-`LoginResp._nlink` に確認結果を便乗させて返します。判別は先頭バイトだけに
-依存し、`NFRPLNK1`、`FRP\0\x02\r\n`、`{` は互いに重ならないため誤判定しません。
+前に能力宣言を便乗させ（`FRPXLNK1` preamble）、サーバーは本来送る
+`LoginResp._nlink` に確認結果を便乗させて返します。判別ではまず 8 バイトの
+`FRPXLNK1` 全体を照合し、一致すればそれを消費して後続の公式ハンドシェイクを
+通常どおり識別します。`FRPXLNK1`、`FRP\0\x02\r\n`、`{` は互いに衝突しません。
 
 | 能力 | 説明 |
 |---|---|
-| QUIC トランスポートと接続マイグレーション | 専用 ALPN `nfrp-nlink`。標準 QUIC とは別バケットで混ざらない |
+| QUIC トランスポートと接続マイグレーション | 専用 ALPN `frpx-nlink`。標準 QUIC とは別バケットで混ざらない |
 | セッション再開 | プロセス単位の `ConnectionId` は変わらず、サーバーはプロキシのリスナー / ポート / vhost ルートを `resume_ttl` 秒そのまま保持 |
 | ゼロトラスト認証 | 各作業接続が `v1.<exp>.<hmac>` トークンを伴い、`run_id + user + 有効期限` に束縛 |
 | 細粒度レート制限 | ユーザー × プロキシ単位のトークンバケット。バーストに対応 |
@@ -295,7 +298,7 @@ quic = true
 wire format は 0.6.x とバイト単位で同一になります。
 
 > ハンドシーケンス図、TLV フレーミング、各能力の載せ方、互換性マトリクス、
-> 設計上の制約は [ドキュメントサイトの NLink ページ](https://nu0vo1212.github.io/Rust-Frp/#/nlink)
+> 設計上の制約は [ドキュメントサイトの NLink ページ](https://kenvix.github.io/FrpX/#/nlink)
 > を参照してください。
 
 ### エンジニアリング品質
@@ -319,7 +322,7 @@ Linux で自動テスト 2810 件を通過。実際の QUIC スタックのハ�
 
 ```bash
 cargo build --release
-# 成果物: <target_directory>/release/nfrp-server (frps)、<target_directory>/release/nfrp-client (frpc)
+# 成果物: <target_directory>/release/frpx-server (frps)、<target_directory>/release/frpx-client (frpc)
 # target_directory は `cargo metadata` に従う: CARGO_TARGET_DIR や
 # `.cargo/config.toml` を設定している場合、成果物は ./target 配下ではない
 ```
@@ -328,6 +331,25 @@ Rust 1.89 以上が必要です。Windows では MSVC ツールチェーンを�
 
 リリースパッケージをダウンロードすることもできます。内部のバイナリ名は
 `frps` / `frpc` で公式と同じです。
+
+**ビルドプロファイル（Linux / OpenWrt の 5 リリースターゲット）:**
+
+| プロファイル | 最適化 | UPX |
+|---|---|---|
+| `release`（既定） | グローバル `z`、ホットクレートは `3` | なし |
+| `performance` | グローバル `3`（O3） | なし |
+| `min-size` | グローバル `s`（-Os） | 条件付き |
+| `min-size-oz`（MIPS / MIPSLE のみ） | グローバル `z`（-Oz） | 条件付き |
+
+`release`・`performance`・`min-size` は 5 つの Linux / OpenWrt ターゲットすべてが
+対象で、`min-size-oz` は MIPS / MIPSLE のみです。Windows と Android はこの
+バリアントの対象外です。`min-size` と `min-size-oz` が UPX を使うのは、圧縮成功・
+`upx -t` 通過・元より厳密に小さい、の 3 条件を満たした場合だけで、2 つの
+バイナリは個別に判定されます。UPX 圧縮されたバイナリは起動のたびに自己解凍する
+ため、起動時の CPU 時間と遅延が増え、常駐メモリが増える可能性があります。
+新しいプロファイルの性能・サイズ・メモリはまだ実測されておらず、`release` より
+速い・小さい・省メモリとは保証できません。命名、選び方、検証範囲は
+[docs/build-profiles.md](docs/build-profiles.md) を参照してください。
 
 ### サーバー（公開ホスト）
 
@@ -353,9 +375,9 @@ dashboard_pwd = "強力なパスワードに置き換えてください"
 ```
 
 ```bash
-./nfrp-server -c frps.toml
+./frpx-server -c frps.toml
 # 組み込みのサンプル設定を生成:
-./nfrp-server --gen-config frps.toml
+./frpx-server --gen-config frps.toml
 ```
 
 ### クライアント（内部ホスト）
@@ -383,7 +405,7 @@ remote_port = 6000
 ```
 
 ```bash
-./nfrp-client -c frpc.toml
+./frpx-client -c frpc.toml
 ```
 
 これで `your.server.com:6000` が内部ホストの 22 番ポートに転送されます。
@@ -394,14 +416,17 @@ FrpX は公式 frp のどちら側でも動作し、双方向とも実測で確�
 
 | サーバー | クライアント | 状態 |
 |---|---|---|
-| nfrp frps | 公式 frpc（tcpMux on/off、TLS on、各種プロキシ） | 通過 |
-| 公式 frps | nfrp frpc（tcp_mux on/off、TLS on、各種プロキシ） | 通過 |
-| nfrp frps | 公式 frpc（stcp プロバイダー / ビジター） | 通過 |
+| FrpX サーバー | 公式 frpc（tcpMux on/off、TLS on、各種プロキシ） | 通過 |
+| 公式 frps | FrpX クライアント（tcp_mux on/off、TLS on、各種プロキシ） | 通過 |
+| FrpX サーバー | 公式 frpc（stcp プロバイダー / ビジター） | 通過 |
 
-**互換マーカーは変更できません**: `frpc -v` は引き続き裸の `0.72.1` を出力し、
-wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` という命名も
-すべて維持しています。この 3 つを変えると、公式 frp およびサードパーティ
-サービスとの相互接続が即座に壊れます。
+**wire 互換マーカーは変更できません**: `frpx-client -v` / `frpx-server -v`（および
+パッケージ内の `frpc -v` / `frps -v`）は引き続き裸の `0.72.1` を出力し、wire magic
+とバージョン文字列も維持しています。リリースパッケージ内の実行ファイル名は
+上流互換の `frps` / `frpc` のままで、Cargo のビルド成果物と crates.io で配布する
+実行ファイルは `frpx-server` / `frpx-client` です。パッケージ内の名前を変えても
+wire 互換性は壊れませんが、`frps` / `frpc` を前提とするスクリプトや
+サードパーティ製パネルは動かなくなります。
 
 <a id="windows-service-scm"></a>
 
@@ -425,9 +450,9 @@ Linux にも組み込みのインストーラーはありません。リポジ�
 ユーザーでもない低権限アカウントで、管理者トークンを持たず、自ら昇格できません。
 必要性と影響範囲を理解した場合を除き、LocalSystem に変更しないでください。
 
-`nfrp-server service ...` と `nfrp-client service ...` は同じ操作を持ちます。
+`frpx-server service ...` と `frpx-client service ...` は同じ操作を持ちます。
 `install` ではサービス名と設定ファイルの明示が必須です。それ以外の操作は
-`--name`（既定 `nfrp-server` / `nfrp-client`）を受け付け、すべての操作で同じ
+`--name`（既定 `frpx-server` / `frpx-client`）を受け付け、すべての操作で同じ
 名前を使ってください。
 
 | 操作 | 内容 |
@@ -444,7 +469,7 @@ Linux にも組み込みのインストーラーはありません。リポジ�
 `disable`）です。表示名と説明を省略すると `FrpX Server` / `FrpX Client` と
 対応する短い説明が既定になります。`-c` / `--config` は存在するファイルを指す
 必要があり、インストール時に絶対パスが記録されます。`service run` は手動
-デバッグ用に既定値を持ちます：`--name` は `nfrp-server` / `nfrp-client`、
+デバッグ用に既定値を持ちます：`--name` は `frpx-server` / `frpx-client`、
 設定はサブコマンドの `-c` → トップレベルの `-c` → カレントディレクトリの
 `server.toml` / `client.toml` の順にフォールバックします。
 
@@ -452,34 +477,34 @@ Linux にも組み込みのインストーラーはありません。リポジ�
 
 ```powershell
 # 管理者 PowerShell（管理者として実行）。設定はサービスアカウントが読める場所
-# （例: C:\ProgramData\nfrp）に置いてください（権限は後述）。
-nfrp-server service install --name nfrp-server -c C:\ProgramData\nfrp\frps.toml
-nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
+# （例: C:\ProgramData\frpx）に置いてください（権限は後述）。
+frpx-server service install --name frpx-server -c C:\ProgramData\frpx\frps.toml
+frpx-client service install --name frpx-client -c C:\ProgramData\frpx\frpc.toml
 
 # 表示名・説明・スタートアップの種類を指定:
-nfrp-client service install `
-  --name nfrp-client-lab `
+frpx-client service install `
+  --name frpx-client-lab `
   --display-name "FrpX client (lab)" `
   --description "Tunnel from the lab network" `
   --start-type demand `
-  -c C:\ProgramData\nfrp\frpc-lab.toml
+  -c C:\ProgramData\frpx\frpc-lab.toml
 
-nfrp-server service status
-Get-Service nfrp-server
-sc.exe query nfrp-server
-sc.exe qc nfrp-server          # バイナリパス・スタートアップの種類・実行アカウント
+frpx-server service status
+Get-Service frpx-server
+sc.exe query frpx-server
+sc.exe qc frpx-server          # バイナリパス・スタートアップの種類・実行アカウント
 
-nfrp-server service start
-nfrp-server service pause
-nfrp-server service continue
-nfrp-server service stop
+frpx-server service start
+frpx-server service pause
+frpx-server service continue
+frpx-server service stop
 
-nfrp-server service uninstall
+frpx-server service uninstall
 ```
 
 PowerShell の `sc` は `Set-Content` のエイリアスです。`sc.exe` と書くか、
-`cmd.exe` から `sc` を使ってください。`Get-Service nfrp-server` は状態
-（`Running` / `Stopped` / `Paused`）を表示し、`sc.exe query nfrp-server` は
+`cmd.exe` から `sc` を使ってください。`Get-Service frpx-server` は状態
+（`Running` / `Stopped` / `Paused`）を表示し、`sc.exe query frpx-server` は
 `STATE : 4 RUNNING`（一時停止中は `STATE : 7 PAUSED`）を出力します。
 `--start-type auto`（既定）はブート時に開始、`demand` はブート後に明示的な
 `start` が必要、`disabled` は種類を戻すまで開始できません。インストール済みの
@@ -494,13 +519,13 @@ PowerShell の `sc` は `Set-Content` のエイリアスです。`sc.exe` と書
 が起動し続けない場合は `service status` を確認してください。
 
 サービスは SCM の `STOP`、`SHUTDOWN`、`PAUSE` / `CONTINUE`、`INTERROGATE`
-（`sc.exe interrogate nfrp-server`）を受け付けます。`PARAMCHANGE` は確認のみで
+（`sc.exe interrogate frpx-server`）を受け付けます。`PARAMCHANGE` は確認のみで
 設定を再読み込みしません。
 
 SCM が起動するコマンドラインは次のとおりです。
 
 ```text
-"C:\path\to\nfrp-server.exe" service run --name "nfrp-server" --config "C:\ProgramData\nfrp\frps.toml"
+"C:\path\to\frpx-server.exe" service run --name "frpx-server" --config "C:\ProgramData\frpx\frps.toml"
 ```
 
 記録される設定パスは正規化された絶対パスで（Windows では通常 `\\?\` 接頭辞
@@ -540,7 +565,7 @@ SCM はサービスを名前だけで識別します：`uninstall --name X` は 
 サービスを停止・削除し、どのバイナリがインストールしたかは確認しません。一意の
 名前を使い、不明な場合は先に `sc.exe qc X` を確認してください。
 設定ファイルの編集は SCM のイベントではありません。有効ならバイナリ自身の
-ホットリロード（例: `nfrp-client reload` やダッシュボード）を使うか、
+ホットリロード（例: `frpx-client reload` やダッシュボード）を使うか、
 `service stop` → `service start` で再起動してください。SCM の `PARAMCHANGE` は
 確認するだけで設定を再読み込みしません。登録された設定パスの変更には
 アンインストールと再インストールが必要です。
@@ -551,7 +576,7 @@ SCM はサービスを名前だけで識別します：`uninstall --name X` は 
 は再開を要求します。一時停止は**すべてのトラフィックを止めるわけではなく**、
 2 つのバイナリで意味が異なります。
 
-| | `nfrp-server service pause` | `nfrp-client service pause` |
+| | `frpx-server service pause` | `frpx-client service pause` |
 |---|---|---|
 | 既存のトンネル | 転送を継続：確立済みの制御接続・作業接続、QUIC / KCP セッションとリレータスクは中断されません。 | 制御セッションは中断されますが、確立済みの作業接続リレーと開いている visitor 接続は閉じるまで動作を続けます。一時停止したセッションの P2P トンネルマネージャー キャッシュはクリアされますが、進行中の P2P タスクは中止されません。 |
 | 新しいメインプロトコル接続 | 待機：TCP メインポートの accept ループ、QUIC、KCP のリスナーがゲートされるため、新しいログインや `tcpMux = false` で新規にダイヤルされる TCP 作業接続は `continue` までディスパッチされません。一時停止直前に TCP ハンドシェイクを終えた、またはリスナーに到達した接続は保持され、`continue` 後にディスパッチされます。 | 新しい visitor 接続は次の制御セッションを待ちます。`continue` まで新しい制御セッションや作業接続は作られません。 |
@@ -562,7 +587,7 @@ SCM はサービスを名前だけで識別します：`uninstall --name X` は 
 `service pause` は SCM が一時停止状態を報告すると戻ります。このとき
 `sc.exe query <name>` は `PAUSED`、`service status` は小文字の状態名
 （`running` / `paused` / `stopped` など。例:
-`服务「nfrp-server」状态：paused`）を表示します。この方法で一時停止した
+`服务「frpx-server」状态：paused`）を表示します。この方法で一時停止した
 サーバーは、独立した vhost などメインプロトコル入口以外のリスナーをまだ
 提供しています。完全に静かにしたい場合は `service stop` を使ってください。
 既定の `tcpMux = true` では新しい作業ストリームは既存の制御接続上の yamux
@@ -591,7 +616,7 @@ SCM はサービスを名前だけで識別します：`uninstall --name X` は 
 かは確認しません。実行ファイルを置き換えられるローカルの非管理者ユーザーは、
 NETWORK SERVICE としてコードを実行できます。バイナリは管理者が管理する
 ディレクトリ（例: `C:\Program Files\FrpX`、または書き込み権限を絞った
-`C:\ProgramData\nfrp`）に置き、設定・証明書 / 鍵・`tokenSource` 入力・include・
+`C:\ProgramData\frpx`）に置き、設定・証明書 / 鍵・`tokenSource` 入力・include・
 プラグインデータを他のローカルユーザーが書き込めないようにしてください。
 `tokenSource` コマンドとプラグインは NETWORK SERVICE として動作します。
 
@@ -625,7 +650,7 @@ ACE タイプ（条件付き / コールバック ACE など）は保守的に�
 ```powershell
 # 設定から参照するファイル（TLS 証明書 / 鍵 / CA、tokenSource、include、
 # カスタムエラーページ、プラグイン）：読み取り + 実行のみ。
-icacls "C:\ProgramData\nfrp\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\ProgramData\frpx\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
 ```
 
 `*S-1-5-20` は Network Service アカウントの既知の SID です（英語の表示名は
@@ -635,7 +660,7 @@ Windows でも動作します。
 プロセスは**書き込む場所**への書き込み権限も必要です。`(M)` は必要なディレクトリ
 にだけ与えてください：
 
-- `[log] to`（ファイルパス。例: `C:\ProgramData\nfrp\logs\frps.log`）とその
+- `[log] to`（ファイルパス。例: `C:\ProgramData\frpx\logs\frps.log`）とその
   ディレクトリ。`[log] to` を設定しないと出力は stdout に流れますが、サービスに
   コンソールはないため失われます。サービスは Windows イベントログへ自動的に
   書き込みません。
@@ -644,19 +669,19 @@ Windows でも動作します。
   visitor を保存する場合）。
 - その他、設定した出力パス（プラグインの状態ディレクトリなど）。
 
-`C:\ProgramData\nfrp` の下に最小権限で置くのが分かりやすい例です。
+`C:\ProgramData\frpx` の下に最小権限で置くのが分かりやすい例です。
 
 ```powershell
 # 設定 / 証明書：読み取り + 実行のみ。後から置くファイルへ継承。
-icacls "C:\ProgramData\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+icacls "C:\ProgramData\frpx" /grant "*S-1-5-20:(OI)(CI)(RX)"
 
 # ログ（および監査）：書き込み可能なディレクトリ。
-New-Item -ItemType Directory -Force C:\ProgramData\nfrp\logs | Out-Null
-icacls "C:\ProgramData\nfrp\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\ProgramData\frpx\logs | Out-Null
+icacls "C:\ProgramData\frpx\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
 
 # クライアントが [store] を使う場合のみ。
-New-Item -ItemType Directory -Force C:\ProgramData\nfrp\store | Out-Null
-icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
+New-Item -ItemType Directory -Force C:\ProgramData\frpx\store | Out-Null
+icacls "C:\ProgramData\frpx\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 ```
 
 `(OI)(CI)` は ACE をファイルとサブディレクトリへ継承させ、`(RX)` は読み取り /
@@ -739,7 +764,7 @@ ACE が失われることがあります。`service uninstall` してから `ser
 |---|---|---|
 | ダッシュボードを非ループバックにバインドし `dashboard_user` なし | 起動を拒否 | 資格情報を設定 / `bind_addr = "127.0.0.1"` / 明示的に `allow_insecure_dashboard = true` |
 | クライアント `[webServer]` を非ループバックにバインドし資格情報なし | 起動を拒否 | 緊急回避: `allowInsecureRemote = true` |
-| ローカル UI の書き込みエンドポイント | ブラウザ由来の書き込みは `X-Nfrp-Client: 1` が必要。ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能 | ブラウザ / JS クライアントには追加、公式 CLI/SDK は不要 |
+| ローカル UI の書き込みエンドポイント | ブラウザ由来の書き込みは `X-Frpx-Client: 1` が必要。ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能 | ブラウザ / JS クライアントには追加、公式 CLI/SDK は不要 |
 | 空 token で**明示的に**外部バインド | 起動を拒否 | token を設定 / ループバックにバインド / 明示的に `allow_insecure_no_auth = true` |
 | `[acl]` 内のキー名の綴り誤り | エラーになる（以前は無視されていた） | 綴りを修正 |
 
@@ -832,9 +857,9 @@ Round 28 で HTTP、管理 API、数値設定、OIDC、VirtualNet、プラグイ
 - **HTTP.sys**: `https://` プレフィックスは TLS 終端後にマッチするので `wss` / `http-upgrade-tls` のみ。平文 `websocket` / `http-upgrade` は `http://` プレフィックスのみです。読み終えた fixed / chunked の POST/PUT は keep-alive を維持し、不正な上流レスポンスヘッダー / フレーミングは fail closed。body なし・`Content-Length` なしの POST は HTTP.sys が 411 を返すため `Content-Length: 0` を付けてください。自動 HTTPS 引き受けには導出される全プレフィックス host をカバーする SSL バインディングが必要です。Ctrl+C では raw TCP/vhost と HTTP.sys の処理中リクエストを最大 5 秒ドレインします（best-effort、公式 frp はドレインしません）。yamux の終了競合は未解決です。
 - **vhost HTTP**: `X-Forwarded-For` は peer を追記、`X-Forwarded-Host` / `X-Forwarded-Proto` は元の Host / scheme で上書き、`Forwarded` は削除、`X-Real-IP` はクライアントが送った場合のみ転送（自動追加なし）。`OPTIONS *` はルーティング / 認証前に 200。401/407 は realm `Restricted`、Go と同じ本文で keep-alive 可能。gzip の自動ネゴシエーション / 復号は Go 準拠（HEAD/Range は自動付与なし）。レスポンスの HTTP バージョンはリクエストに合わせて正規化。レスポンスの CL+TE は TE 優先・CL 削除、同値の重複 CL は統合、204/304 は CL なし。Round 29 ではリクエスト側 CL+TE と同値の重複 CL も正規化され、非 chunked TE は 501 です（下記参照）。
 - **pprof / 静的配信**: `/debug/pprof/profile` の既定は 30 秒、正の待機は最大 300 秒、Go `int64` duration オーバーフローは即時完了。長待機は独立した 16 スロットのゲートで、満杯時は 503。64 ビット Unix x86_64/aarch64 はネイティブサンプリング、その他（Windows 含む）は構造的に妥当な合成 pprof を 200 で返します。`trace` は構造的に妥当な合成 Go 1.26 execution trace v2（200、`go tool trace` で開けます）。heap / allocs / goroutine / block / mutex / threadcreate は合成 pprof。`webServer` の pprof は匿名、`metricsServer` は Basic Auth が必要です。`assetsDir` は公式レイアウト（`/` → 301 `/static/`、`/static/*`）、GET のみ（HEAD 405）、トラバーサル / シンボリックリンク対策、404。
-- **クライアント管理 / CLI**: `GET /api/status` は既定で公式 `{proxyType: [...]}` map、FrpX の rich state は `?format=nfrp`。ブラウザ由来の書き込みは loopback `Origin` と `X-Nfrp-Client: 1` が必要ですが、ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能です。`--api-timeout` は Go duration。usage error は 1、`--help` / `-v` は 0、`nathole` は help を表示して 0。ローカル Web は同時 128 接続・リクエスト全体の読み取り 10 秒タイムアウト。`[store]` は公式 frpc JSON（`proxies` + `visitors`、camelCase `localIP` / `localPort`）、移行 / 書き換え前に `.bak`、`/api/store/proxies*` と `/api/store/visitors*` に対応。
-- **数値設定**: Go `int64` フィールドは負値をパース / verify で受け入れ、実行時は公式と同じ意味を保ちます（QUIC も同様）。`7000.0` / `1e3` などの整値 float は可、`7000.5` は不可。`serverPort` は `int64`（`-1` / `65536` は verify 通過・dial 時にエラー、`0` は 7000）。`remotePort` は従来通り `u16` の早期検証（`-1` は拒否）。`nfrp-server verify` の `-c` なしは “the configuration file is not specified” を表示して 0、`verify -c` は追加の設定 flag を無視します。
-- **OIDC / VirtualNet / プラグイン**: Windows は CurrentUser ROOT と LocalMachine ROOT の両方を読み、`useSystemCa` も同じローダーを使います。OIDC の `trustedCaFile` はシステムルートを置換。公式 frpc の OIDC クライアントは自身の wire 名を維持し（subject prefix なし）、FrpX クライアントは従来通り subject namespace です。VirtualNet は IPv4 / IPv6 対応（`fd00::2/64`、`fd00::/64`、ICMPv6 / ND）、Wintun 名は `nfrp-<pid>-<seq>-<rand>`、`virtual_net` visitor は `vnet_port` 経由で stcp ではありません。FrpX の VirtualNet 制御プレーンは公式 frp と**非互換**です。`https2http` / `https2https` は既定 ALPN `h2` + `http/1.1`、`enableHTTP2=false` で `http/1.1` のみ、SNI / Host 不一致は 421。`static_file` は公式の prefix / GET-only、Range / IMS / 404。KCP は kcp-go の 10+3 FEC と既定 TLS（`tls.enable=true` + `0x17`）で公式と相互接続可能。QUIC の `tls.enable=false` は CA / 証明書 / `useSystemCa` を無視し insecure-skip-verify・クライアント証明書なし（QUIC 自体は暗号化のまま）。
+- **クライアント管理 / CLI**: `GET /api/status` は既定で公式 `{proxyType: [...]}` map、FrpX の rich state は `?format=frpx`。ブラウザ由来の書き込みは loopback `Origin` と `X-Frpx-Client: 1` が必要ですが、ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能です。`--api-timeout` は Go duration。usage error は 1、`--help` / `-v` は 0、`nathole` は help を表示して 0。ローカル Web は同時 128 接続・リクエスト全体の読み取り 10 秒タイムアウト。`[store]` は公式 frpc JSON（`proxies` + `visitors`、camelCase `localIP` / `localPort`）、移行 / 書き換え前に `.bak`、`/api/store/proxies*` と `/api/store/visitors*` に対応。
+- **数値設定**: Go `int64` フィールドは負値をパース / verify で受け入れ、実行時は公式と同じ意味を保ちます（QUIC も同様）。`7000.0` / `1e3` などの整値 float は可、`7000.5` は不可。`serverPort` は `int64`（`-1` / `65536` は verify 通過・dial 時にエラー、`0` は 7000）。`remotePort` は従来通り `u16` の早期検証（`-1` は拒否）。`frpx-server verify` の `-c` なしは “the configuration file is not specified” を表示して 0、`verify -c` は追加の設定 flag を無視します。
+- **OIDC / VirtualNet / プラグイン**: Windows は CurrentUser ROOT と LocalMachine ROOT の両方を読み、`useSystemCa` も同じローダーを使います。OIDC の `trustedCaFile` はシステムルートを置換。公式 frpc の OIDC クライアントは自身の wire 名を維持し（subject prefix なし）、FrpX クライアントは従来通り subject namespace です。VirtualNet は IPv4 / IPv6 対応（`fd00::2/64`、`fd00::/64`、ICMPv6 / ND）、Wintun 名は `frpx-<pid>-<seq>-<rand>`、`virtual_net` visitor は `vnet_port` 経由で stcp ではありません。FrpX の VirtualNet 制御プレーンは公式 frp と**非互換**です。`https2http` / `https2https` は既定 ALPN `h2` + `http/1.1`、`enableHTTP2=false` で `http/1.1` のみ、SNI / Host 不一致は 421。`static_file` は公式の prefix / GET-only、Range / IMS / 404。KCP は kcp-go の 10+3 FEC と既定 TLS（`tls.enable=true` + `0x17`）で公式と相互接続可能。QUIC の `tls.enable=false` は CA / 証明書 / `useSystemCa` を無視し insecure-skip-verify・クライアント証明書なし（QUIC 自体は暗号化のまま）。
 
 ## Round 29 公式 frp v0.72.1 との整合メモ
 
@@ -876,17 +901,17 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
 性能の数字は実測値です。round-11 の数値と round-12 の再検証は [QUALITY.md](QUALITY.md) にあります。
 
 - **メモリは負荷で変わります**：3.5 MB はクライアント未接続のサーバーの値で、
-  nfrp-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。アクティブな中継 1 本ごとに
+  frpx-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。アクティブな中継 1 本ごとに
   サーバー RSS は約 224〜244 KiB 増えます（relay buffer 2 × 128 KiB）。
 - **既定の I/O は Tokio/mio。Linux の `io_uring` は任意の raw TCP バックエンド（既定オフ）**：
   Linux のソケットは mio の epoll、Windows のソケットは mio の IOCP ベースの readiness
   （Tokio の I/O driver であり、独自 IOCP や overlapped `WSARecv`/`WSASend` では
   ありません）。Linux には `io_uring` 中継バックエンドもありますが、**既定では無効**です。
-  `--features nfrp-common/io-uring` でビルドし、`NFRP_IO_URING=auto`（または `require`；
+  `--features frpx-common/io-uring` でビルドし、`FRPX_IO_URING=auto`（または `require`；
   未設定 / `off` は epoll のまま）を設定すると、両端が裸の `TcpStream` のときだけ使われます。
   TLS / yamux / 暗号化 / 圧縮 / 帯域制限は epoll のままです。`auto` のフォールバックは
   ring のセットアップ失敗時のみで、既定は固定バッファの READ/WRITE、任意で
-  `NFRP_IO_URING_SPLICE=1`（既定オフ）により `IORING_OP_SPLICE` の pipe ゼロコピーを
+  `FRPX_IO_URING_SPLICE=1`（既定オフ）により `IORING_OP_SPLICE` の pipe ゼロコピーを
   有効化し、非対応時は ring 内で自動フォールバックします。既定の `tls_enable=true` +
   `tcp_mux=true` ではワークストリームがラップされ io_uring に到達しないため、両端で両方
   を false にします。Round 29 の WSL2 再測定でも利得はなく（epoll 21.0 / fixed 17.9 /
@@ -894,8 +919,8 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
   （[QUALITY.md](QUALITY.md) 参照）。Linux TUN は引き続き
   `AsyncFd` で 1 パケットごとに read/write（io_uring なし）、Windows Wintun は専用の
   ブロッキング `WaitForMultipleObjectsEx` スレッド + バイト予算 RX キューで、IOCP ではありません。
-- **再現**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS、
-  `--official-frps ...` で公式比較）、`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
+- **再現**：`python3 scripts/bench_mem.py --frpx-bin-dir target/release`（Linux VmRSS、
+  `--official-frps ...` で公式比較）、`python3 scripts/bench_relay.py --frpx-bin-dir target/release`
   （ループバック TCP goodput、`--official-bin-dir ...` / `--encrypt` / `--no-tls` / `--no-tcp-mux` / `--rss`）。
   どちらも CI ゲートではありません。数値にはホスト・負荷・オプションを併記してください。
 
@@ -904,9 +929,9 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
 ### Docker
 
 ```bash
-docker build -t nfrp .
+docker build -t frpx .
 docker run --rm -p 17000:17000 -p 17002:17002/udp \
-  -v $PWD/frps.toml:/etc/nfrp/frps.toml nfrp
+  -v $PWD/frps.toml:/etc/frpx/frps.toml frpx
 ```
 
 イメージは非 root ユーザーで動作し、マルチステージの musl ビルドを使います。
@@ -932,7 +957,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   macOS は未実装で、黙って失敗せず明確なエラーを返す。IPv4 / IPv6 の両方に
   対応（`virtualNet.address = "fd00::2/64"`、`[vnet] subnet = "fd00::/64"`；`network` は仮想ネットワーク名、IPv6 は
   ゲートウェイ `::1`、ICMPv6 echo と Neighbor Discovery に応答）。Windows の
-  アダプター名は一意な `nfrp-<pid>-<seq>-<rand>`。`virtual_net` ビジタープラグインは
+  アダプター名は一意な `frpx-<pid>-<seq>-<rand>`。`virtual_net` ビジタープラグインは
   stcp ではなく、ネイティブ VirtualNet が `vnet_port` 経由で扱います。FrpX の
   VirtualNet 制御プレーンは公式 frp と**非互換**（フレーム形式は同じ、制御チャネルが
   異なる）で、デフォルトでは両端とも FrpX が必要です。Round 29 のオプトイン
@@ -1001,14 +1026,3 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
 ## ライセンス
 
 本プロジェクトは [Apache License 2.0](LICENSE) で公開されています。
-
-```
-Copyright 2026 nfrp contributors
-```
-
----
-
-<p align="center">
-  Made by <a href="AUTHOR.md">Nu0vo1212</a> ·
-  <a href="https://nu0vo.xyz">nu0vo.xyz</a>
-</p>

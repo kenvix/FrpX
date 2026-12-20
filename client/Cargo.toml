@@ -1,5 +1,5 @@
 [package]
-name = "nfrp-client"
+name = "frpx-client"
 description = "FrpX 客户端：注册代理、按需建立工作连接"
 version.workspace = true
 edition.workspace = true
@@ -12,25 +12,25 @@ keywords = ["frp", "proxy", "tunnel", "client", "nat"]
 categories = ["network-programming"]
 
 [[bin]]
-name = "nfrp-client"
+name = "frpx-client"
 path = "src/main.rs"
 
 [features]
 # 可选数据面能力，默认全开 —— 发布产物的代码路径与行为跟以前完全一致。
-# ★ nfrp-common 由根 Cargo.toml 的 [workspace.dependencies] 以
+# ★ frpx-common 由根 Cargo.toml 的 [workspace.dependencies] 以
 #   default-features = false 提供（成员里的同名写法在 edition 2021 下会被
 #   Cargo 忽略）；所需能力必须在 default 里逐项转发。否则
-#   `--no-default-features` 仍会沿普通依赖边打开 nfrp-common 的 default
+#   `--no-default-features` 仍会沿普通依赖边打开 frpx-common 的 default
 #   （nlink/vnet/kcp/pprof 全在）。
 default = ["nlink", "vnet", "kcp", "pprof"]
-nlink = ["nfrp-common/nlink"]
-vnet = ["nfrp-common/vnet"]
-kcp = ["nfrp-common/kcp"]
-pprof = ["nfrp-common/pprof"]
+nlink = ["frpx-common/nlink"]
+vnet = ["frpx-common/vnet"]
+kcp = ["frpx-common/kcp"]
+pprof = ["frpx-common/pprof"]
 
 [dependencies]
 portable-atomic = { workspace = true }
-nfrp-common = { workspace = true, default-features = false }
+frpx-common = { workspace = true, default-features = false }
 
 # xtcp 真 P2P 用 QUIC 承载直连流量（打洞成功后不再经过服务端）
 quinn = { workspace = true }

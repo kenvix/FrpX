@@ -16,7 +16,7 @@
 >
 > 实测证据：CI run `44858902791` 里两个 MIPS job 编完并 qemu 跑出裸 `0.71.0`；
 > `44887634498` 起 11/11 全绿。v0.7.10 正式提供
-> `nfrp-linux-mips.tar.gz`（大端 mips_24kc）与 `nfrp-linux-mipsle.tar.gz`
+> `frpx-linux-mips.tar.gz`（大端 mips_24kc）与 `frpx-linux-mipsle.tar.gz`
 > （小端 mipsel_24kc），两者都在 qemu 里跑过完整穿透（token + TLS + TCP 转发）。
 >
 > 下文第 11、42、43、63、156–171 行的相关表述均以本节为准。
@@ -140,10 +140,10 @@
 | Action 是否全部 pin 到 40 位 SHA | **全部 pin**（脚本逐个正则核对，0 个例外） | 本轮 |
 | `python scripts/check-openwrt-naming.py` | **通过**，5 个规范包名全覆盖 | 本轮 |
 | `python scripts/test_e2e_openwrt.py` | **20 个用例全过**（2ms，纯 mock） | 本轮 |
-| `python scripts/release.py pack` dry-run（linux_amd64 + linux_mipsle） | **通过**，包名 `nfrp-linux_*.tar.gz`，每包 20 个文件含 `openwrt/etc/init.d/*` 与 `install-openwrt.sh`，sha256 自检通过 | 本轮 |
+| `python scripts/release.py pack` dry-run（linux_amd64 + linux_mipsle） | **通过**，包名 `frpx-linux_*.tar.gz`，每包 20 个文件含 `openwrt/etc/init.d/*` 与 `install-openwrt.sh`，sha256 自检通过 | 本轮 |
 | install-openwrt.sh 复测（x86_64 / mipsel_24kc / 未知架构 / 不覆盖配置） | **通过**：两架构正确映射并按 SHA256 校验安装；`weird_arch` 退出码 1 且不猜；重装后用户改过的 `frps.toml` 未被覆盖 | 本轮 |
 | 全部补丁在干净 clone 上 `git am --keep-cr` 重放 | **通过**，`git diff` 与原分支零差异（导出后按 9 个补丁复核） | 本轮 |
-| `docs/index.html` + `i18n.js` 包名与产物一致 | **修正并通过**（原来写 `nfrp-windows-amd64.zip`，实际产物是下划线） | 本轮 |
+| `docs/index.html` + `i18n.js` 包名与产物一致 | **修正并通过**（原来写 `frpx-windows-amd64.zip`，实际产物是下划线） | 本轮 |
 
 以上都在本机（Windows MSVC host）真实跑过；"上一轮"那几项是同一份 Rust 源码状态下的结果，
 本轮只动了 YAML / Python 脚本 / 文档，没有重跑 Rust 全量检查。
@@ -156,7 +156,7 @@
 **5 个静态 musl 二进制的实际构建、`file` 静态确认、qemu-user 冒烟全部未验证。**
 原因是本机与云端都不具备交叉构建环境，不是代码问题：
 
-本机 `cross build --release -p nfrp-client --target x86_64-unknown-linux-musl` 完整报错：
+本机 `cross build --release -p frpx-client --target x86_64-unknown-linux-musl` 完整报错：
 
 ```
 error: toolchain 'stable-x86_64-unknown-linux-gnu' may not be able to run on this system
@@ -192,8 +192,8 @@ MIPS 能否编过**本轮仍未验证**，而且已定位到一个明确的硬�
 2. **跑 CI 拿真实产物**：三轮跑完，红点全部修完（详见 7.2 下方的实际结果表）。
 3. **MIPS 是否继续攻关**：已定 —— 不发 MIPS 包，保持 `continue-on-error` 的 best effort。
    理由见第五节与 `PUSH-STEPS.md` 第三节，核心是 `ring 0.17` 上游对 mips32 零支持。
-4. **包名变更需知悉**：最终定为**连字符且不带版本号**（`nfrp-linux-amd64.tar.gz`、
-   `nfrp-windows-amd64.zip`、`nfrp-android.zip`、`nfrp-src.tar.gz`）。
+4. **包名变更需知悉**：最终定为**连字符且不带版本号**（`frpx-linux-amd64.tar.gz`、
+   `frpx-windows-amd64.zip`、`frpx-android.zip`、`frpx-src.tar.gz`）。
    本节原文写的"改成下划线"是中间态，已被 `7c2a50a` 推翻。
    规则写进门禁 `scripts/check-openwrt-naming.py`，CI 每次都会校验。
 
@@ -206,7 +206,7 @@ MIPS 能否编过**本轮仍未验证**，而且已定位到一个明确的硬�
 - 代码改动本身：`openwrt/` 两个 procd 脚本、`scripts/install-openwrt.sh`、
   `scripts/release.py` 的 openwrt 打包、`portable-atomic` 替换、命名一致性门禁、
   e2e 纯函数抽取，全部在本机跑过（见第四节表格）。
-- 打包产物结构：`nfrp-linux_amd64.tar.gz` / `nfrp-linux_mipsle.tar.gz` 里确有
+- 打包产物结构：`frpx-linux_amd64.tar.gz` / `frpx-linux_mipsle.tar.gz` 里确有
   `openwrt/etc/init.d/frpc|frps`、`openwrt/etc/frp/*.toml`、`install-openwrt.sh`，
   包根 `frps`/`frpc` 是二进制且 sha256 与源产物一致。
 - 安装器的行为：架构映射、SHA256 校验、未知架构拒绝、不覆盖已有配置，四条路径都实测。

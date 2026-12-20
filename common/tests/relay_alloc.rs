@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use nfrp_common::util::{relay_between, RELAY_BUF};
+use frpx_common::util::{relay_between, RELAY_BUF};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 struct CountingAlloc;

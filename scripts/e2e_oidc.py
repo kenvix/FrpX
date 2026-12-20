@@ -57,9 +57,9 @@ class IdP(object):
             "e": b64u(int_to_bytes(nums.e)),
         }
         self.issuer = ""
-        self.client_id = "nfrp-e2e-client"
-        self.client_secret = "nfrp-e2e-secret"
-        self.audience = "nfrp-e2e-audience"
+        self.client_id = "frpx-e2e-client"
+        self.client_secret = "frpx-e2e-secret"
+        self.audience = "frpx-e2e-audience"
         self.token_requests = 0
 
     def issue(self, sub="alice@example.com"):
@@ -171,7 +171,7 @@ class Proc(object):
 
 
 def resolve_bin_dir(explicit):
-    """找一对 nfrp-server / nfrp-client（或发布包里的 frps / frpc）。"""
+    """找一对 frpx-server / frpx-client（或发布包里的 frps / frpc）。"""
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
     ext = ".exe" if os.name == "nt" else ""
@@ -188,7 +188,7 @@ def resolve_bin_dir(explicit):
     cands += [os.path.join(root, "target", "release"),
               os.path.join(root, "target", "debug")]
     for d in cands:
-        for srv, cli in (("nfrp-server", "nfrp-client"), ("frps", "frpc")):
+        for srv, cli in (("frpx-server", "frpx-client"), ("frps", "frpc")):
             if os.path.isfile(os.path.join(d, srv + ext)) and os.path.isfile(
                 os.path.join(d, cli + ext)
             ):
@@ -202,14 +202,14 @@ def main():
     args = ap.parse_args()
     found = resolve_bin_dir(args.bin_dir)
     if not found:
-        print("找不到 nfrp-server / nfrp-client；用 --bin-dir 指定目录")
+        print("找不到 frpx-server / frpx-client；用 --bin-dir 指定目录")
         return 2
     d, srv_name, cli_name = found
     frps = os.path.join(d, srv_name)
     frpc = os.path.join(d, cli_name)
     print("二进制: " + frps + " / " + frpc)
 
-    work = tempfile.mkdtemp(prefix="nfrp-oidc-")
+    work = tempfile.mkdtemp(prefix="frpx-oidc-")
     idp_port = free_port()
     IDP.issuer = "http://127.0.0.1:" + str(idp_port)
     httpd = HTTPServer(("127.0.0.1", idp_port), Handler)

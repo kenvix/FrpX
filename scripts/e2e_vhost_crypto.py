@@ -19,7 +19,7 @@
     # Windows：指向解压后的发布目录
     python scripts/e2e_vhost_crypto.py --bin-dir ..\\dist\\autostart-0.7.7
     # Linux / macOS：二进制不带 .exe 后缀
-    python3 scripts/e2e_vhost_crypto.py --bin-dir /opt/nfrp
+    python3 scripts/e2e_vhost_crypto.py --bin-dir /opt/frpx
 
 默认会依次尝试 `dist/autostart-<ver>`、`target/release`、`../dist/release`。
 退出码 0 = 全部通过。
@@ -61,8 +61,8 @@ def resolve_bin_dir(explicit: str | None) -> Path:
         ROOT.parent / "dist" / "release",
     ]
     for d in candidates:
-        # 发布包里叫 frps/frpc，cargo 产物叫 nfrp-server/nfrp-client
-        for srv, cli in (("frps", "frpc"), ("nfrp-server", "nfrp-client")):
+        # 发布包里叫 frps/frpc，cargo 产物叫 frpx-server/frpx-client
+        for srv, cli in (("frps", "frpc"), ("frpx-server", "frpx-client")):
             s, c = d / f"{srv}{ext}", d / f"{cli}{ext}"
             if s.is_file() and c.is_file():
                 return d
@@ -314,7 +314,7 @@ def main() -> int:
 
     BIN = resolve_bin_dir(args.bin_dir)
     ext = ".exe" if os.name == "nt" else ""
-    for srv, cli in (("frps", "frpc"), ("nfrp-server", "nfrp-client")):
+    for srv, cli in (("frps", "frpc"), ("frpx-server", "frpx-client")):
         if (BIN / f"{srv}{ext}").is_file():
             FRPS, FRPC = BIN / f"{srv}{ext}", BIN / f"{cli}{ext}"
             break
@@ -324,7 +324,7 @@ def main() -> int:
         print(f"找不到二进制：{BIN}")
         return 2
 
-    work = Path(tempfile.mkdtemp(prefix="nfrp-e2e-crypto-"))
+    work = Path(tempfile.mkdtemp(prefix="frpx-e2e-crypto-"))
     http_port, http_srv = start_http_backend()
     udp_port, udp_sock = start_udp_backend()
     tcp_srv = socket.socket()

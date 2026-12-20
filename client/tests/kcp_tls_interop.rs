@@ -3,15 +3,15 @@
 //! 官方 frpc 默认启用 TLS：对 KCP 同样会先发 TLS ClientHello(0x16)（或
 //! `disableCustomTLSFirstByte=false` 时先发 0x17），官方 frps 的
 //! `HandleListener` 对 KCP listener 也执行 `CheckAndEnableTLS`。
-//! NFRP 服务端 KCP accept 曾直接 `handle_stream`，于是默认 TLS 的官方 frpc
-//! 连不上（NS-OC）；NFRP 客户端 KCP 也完全没套 TLS（OS-NC / NS-NC 需同样
+//! FrpX 服务端 KCP accept 曾直接 `handle_stream`，于是默认 TLS 的官方 frpc
+//! 连不上（NS-OC）；FrpX 客户端 KCP 也完全没套 TLS（OS-NC / NS-NC 需同样
 //! 修复）。本测试用真实二进制跑：
 //!
 //! * KCP + 默认 TLS 的 4 向组合（tcpMux true/false 各一遍，含 NS-OC）；
 //! * KCP 明文 `tls.enable=false` 的 4 向组合（回归：必须仍可直连）；
 //! * KCP + TLS + 自定义首字节 0x17 的 NS-OC / OS-NC 双向。
 //!
-//! 找不到官方或 nfrp-server 二进制时打印 skip。
+//! 找不到官方或 frpx-server 二进制时打印 skip。
 
 use std::fs;
 use std::io::Read;
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 const TOKEN: &str = "r28-kcp-tls-interop-token";
 
 fn repo_root() -> PathBuf {
@@ -32,9 +32,9 @@ fn repo_root() -> PathBuf {
 
 fn server_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) {
-        "nfrp-server.exe"
+        "frpx-server.exe"
     } else {
-        "nfrp-server"
+        "frpx-server"
     };
     let next_to_client = Path::new(CLIENT_BIN).with_file_name(name);
     if next_to_client.is_file() {
@@ -51,9 +51,9 @@ fn server_binary() -> Option<PathBuf> {
 
 fn official_bin(name: &str) -> Option<PathBuf> {
     let env_var = if name == "frps" {
-        "NFRP_OFFICIAL_FRPS"
+        "FRPX_OFFICIAL_FRPS"
     } else {
-        "NFRP_OFFICIAL_FRPC"
+        "FRPX_OFFICIAL_FRPC"
     };
     if let Some(p) = std::env::var_os(env_var) {
         let p = PathBuf::from(p);
@@ -79,7 +79,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-kcp-tls-interop-{tag}-{}-{nanos}",
+        "frpx-kcp-tls-interop-{tag}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("创建临时目录");
@@ -266,17 +266,17 @@ fn run_case(
 fn official_pair() -> Option<(PathBuf, PathBuf, PathBuf)> {
     let ofrps = official_bin("frps")?;
     let ofrpc = official_bin("frpc")?;
-    let nfrps = server_binary()?;
-    Some((ofrps, ofrpc, nfrps))
+    let frpxs = server_binary()?;
+    Some((ofrps, ofrpc, frpxs))
 }
 
 #[test]
 fn kcp_default_tls_interop_four_way() {
-    let Some((ofrps, ofrpc, nfrps)) = official_pair() else {
-        eprintln!("skip: 找不到官方 frps/frpc 或 nfrp-server 二进制");
+    let Some((ofrps, ofrpc, frpxs)) = official_pair() else {
+        eprintln!("skip: 找不到官方 frps/frpc 或 frpx-server 二进制");
         return;
     };
-    let nfrpc = PathBuf::from(CLIENT_BIN);
+    let frpxc = PathBuf::from(CLIENT_BIN);
     for mux in [true, false] {
         let m = if mux { "mux1" } else { "mux0" };
         run_case(
@@ -291,7 +291,7 @@ fn kcp_default_tls_interop_four_way() {
         );
         run_case(
             &format!("tls-{m}-NS-OC"),
-            &nfrps,
+            &frpxs,
             &ofrpc,
             false,
             true,
@@ -302,7 +302,7 @@ fn kcp_default_tls_interop_four_way() {
         run_case(
             &format!("tls-{m}-OS-NC"),
             &ofrps,
-            &nfrpc,
+            &frpxc,
             true,
             false,
             mux,
@@ -311,8 +311,8 @@ fn kcp_default_tls_interop_four_way() {
         );
         run_case(
             &format!("tls-{m}-NS-NC"),
-            &nfrps,
-            &nfrpc,
+            &frpxs,
+            &frpxc,
             false,
             false,
             mux,
@@ -324,11 +324,11 @@ fn kcp_default_tls_interop_four_way() {
 
 #[test]
 fn kcp_plaintext_interop_four_way() {
-    let Some((ofrps, ofrpc, nfrps)) = official_pair() else {
-        eprintln!("skip: 找不到官方 frps/frpc 或 nfrp-server 二进制");
+    let Some((ofrps, ofrpc, frpxs)) = official_pair() else {
+        eprintln!("skip: 找不到官方 frps/frpc 或 frpx-server 二进制");
         return;
     };
-    let nfrpc = PathBuf::from(CLIENT_BIN);
+    let frpxc = PathBuf::from(CLIENT_BIN);
     for mux in [true, false] {
         let m = if mux { "mux1" } else { "mux0" };
         run_case(
@@ -343,7 +343,7 @@ fn kcp_plaintext_interop_four_way() {
         );
         run_case(
             &format!("plain-{m}-NS-OC"),
-            &nfrps,
+            &frpxs,
             &ofrpc,
             false,
             true,
@@ -354,7 +354,7 @@ fn kcp_plaintext_interop_four_way() {
         run_case(
             &format!("plain-{m}-OS-NC"),
             &ofrps,
-            &nfrpc,
+            &frpxc,
             true,
             false,
             mux,
@@ -363,8 +363,8 @@ fn kcp_plaintext_interop_four_way() {
         );
         run_case(
             &format!("plain-{m}-NS-NC"),
-            &nfrps,
-            &nfrpc,
+            &frpxs,
+            &frpxc,
             false,
             false,
             mux,
@@ -375,18 +375,18 @@ fn kcp_plaintext_interop_four_way() {
 }
 
 /// 自定义首字节 0x17：官方 frpc/KCP 在 `disableCustomTLSFirstByte=false` 时
-/// 会先写 0x17 再 TLS；NFRP 两端都要按「KCP → 0x17 → TLS」处理。
+/// 会先写 0x17 再 TLS；FrpX 两端都要按「KCP → 0x17 → TLS」处理。
 #[test]
 fn kcp_default_tls_custom_first_byte_interop() {
-    let Some((ofrps, ofrpc, nfrps)) = official_pair() else {
-        eprintln!("skip: 找不到官方 frps/frpc 或 nfrp-server 二进制");
+    let Some((ofrps, ofrpc, frpxs)) = official_pair() else {
+        eprintln!("skip: 找不到官方 frps/frpc 或 frpx-server 二进制");
         return;
     };
-    let nfrpc = PathBuf::from(CLIENT_BIN);
+    let frpxc = PathBuf::from(CLIENT_BIN);
     let extra = "transport.tls.disableCustomTLSFirstByte = false\n";
     run_case(
         "custom-byte-NS-OC",
-        &nfrps,
+        &frpxs,
         &ofrpc,
         false,
         true,
@@ -397,7 +397,7 @@ fn kcp_default_tls_custom_first_byte_interop() {
     run_case(
         "custom-byte-OS-NC",
         &ofrps,
-        &nfrpc,
+        &frpxc,
         true,
         false,
         false,

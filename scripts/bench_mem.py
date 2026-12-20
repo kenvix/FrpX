@@ -6,29 +6,29 @@
 打印「仅支持 Linux」并以非零码退出，不会假装成功。
 
 测量口径：
-    * 基线 = frps 已监听、nfrp-client 已登录但**没有任何代理**时的 RSS；
+    * 基线 = frps 已监听、frpx-client 已登录但**没有任何代理**时的 RSS；
     * 每隧道增量 = (RSS(N) - RSS(基线)) / N；
     * 每个 N 重复 `--repeat` 次（默认 3），取中位数；每次都是全新的 frps + frpc
       进程，不复用上一次的路由 / 会话状态。
     * 确认 N 条 remote_port 都可达（会各建一次短连接，随即关闭）后，再等 1.5 s
       让工作连接回收，然后读 RSS —— 因此数字包含稳态下的会话表开销，
       不含正在传输的连接（活跃转发的 RSS 用 scripts/bench_relay.py --rss 测）。
-    * `--official-frps` 的对照臂是官方 frps + 本仓库 nfrp-client，不是官方
+    * `--official-frps` 的对照臂是官方 frps + 本仓库 frpx-client，不是官方
       frpc 配对；官方版本以 scripts/upstream-version.txt 为准（当前 0.72.1）。
 
 用法：
-    # 本机 Linux，指向 cargo 产物（nfrp-server / nfrp-client）
-    python3 scripts/bench_mem.py --nfrp-bin-dir target/release
+    # 本机 Linux，指向 cargo 产物（frpx-server / frpx-client）
+    python3 scripts/bench_mem.py --frpx-bin-dir target/release
 
     # 指定隧道数阶梯（默认 1,10,100）
-    python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 1,10,100,500
+    python3 scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 1,10,100,500
 
-    # 加一个官方 frps 作对照（前端仍是 nfrp-client；版本见 upstream-version.txt）
-    python3 scripts/bench_mem.py --nfrp-bin-dir target/release \
+    # 加一个官方 frps 作对照（前端仍是 frpx-client；版本见 upstream-version.txt）
+    python3 scripts/bench_mem.py --frpx-bin-dir target/release \
         --official-frps /opt/frp_0.72.1_linux_amd64/frps
 
     # 重复 5 次取中位数，保留日志
-    python3 scripts/bench_mem.py --nfrp-bin-dir target/release --repeat 5 --keep
+    python3 scripts/bench_mem.py --frpx-bin-dir target/release --repeat 5 --keep
 
 退出码：0 成功 / 2 平台或参数不支持 / 3 运行期失败。
 """
@@ -305,8 +305,8 @@ def median_rss(
 # ---------------------------------------------------------------------------
 def main() -> int:
     ap = argparse.ArgumentParser(description="Linux 内存基准：N 条隧道下的 frps VmRSS")
-    ap.add_argument("--nfrp-bin-dir", required=True,
-                    help="含 nfrp-server / nfrp-client（或 frps / frpc）的目录")
+    ap.add_argument("--frpx-bin-dir", required=True,
+                    help="含 frpx-server / frpx-client（或 frps / frpc）的目录")
     ap.add_argument("--official-frps", help="可选：官方 frps 可执行文件，作对照")
     ap.add_argument("--tunnels", default="1,10,100",
                     help="隧道数阶梯，逗号分隔（默认 1,10,100）")
@@ -330,15 +330,15 @@ def main() -> int:
         return 2
 
     ext = ".exe" if os.name == "nt" else ""
-    bin_dir = Path(args.nfrp_bin_dir)
-    pairs = (("nfrp-server", "nfrp-client"), ("frps", "frpc"))
+    bin_dir = Path(args.frpx_bin_dir)
+    pairs = (("frpx-server", "frpx-client"), ("frps", "frpc"))
     server_bin = client_bin = None
     for srv, cli in pairs:
         if (bin_dir / f"{srv}{ext}").is_file() and (bin_dir / f"{cli}{ext}").is_file():
             server_bin, client_bin = bin_dir / f"{srv}{ext}", bin_dir / f"{cli}{ext}"
             break
     if server_bin is None or client_bin is None:
-        print(f"目录里找不到 nfrp-server/nfrp-client（或 frps/frpc）：{bin_dir}", file=sys.stderr)
+        print(f"目录里找不到 frpx-server/frpx-client（或 frps/frpc）：{bin_dir}", file=sys.stderr)
         return 2
 
     official_path = Path(args.official_frps).resolve() if args.official_frps else None
@@ -346,18 +346,18 @@ def main() -> int:
         print(f"--official-frps 不存在：{official_path}", file=sys.stderr)
         return 2
 
-    work = Path(tempfile.mkdtemp(prefix="nfrp-bench-mem-"))
+    work = Path(tempfile.mkdtemp(prefix="frpx-bench-mem-"))
     backend_port, backend_sock = start_tcp_backend()
-    print(f"nfrp 服务端：{server_bin}")
-    print(f"nfrp 客户端：{client_bin}")
+    print(f"FrpX 服务端：{server_bin}")
+    print(f"FrpX 客户端：{client_bin}")
     if official_path:
         print(f"官方 frps 对照：{official_path}")
     print(f"隧道阶梯：{counts}；重复 {args.repeat} 次取中位数；工作目录：{work}\n")
 
     try:
-        nfrp_rss = {
+        frpx_rss = {
             n: median_rss(server_bin, False, client_bin, n, backend_port, work,
-                          args.repeat, "nfrp")
+                          args.repeat, "FrpX")
             for n in counts
         }
         official_rss: dict[int, int] = {}
@@ -371,7 +371,7 @@ def main() -> int:
         backend_sock.close()
 
     base_n = 0
-    base = nfrp_rss[base_n]
+    base = frpx_rss[base_n]
 
     def delta(values: dict[int, int], n: int, baseline_rss: int, baseline_n: int) -> str:
         if n == baseline_n:
@@ -381,19 +381,19 @@ def main() -> int:
     print("\n## frps 常驻内存（VmRSS，中位数）\n")
     if official_path:
         base_off = official_rss[base_n]
-        print("| N | nfrp frps RSS (KiB) | 官方 frps RSS (KiB) | nfrp 每隧道增量 (KiB) | 官方 每隧道增量 (KiB) |")
+        print("| N | FrpX frps RSS (KiB) | 官方 frps RSS (KiB) | FrpX 每隧道增量 (KiB) | 官方 每隧道增量 (KiB) |")
         print("|---:|---:|---:|---:|---:|")
         for n in counts:
             print(
-                f"| {n} | {nfrp_rss[n]} | {official_rss[n]} | "
-                f"{delta(nfrp_rss, n, base, base_n)} | "
+                f"| {n} | {frpx_rss[n]} | {official_rss[n]} | "
+                f"{delta(frpx_rss, n, base, base_n)} | "
                 f"{delta(official_rss, n, base_off, base_n)} |"
             )
     else:
         print("| N | frps RSS (KiB) | 每隧道增量 (KiB) |")
         print("|---:|---:|---:|")
         for n in counts:
-            print(f"| {n} | {nfrp_rss[n]} | {delta(nfrp_rss, n, base, base_n)} |")
+            print(f"| {n} | {frpx_rss[n]} | {delta(frpx_rss, n, base, base_n)} |")
 
     print("\n说明：每隧道增量 = (RSS(N) - 基线) / (N - 基线N)；"
           f"基线为 N={base_n}。数据为 {args.repeat} 次独立进程采样的中位数。")

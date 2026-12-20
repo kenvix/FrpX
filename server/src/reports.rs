@@ -81,7 +81,7 @@ impl Reports {
         if std::env::var_os("FRPX_REPORT_KEY_FILE").is_none() {
             return Ok(None);
         }
-        let key = nfrp_common::report_auth::key("FRPX_REPORT_KEY_FILE")?;
+        let key = frpx_common::report_auth::key("FRPX_REPORT_KEY_FILE")?;
         let path = std::env::var_os("FRPX_HP_SOCKET").map(std::path::PathBuf::from);
         anyhow::ensure!(
             path.is_none() || (cfg!(unix) && shared),
@@ -112,7 +112,7 @@ impl Reports {
     }
 
     pub(crate) fn accept(&self, session: &str, value: &str) {
-        let Some((ip, id)) = nfrp_common::report_auth::decode(&self.key, session, value) else {
+        let Some((ip, id)) = frpx_common::report_auth::decode(&self.key, session, value) else {
             return;
         };
         if !self.replay.lock().unwrap().accept(id) {

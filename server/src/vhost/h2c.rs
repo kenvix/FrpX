@@ -3,7 +3,7 @@
 //! 官方 frps v0.72.1 在 `vhostHTTPPort`（以及 `bindPort` 上的 HTTP vhost mux）使用
 //! Go `net/http.Server.Protocols{HTTP1, UnencryptedHTTP2}`：同一条明文 TCP 连接
 //! 可以是 HTTP/1.1，也可以以 `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` 开头走 h2c。
-//! 这里给 NFRP 的 raw HTTP vhost 补上同样能力。
+//! 这里给 FrpX 的 raw HTTP vhost 补上同样能力。
 //!
 //! # 为什么不重写一份 `handle_http`
 //!
@@ -54,7 +54,7 @@
 //!   [`serve_tunnel_stream`]（101/2xx 之后转裸字节隧道）。
 //!
 //! **与官方 v0.72.1 的差别**：普通 h2c 行为与官方一致；CONNECT / RFC 8441
-//! WebSocket 是 NFRP 的超集（官方 h2 CONNECT 回 500、extended CONNECT 回
+//! WebSocket 是 FrpX 的超集（官方 h2 CONNECT 回 500、extended CONNECT 回
 //! PROTOCOL_ERROR，实测见 Round 28 报告）。`Upgrade: h2c` 与官方一样不实现。
 //!
 //! **只在 raw vhost listener 生效**：Windows 默认的 HTTP.sys offload 会接管
@@ -66,15 +66,15 @@ use std::{future::poll_fn, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
+use frpx_common::{
+    frp::stream::PrefixedStream,
+    http_relay::{body_length, is_chunked, HeadParts, HttpIo},
+};
 use h2::{
     server::{self, SendResponse},
     RecvStream, SendStream,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use nfrp_common::{
-    frp::stream::PrefixedStream,
-    http_relay::{body_length, is_chunked, HeadParts, HttpIo},
-};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf,
 };
@@ -92,7 +92,7 @@ pub(crate) const H2C_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const DUPLEX_BUF: usize = 64 * 1024;
 /// 与 Go net/http http2 默认 `MaxConcurrentStreams` 对齐。
 const MAX_CONCURRENT_STREAMS: u32 = 250;
-/// 与 NFRP HTTP/1.1 的 `MAX_HEAD`（64 KiB）对齐。
+/// 与 FrpX HTTP/1.1 的 `MAX_HEAD`（64 KiB）对齐。
 const MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 /// 单流初始接收窗口。Go http2 默认 64 KiB + 动态调整；这里给宽一点，
 /// 避免大上传被 64 KiB 窗口来回 WINDOW_UPDATE 拖慢。
@@ -518,7 +518,7 @@ fn classify_body_mode(headers: &HeaderMap, end_stream: bool) -> BodyMode {
 ///   upgrade）不原样带入：h2 里它们本身就不该出现；`upgrade` 由调用方按
 ///   RFC 8441 / 兼容模式重新合成 `Connection: Upgrade` + `Upgrade: ...`。
 /// * 多个 `cookie` 头按 RFC 9113 §8.2.3 用 `"; "` 合并成一个（Go h2 也这样做），
-///   否则 NFRP 的 HTTP/1.1 去重会把后续 cookie 丢掉。
+///   否则 FrpX 的 HTTP/1.1 去重会把后续 cookie 丢掉。
 /// * 请求体统一由本模块重新分帧：有 CL 保留 CL；无 CL 且未 END_STREAM 则
 ///   合成 `Transfer-Encoding: chunked`。
 fn build_synthetic_head(
@@ -1250,8 +1250,8 @@ mod tests {
     use crate::pool::WorkItem;
     use crate::vhost::router::tests::{route_of, table_with};
     use crate::vhost::router::VhostKind;
-    use nfrp_common::frp::conn::FrpConn;
-    use nfrp_common::frp::WireVersion;
+    use frpx_common::frp::conn::FrpConn;
+    use frpx_common::frp::WireVersion;
     use tokio::io::duplex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -1270,7 +1270,7 @@ mod tests {
                 Ok(Ok(0)) => panic!("等待 {what} 时 EOF：{:?}", String::from_utf8_lossy(&got)),
                 Ok(Ok(n)) => {
                     got.extend_from_slice(&buf[..n]);
-                    if nfrp_common::http_relay::find_subslice(&got, needle).is_some() {
+                    if frpx_common::http_relay::find_subslice(&got, needle).is_some() {
                         return got;
                     }
                 }

@@ -201,7 +201,7 @@ pub struct ClientAuthConfig {
     /// [auth.tokenSource]
     /// type = "file"
     /// [auth.tokenSource.file]
-    /// path = "/etc/nfrp/token"
+    /// path = "/etc/frpx/token"
     /// ```
     #[serde(
         default,
@@ -239,7 +239,7 @@ impl ClientAuthConfig {
 
     /// 校验 `auth.tokenSource` 的形状与 `TokenSourceExec` 安全门。
     ///
-    /// `nfrp-client verify` 与真正启动共用这一条路径；**只做形状校验，
+    /// `frpx-client verify` 与真正启动共用这一条路径；**只做形状校验，
     /// 不读取文件、不执行命令**（与官方 `frpc verify` 一致 —— 文件可能只在
     /// 服务真正启动时才挂载进来）。
     pub fn validate_token_source(&self, allow_unsafe: &[String]) -> anyhow::Result<()> {
@@ -269,7 +269,7 @@ impl ClientAuthConfig {
 /// # 安全说明（`exec` 类型）
 ///
 /// `exec` 会在客户端启动时**执行一个外部程序**。这与官方行为一致，
-/// 但风险要说清：**能改配置文件的人等于能执行任意命令**（以 nfrp 的运行
+/// 但风险要说清：**能改配置文件的人等于能执行任意命令**（以 frpx 的运行
 /// 身份）。因此：
 ///
 /// * 不经 shell 执行（直接 spawn，`command` 与 `args` 不拼接）；
@@ -464,7 +464,7 @@ impl ValueSource {
         // 顺序反过来（先等退出、退出后才读）就是 Round 24 finding 1 的死锁。
         let stdout = child.stdout.take().expect("stdout 已设为 piped");
         let stderr = child.stderr.take().expect("stderr 已设为 piped");
-        let stdout_rx = match spawn_pipe_reader(stdout, "nfrp-tokensource-stdout") {
+        let stdout_rx = match spawn_pipe_reader(stdout, "frpx-tokensource-stdout") {
             Ok(rx) => rx,
             Err(err) => {
                 let _ = child.kill();
@@ -472,7 +472,7 @@ impl ValueSource {
                 anyhow::bail!("读取 tokenSource 命令 [{}] 输出失败：{err}", e.command);
             }
         };
-        let stderr_rx = match spawn_pipe_reader(stderr, "nfrp-tokensource-stderr") {
+        let stderr_rx = match spawn_pipe_reader(stderr, "frpx-tokensource-stderr") {
             Ok(rx) => rx,
             Err(err) => {
                 let _ = child.kill();
@@ -572,7 +572,7 @@ impl ValueSource {
 
 /// `--allow-unsafe` 是否显式放行了某个不安全特性。
 ///
-/// 官方用 `StringSlice`：可重复、可逗号分隔。NFRp 还保留了既有的大小写
+/// 官方用 `StringSlice`：可重复、可逗号分隔。FrpX 还保留了既有的大小写
 /// 不敏感匹配（官方区分大小写），且对每项做 `trim`，兼容 `A, B` 写法。
 pub fn allow_unsafe_feature_enabled(allow_unsafe: &[String], feature: &str) -> bool {
     allow_unsafe
@@ -581,7 +581,7 @@ pub fn allow_unsafe_feature_enabled(allow_unsafe: &[String], feature: &str) -> b
         .any(|f| f.trim().eq_ignore_ascii_case(feature))
 }
 
-/// 官方 `validateAuthTokenSource` 中与 `nfrp-client verify` / 启动共用的部分：
+/// 官方 `validateAuthTokenSource` 中与 `frpx-client verify` / 启动共用的部分：
 /// 先校验 [`ValueSource`] 的形状，再检查 `exec` 是否被
 /// `--allow-unsafe TokenSourceExec` 放行。
 ///
@@ -600,11 +600,11 @@ pub fn validate_token_source(src: &ValueSource, allow_unsafe: &[String]) -> anyh
     Ok(())
 }
 
-/// 官方 `validateOIDCConfig` 的 NFRp 版：`auth.oidc.tokenSource` 与
+/// 官方 `validateOIDCConfig` 的 FrpX 版：`auth.oidc.tokenSource` 与
 /// `auth.oidc` 其余字段互斥，形状必须合法；`exec` 要过 `TokenSourceExec` 门。
 ///
 /// 与 [`validate_token_source`] 一样**只校验、不取值**（`verify` 不读文件、
-/// 不执行命令）。`dnsServer` 是 NFRp 自己的扩展，不参与官方的互斥判定。
+/// 不执行命令）。`dnsServer` 是 FrpX 自己的扩展，不参与官方的互斥判定。
 pub fn validate_oidc_token_source(
     oidc: &ClientOidcConfig,
     allow_unsafe: &[String],
@@ -1014,7 +1014,7 @@ impl AuthProvider {
     ///   `VerifyNewWorkConn` —— 用常量时间比较 `auth_key(secret, ts)` 与
     ///   `cred`，不一致时报官方原句
     ///   `token in heartbeat/NewWorkConn doesn't match token from configuration`。
-    ///   官方不复核时间戳；NFRP 额外要求 `ts` 落在 `maxClockSkewSecs` 窗口内，
+    ///   官方不复核时间戳；FrpX 额外要求 `ts` 落在 `maxClockSkewSecs` 窗口内，
     ///   否则嗅探到的旧心跳/工作连接凭证可被无限期重放。
     /// * **OIDC**：验签通过，且 `sub` 必须与本会话（`run_id`）登录时一致。
     ///   OIDC 的时间有效性由 JWT 的 `exp/nbf` 负责，`ts` 只用于 token 方式
@@ -1155,7 +1155,7 @@ impl AuthProvider {
 /// # token：沿用官方语义的 `Login.user`
 ///
 /// 共享密钥模式没有可绑定的 subject（`verify_login` 返回空串）；官方 frp 用
-/// `Login.user` 做 `allowUsers`，NFRP 的 token 模式也一直如此。这不是租户
+/// `Login.user` 做 `allowUsers`，FrpX 的 token 模式也一直如此。这不是租户
 /// 隔离（README 已说明：持有共享 token 的人本来就能自报任意 `user`）。
 pub fn resolve_login_identity<'a>(
     method: AuthMethod,
@@ -1583,7 +1583,7 @@ impl Role {
 
 /// 错误文案里展示的代理名：**只在过长时截断**，短名逐字不变。
 ///
-/// 为什么不能把完整名字直接塞进错误文本：NFRP 允许接近帧上限（v2 65,536 /
+/// 为什么不能把完整名字直接塞进错误文本：FrpX 允许接近帧上限（v2 65,536 /
 /// v1 `udp_large` 66,060）的代理名，而 `NewProxyResp` 还同时带着 `proxy_name`
 /// 字段。`allowVisitors = false` 的拒绝错误（`不允许注册 {name}`）或
 /// `detailed_errors_to_client = false` 的 summary（`new proxy [{name}] error`）
@@ -2580,7 +2580,7 @@ mod tests {
     /// 复核 Ping / NewWorkConn 凭证。
     ///
     /// 对齐官方 `TokenAuthSetterVerifier.VerifyPing` / `VerifyNewWorkConn`：
-    /// 比较 `auth_key(token, ts)`，不一致时返回官方原句。NFRP 额外要求
+    /// 比较 `auth_key(token, ts)`，不一致时返回官方原句。FrpX 额外要求
     /// `ts` 在窗口内（官方不复核时间戳，旧报文可无限重放）。
     #[test]
     fn token_模式_followup_校验官方证明并查新鲜性() {
@@ -2704,11 +2704,11 @@ deny = ["10.1.0.0/16"]
         let t = r#"
 type = "file"
 [file]
-path = "/etc/nfrp/token"
+path = "/etc/frpx/token"
 "#;
         let v: ValueSource = toml::from_str(t).unwrap();
         assert_eq!(v.kind, "file");
-        assert_eq!(v.file.as_ref().unwrap().path, "/etc/nfrp/token");
+        assert_eq!(v.file.as_ref().unwrap().path, "/etc/frpx/token");
         v.validate().unwrap();
 
         let t2 = r#"
@@ -2810,7 +2810,7 @@ value = "https://vault:8200"
 
         assert!(validate_token_source(&exec, &["OtherFeature".into()]).is_err());
         assert!(validate_token_source(&exec, &["TokenSourceExec".into()]).is_ok());
-        // 官方 StringSlice 语义：逗号列表、重复项、NFRp 既有的大小写不敏感。
+        // 官方 StringSlice 语义：逗号列表、重复项、FrpX 既有的大小写不敏感。
         assert!(validate_token_source(&exec, &["Other,TokenSourceExec".into()]).is_ok());
         assert!(validate_token_source(&exec, &["Other".into(), "TokenSourceExec".into()]).is_ok());
         assert!(validate_token_source(&exec, &["TokenSourceExec, Other".into()]).is_ok());
@@ -2820,7 +2820,7 @@ value = "https://vault:8200"
         let file = ValueSource {
             kind: "file".into(),
             file: Some(FileSource {
-                path: "/etc/nfrp/token".into(),
+                path: "/etc/frpx/token".into(),
             }),
             ..Default::default()
         };
@@ -2865,7 +2865,7 @@ value = "https://vault:8200"
         oidc.token_source = Some(ValueSource {
             kind: "file".into(),
             file: Some(FileSource {
-                path: "/etc/nfrp/oidc-token".into(),
+                path: "/etc/frpx/oidc-token".into(),
             }),
             ..Default::default()
         });
@@ -2928,7 +2928,7 @@ value = "https://vault:8200"
     /// file 类型：要去掉首尾空白（文件末尾常有换行，不 trim 就对不上）。
     #[test]
     fn tokensource_file_会去掉首尾空白() {
-        let d = std::env::temp_dir().join(format!("nfrp-ts-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("frpx-ts-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("token.txt");
         // 故意带前后空白与换行
@@ -2987,7 +2987,7 @@ value = "https://vault:8200"
         let missing = ValueSource {
             kind: "exec".into(),
             exec: Some(ExecSource {
-                command: "/nonexistent/nfrp-no-such-cmd".into(),
+                command: "/nonexistent/frpx-no-such-cmd".into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3003,9 +3003,9 @@ value = "https://vault:8200"
             kind: "exec".into(),
             exec: Some(ExecSource {
                 command: "/bin/sh".into(),
-                args: vec!["-c".into(), "printf '%s' \"$NFRP_TEST_TOKEN\"".into()],
+                args: vec!["-c".into(), "printf '%s' \"$FRPX_TEST_TOKEN\"".into()],
                 env: vec![ExecEnvVar {
-                    name: "NFRP_TEST_TOKEN".into(),
+                    name: "FRPX_TEST_TOKEN".into(),
                     value: "env-token-xyz".into(),
                 }],
             }),
@@ -3038,7 +3038,7 @@ value = "https://vault:8200"
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let dir = std::env::temp_dir()
-                    .join(format!("nfrp-ts-exec-{tag}-{}-{nanos}", std::process::id()));
+                    .join(format!("frpx-ts-exec-{tag}-{}-{nanos}", std::process::id()));
                 std::fs::create_dir_all(&dir).expect("创建 tokenSource 测试目录");
                 Self(dir)
             }
@@ -3378,7 +3378,7 @@ value = "https://vault:8200"
         /// 启动失败仍报原错误文案。
         #[test]
         fn tokensource_exec_启动失败保留原错误文案() {
-            let missing = "/nonexistent/nfrp-no-such-token-source-command";
+            let missing = "/nonexistent/frpx-no-such-token-source-command";
             let err = exec_source(missing.into(), Vec::new())
                 .resolve()
                 .unwrap_err()
@@ -3397,12 +3397,12 @@ value = "https://vault:8200"
         let v = ValueSource {
             kind: "file".into(),
             file: Some(FileSource {
-                path: "/etc/nfrp/token".into(),
+                path: "/etc/frpx/token".into(),
             }),
             ..Default::default()
         };
         let s = format!("{v:?}");
-        assert!(s.contains("/etc/nfrp/token"), "路径可以出现：{s}");
+        assert!(s.contains("/etc/frpx/token"), "路径可以出现：{s}");
         assert!(s.contains("file"), "类型可以出现：{s}");
     }
 

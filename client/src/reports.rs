@@ -45,7 +45,7 @@ pub(crate) fn track(stream: &tokio::net::TcpStream, addr: &str, port: u16) -> Op
 }
 
 pub(crate) fn signed(session: &str, ip: IpAddr) -> String {
-    nfrp_common::report_auth::encode(&STATE.get().unwrap().report_key, session, ip)
+    frpx_common::report_auth::encode(&STATE.get().unwrap().report_key, session, ip)
 }
 
 pub(crate) fn subscribe() -> Option<mpsc::Receiver<IpAddr>> {
@@ -108,7 +108,7 @@ async fn response(state: &State, line: &str) -> String {
 }
 
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> std::io::Result<()> {
-    use nfrp_common::report_auth as auth;
+    use frpx_common::report_auth as auth;
     let state = STATE.get().unwrap();
     let challenge = auth::challenge();
     stream.write_all(&challenge).await?;
@@ -262,8 +262,8 @@ fn listen(path: std::ffi::OsString) -> anyhow::Result<()> {
 
 pub(crate) fn start() -> anyhow::Result<()> {
     if let Some(path) = std::env::var_os("FRPX_BAN_SOCKET") {
-        let local_key = nfrp_common::report_auth::key("FRPX_LOCAL_KEY_FILE")?;
-        let report_key = nfrp_common::report_auth::key("FRPX_REPORT_KEY_FILE")?;
+        let local_key = frpx_common::report_auth::key("FRPX_LOCAL_KEY_FILE")?;
+        let report_key = frpx_common::report_auth::key("FRPX_REPORT_KEY_FILE")?;
         anyhow::ensure!(
             local_key != report_key,
             "use separate local and report keys"

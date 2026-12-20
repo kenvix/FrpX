@@ -10,9 +10,9 @@ mod support;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nfrp_common::config::{MetricsServerConfig, ServerConfig, WebServerConfig};
-use nfrp_common::security::AclConfig;
-use nfrp_server::{serve_on, Registry};
+use frpx_common::config::{MetricsServerConfig, ServerConfig, WebServerConfig};
+use frpx_common::security::AclConfig;
+use frpx_server::{serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -123,7 +123,7 @@ async fn metrics_plain_http_runs_on_http_sys_with_gate_and_auth() {
     )
     .await;
     assert!(auth.starts_with("HTTP/1.1 200"), "{auth}");
-    assert!(auth.contains("nfrp_"), "{auth}");
+    assert!(auth.contains("frpx_"), "{auth}");
 
     let evil = raw_http(
         mport,
@@ -221,7 +221,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     )
     .await;
     assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
-    assert!(metrics.contains("nfrp_"), "{metrics}");
+    assert!(metrics.contains("frpx_"), "{metrics}");
 
     let evil = raw_http(
         dport,
@@ -242,7 +242,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     let csrf_ok = raw_http(
         dport,
         &format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nX-Nfrp-Csrf: 1\r\nCookie: {cookie}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nX-Frpx-Csrf: 1\r\nCookie: {cookie}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ),
     )
     .await;
@@ -298,7 +298,7 @@ async fn metrics_acl_is_enforced_on_both_http_sys_and_raw_paths() {
                 deny: vec!["127.0.0.1".into()],
                 ..Default::default()
             },
-            http_sys: nfrp_common::config::HttpSysConfig {
+            http_sys: frpx_common::config::HttpSysConfig {
                 enable: http_sys_enabled,
                 ..Default::default()
             },
@@ -391,7 +391,7 @@ async fn dashboard_tls_configured_skips_http_sys_and_keeps_raw_rustls() {
     let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dport = free_port();
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-admin-offload-tls-{}-{dport}",
+        "frpx-admin-offload-tls-{}-{dport}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -408,7 +408,7 @@ async fn dashboard_tls_configured_skips_http_sys_and_keeps_raw_rustls() {
         web_server: WebServerConfig {
             addr: "127.0.0.1".into(),
             port: dport,
-            tls: nfrp_common::config::WebTlsConfig {
+            tls: frpx_common::config::WebTlsConfig {
                 present: true,
                 cert_file: cert_path.to_string_lossy().into_owned(),
                 key_file: key_path.to_string_lossy().into_owned(),

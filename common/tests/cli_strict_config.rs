@@ -3,11 +3,11 @@
 //!
 //! 官方 v0.72.1：strict mode 对未知字段报错；`--strict-config=false` 时
 //! TOML / JSON / YAML（含 includes）里的未知字段被忽略，而**已知字段**的
-//! 类型/取值校验保持不变。这里锁定 NFRP 的 strict-aware 公开入口。
+//! 类型/取值校验保持不变。这里锁定 FrpX 的 strict-aware 公开入口。
 
 use std::path::PathBuf;
 
-use nfrp_common::config::{
+use frpx_common::config::{
     load_client_config, load_server_config, parse_client, parse_client_toml_with_strict,
     parse_client_with_strict, parse_server, parse_server_toml_with_strict,
     parse_server_with_strict, with_strict_config,
@@ -19,7 +19,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-cli-strict-{tag}-{}-{stamp}",
+        "frpx-cli-strict-{tag}-{}-{stamp}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -160,9 +160,9 @@ fn includes_use_the_same_strict_flag() {
 #[test]
 fn with_strict_config_restores_mode_on_error() {
     let raw = "serverAddr = \"127.0.0.1\"\nunknown = 1\n";
-    let err = with_strict_config(false, || -> nfrp_common::Result<()> {
+    let err = with_strict_config(false, || -> frpx_common::Result<()> {
         assert!(parse_client(raw).is_ok());
-        Err(nfrp_common::Error::Protocol("boom".into()))
+        Err(frpx_common::Error::Protocol("boom".into()))
     });
     assert!(err.is_err());
     // 即使闭包返回 Err，模式也要恢复成默认 strict。

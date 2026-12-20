@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""反向互通 e2e：**官方 frps 0.72.1** + **nfrp-client**（真二进制、真后端）。
+"""反向互通 e2e：**官方 frps 0.72.1** + **frpx-client**（真二进制、真后端）。
 
 与 `e2e_openwrt.py --official-interop-only` 的区别：
     那一项验的是「官方 frpc → FrpX frps」；本脚本验反方向
@@ -10,7 +10,7 @@
     1) 下载官方 frp 0.72.1 的 frps（按平台选 windows_amd64.zip /
        linux_amd64.tar.gz，另支持 darwin），带 sha256 校验与 3 次重试；
     2) 起官方 frps（token + 随机 bind_port 20000-45000 + 随机 vhost端口）；
-    3) nfrp-client 连上去，跑一条 tcp、一条 http；
+    3) frpx-client 连上去，跑一条 tcp、一条 http；
     4) tcp 用本地 echo 后端校验数据面内容，http 用 Host 头校验响应体。
 
 sha256 的诚实说明：
@@ -21,12 +21,12 @@ sha256 的诚实说明：
     都与该记录比对。日志里会明确标注这次是「官方校验和」还是「本地 TOFU」。
 
 失败语义：
-    下载失败、解压失败、找不到 nfrp-client、官方 frps 起不来 → 一律非零退出，
+    下载失败、解压失败、找不到 frpx-client、官方 frps 起不来 → 一律非零退出，
     绝不 SKIP 后当通过。
 
 用法：
     python scripts/e2e_interop_reverse.py --bin-dir ../dist/autostart-0.7.10
-    python3 scripts/e2e_interop_reverse.py --bin-dir /opt/nfrp --keep
+    python3 scripts/e2e_interop_reverse.py --bin-dir /opt/frpx --keep
     python3 scripts/e2e_interop_reverse.py --bin-dir target/release \
         --workdir /tmp/interop-reverse
 
@@ -112,7 +112,7 @@ def download(url: str, dest: Path, attempts: int = 3, timeout: int = 120) -> Non
     for i in range(1, attempts + 1):
         try:
             print(f"  下载 ({i}/{attempts})：{url}")
-            req = urllib.request.Request(url, headers={"User-Agent": "nfrp-interop/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "frpx-interop/1.0"})
             with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as f:
                 shutil.copyfileobj(resp, f)
             part.replace(dest)
@@ -135,7 +135,7 @@ def official_checksums(asset: str) -> tuple[str | None, str]:
     for name in names:
         try:
             req = urllib.request.Request(
-                release_url(name), headers={"User-Agent": "nfrp-interop/1.0"}
+                release_url(name), headers={"User-Agent": "frpx-interop/1.0"}
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 text = resp.read().decode("utf-8", "replace")
@@ -405,12 +405,12 @@ def resolve_client(bin_dir: str | None) -> Path:
         ROOT / "target" / "debug",
     ]
     for d in cands:
-        for name in ("nfrp-client", "frpc"):
+        for name in ("frpx-client", "frpc"):
             p = d / f"{name}{ext}"
             if p.is_file():
                 return p
     raise SystemExit(
-        "找不到 nfrp-client（或 frpc）；用 --bin-dir 指定目录。tried: "
+        "找不到 frpx-client（或 frpc）；用 --bin-dir 指定目录。tried: "
         + ", ".join(str(c) for c in cands)
     )
 
@@ -433,9 +433,9 @@ def run_case(name: str, work: Path, client: Path, bind_port: int, proxies: str, 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="反向互通：官方 frps 0.72.1 + nfrp-client（tcp / http 各一条隧道）"
+        description="反向互通：官方 frps 0.72.1 + frpx-client（tcp / http 各一条隧道）"
     )
-    ap.add_argument("--bin-dir", help="nfrp-client 所在目录（默认自动查找）")
+    ap.add_argument("--bin-dir", help="frpx-client 所在目录（默认自动查找）")
     ap.add_argument("--workdir", help="工作目录（日志落这里；默认临时目录）")
     ap.add_argument("--keep", action="store_true", help="结束后保留临时工作目录")
     args = ap.parse_args()
@@ -466,7 +466,7 @@ def main() -> int:
         return 2
     print(f"校验方式：{how}")
 
-    work = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="nfrp-interop-rev-"))
+    work = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="frpx-interop-rev-"))
     work.mkdir(parents=True, exist_ok=True)
     frps = extract_frps(archive, kind, work)
     print(f"官方 frps：{frps}")
@@ -481,7 +481,7 @@ def main() -> int:
     print(f"官方 frps -v = {version_text}")
 
     client = resolve_client(args.bin_dir)
-    print(f"nfrp-client：{client}")
+    print(f"frpx-client：{client}")
 
     # --- 后端 --------------------------------------------------------------
     tcp_backend, tcp_sock = start_tcp_echo()

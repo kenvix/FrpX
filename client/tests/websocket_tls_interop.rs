@@ -7,15 +7,15 @@
 //! 再加 `DialHookCustomTLSHeadByte`，最后才是 `WithTLSConfig`（priority MaxUint64）；
 //! 服务端在 `HandleListener` 里对 websocketListener 套 `CheckAndEnableTLS`。
 //!
-//! NFRP 旧实现是 `TLS → WebSocket`（把 websocket 当 wss 处理），于是：
-//! * 官方 frpc（默认 tls.enable=true）→ NFRP frps：WS 之后是 TLS，NFRP 把它当
+//! FrpX 旧实现是 `TLS → WebSocket`（把 websocket 当 wss 处理），于是：
+//! * 官方 frpc（默认 tls.enable=true）→ FrpX frps：WS 之后是 TLS，FrpX 把它当
 //!   frp 消息读出 `0x16` 并失败；
-//! * NFRP frpc → 官方 frps：官方先看到 `0x16` 走 tlsListener，然后把 `GET /~!frp`
+//! * FrpX frpc → 官方 frps：官方先看到 `0x16` 走 tlsListener，然后把 `GET /~!frp`
 //!   当成 frp 消息，握手失败。
 //!
-//! 本测试用真实的官方 frpc/frps 二进制（`NFRP_OFFICIAL_FRPS` /
-//! `NFRP_OFFICIAL_FRPC`，或仓库 `tmp/interop-cache/official-0.72.1/`）与真实的
-//! nfrp-client/nfrp-server 二进制跑全 4 向组合；找不到二进制时打印 skip。
+//! 本测试用真实的官方 frpc/frps 二进制（`FRPX_OFFICIAL_FRPS` /
+//! `FRPX_OFFICIAL_FRPC`，或仓库 `tmp/interop-cache/official-0.72.1/`）与真实的
+//! frpx-client/frpx-server 二进制跑全 4 向组合；找不到二进制时打印 skip。
 //! 不显式写 `[transport.tls] enable`，让默认值 true 生效（这正是官方常见用法）。
 
 use std::fs;
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 const TOKEN: &str = "r27-ws-default-tls-interop-token";
 
 fn repo_root() -> PathBuf {
@@ -37,9 +37,9 @@ fn repo_root() -> PathBuf {
 
 fn server_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) {
-        "nfrp-server.exe"
+        "frpx-server.exe"
     } else {
-        "nfrp-server"
+        "frpx-server"
     };
     let next_to_client = Path::new(CLIENT_BIN).with_file_name(name);
     if next_to_client.is_file() {
@@ -56,9 +56,9 @@ fn server_binary() -> Option<PathBuf> {
 
 fn official_bin(name: &str) -> Option<PathBuf> {
     let env_var = if name == "frps" {
-        "NFRP_OFFICIAL_FRPS"
+        "FRPX_OFFICIAL_FRPS"
     } else {
-        "NFRP_OFFICIAL_FRPC"
+        "FRPX_OFFICIAL_FRPC"
     };
     if let Some(p) = std::env::var_os(env_var) {
         let p = PathBuf::from(p);
@@ -84,7 +84,7 @@ fn unique_dir(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!(
-        "nfrp-ws-tls-interop-{tag}-{}-{nanos}",
+        "frpx-ws-tls-interop-{tag}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("创建临时目录");
@@ -249,37 +249,37 @@ fn run_case(
 fn websocket_default_tls_interop_four_way() {
     let Some(ofrps) = official_bin("frps") else {
         eprintln!(
-            "skip: 找不到官方 frps v0.72.1（设置 NFRP_OFFICIAL_FRPS，或放到 \
+            "skip: 找不到官方 frps v0.72.1（设置 FRPX_OFFICIAL_FRPS，或放到 \
              tmp/interop-cache/official-0.72.1/frps.exe）"
         );
         return;
     };
     let Some(ofrpc) = official_bin("frpc") else {
         eprintln!(
-            "skip: 找不到官方 frpc v0.72.1（设置 NFRP_OFFICIAL_FRPC，或放到 \
+            "skip: 找不到官方 frpc v0.72.1（设置 FRPX_OFFICIAL_FRPC，或放到 \
              tmp/interop-cache/official-0.72.1/frpc.exe）"
         );
         return;
     };
-    let Some(nfrps) = server_binary() else {
-        eprintln!("skip: 找不到同目录的 nfrp-server 二进制（只构建了 client 包？）");
+    let Some(frpxs) = server_binary() else {
+        eprintln!("skip: 找不到同目录的 frpx-server 二进制（只构建了 client 包？）");
         return;
     };
-    let nfrpc = PathBuf::from(CLIENT_BIN);
+    let frpxc = PathBuf::from(CLIENT_BIN);
 
     // 基线：官方 ↔ 官方必须通过（证明「websocket + 默认 tls」确实是官方支持的组合）。
     run_case("official-official", &ofrps, &ofrpc, true, true, "");
-    // 官方 frpc（默认 tls.enable=true）→ NFRP 服务端：需要服务端在 WS 握手后做 TLS。
-    run_case("official-nfrp", &nfrps, &ofrpc, false, true, "");
-    // NFRP frpc → 官方 frps：需要客户端先明文 WS 握手、再套 TLS。
-    run_case("nfrp-official", &ofrps, &nfrpc, true, false, "");
-    // NFRP ↔ NFRP 同线序。
-    run_case("nfrp-nfrp", &nfrps, &nfrpc, false, false, "");
+    // 官方 frpc（默认 tls.enable=true）→ FrpX 服务端：需要服务端在 WS 握手后做 TLS。
+    run_case("official-frpx", &frpxs, &ofrpc, false, true, "");
+    // FrpX frpc → 官方 frps：需要客户端先明文 WS 握手、再套 TLS。
+    run_case("frpx-official", &ofrps, &frpxc, true, false, "");
+    // FrpX ↔ FrpX 同线序。
+    run_case("frpx-frpx", &frpxs, &frpxc, false, false, "");
 }
 
 /// 官方 `transport.tls.disableCustomTLSFirstByte = false`（frp 自定义首字节
 /// 0x17）时，0x17 必须写在 **WS 流内部、TLS 之前**（官方 hook 顺序）；与官方
-/// 双向互操作都要通过。NFRP 的对应配置键同名（normalize 会取反成
+/// 双向互操作都要通过。FrpX 的对应配置键同名（normalize 会取反成
 /// `tls_custom_first_byte = true`）。
 #[test]
 fn websocket_default_tls_custom_first_byte_interop() {
@@ -291,24 +291,24 @@ fn websocket_default_tls_custom_first_byte_interop() {
         eprintln!("skip: 找不到官方 frpc v0.72.1");
         return;
     };
-    let Some(nfrps) = server_binary() else {
-        eprintln!("skip: 找不到同目录的 nfrp-server 二进制");
+    let Some(frpxs) = server_binary() else {
+        eprintln!("skip: 找不到同目录的 frpx-server 二进制");
         return;
     };
-    let nfrpc = PathBuf::from(CLIENT_BIN);
+    let frpxc = PathBuf::from(CLIENT_BIN);
     let extra = "transport.tls.disableCustomTLSFirstByte = false\n";
     run_case(
-        "custom-byte-official-nfrp",
-        &nfrps,
+        "custom-byte-official-frpx",
+        &frpxs,
         &ofrpc,
         false,
         true,
         extra,
     );
     run_case(
-        "custom-byte-nfrp-official",
+        "custom-byte-frpx-official",
         &ofrps,
-        &nfrpc,
+        &frpxc,
         true,
         false,
         extra,

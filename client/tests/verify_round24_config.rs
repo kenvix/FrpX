@@ -1,4 +1,4 @@
-//! Round 24 config-auth finding 2：`nfrp-client verify` 必须像官方 frpc v0.72.1
+//! Round 24 config-auth finding 2：`frpx-client verify` 必须像官方 frpc v0.72.1
 //! 一样拒绝 OIDC 凭据、代理/访客语义以及按类型的 strict 字段错误。
 //!
 //! 这里启动真实二进制，锁住退出码与官方错误文案；对应的正控制（官方接受的
@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_nfrp-client");
+const BIN: &str = env!("CARGO_BIN_EXE_frpx-client");
 const BASE: &str = "serverAddr = \"127.0.0.1\"\nserverPort = 7000\n";
 
 struct TempDir(PathBuf);
@@ -19,7 +19,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "nfrp-verify-round24-{tag}-{}-{nanos}",
+            "frpx-verify-round24-{tag}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -57,7 +57,7 @@ fn run_verify(path: &std::path::Path) -> Output {
         .arg("-c")
         .arg(path)
         .output()
-        .expect("运行 nfrp-client verify")
+        .expect("运行 frpx-client verify")
 }
 
 const OIDC_HEAD: &str =
