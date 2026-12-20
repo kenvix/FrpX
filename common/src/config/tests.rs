@@ -238,6 +238,31 @@ fn 默认_web_tls_序列化省略空表且可回读() {
     }
 }
 
+/// 真实 TCP 代理（含默认关闭的加密/压缩与空 hostHeaderRewrite）序列化后
+/// 不能再带着 http 专用字段，否则按类型的 strict 校验会拒绝自己的输出。
+#[test]
+fn 默认客户端与_tcp_代理序列化可回读() {
+    let raw = "serverAddr = \"127.0.0.1\"\nserverPort = 7000\ntoken = \"test-token\"\n\n[[proxies]]\nname = \"demo\"\ntype = \"tcp\"\nlocalIP = \"127.0.0.1\"\nlocalPort = 8080\nremotePort = 18080\n";
+    let first = parse_client_toml(raw).expect("示例客户端配置");
+    let encoded = toml::to_string(&first).expect("序列化");
+    assert!(!encoded.contains("hostHeaderRewrite"), "{encoded}");
+    let second = parse_client_toml(&encoded).expect("序列化后的客户端配置必须能再解析");
+    assert_eq!(second.proxies.len(), 1);
+    assert_eq!(second.proxies[0].name, "demo");
+    assert_eq!(second.proxies[0].remote_port, 18080);
+    assert!(!second.proxies[0].use_encryption);
+    assert!(!second.proxies[0].use_compression);
+
+    let enabled = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"enc\"\ntype = \"tcp\"\nlocalPort = 8080\nremotePort = 18081\n[proxies.transport]\nuseEncryption = true\nuseCompression = true\n",
+    )
+    .expect("启用加密压缩");
+    let encoded = toml::to_string(&enabled).unwrap();
+    let back = parse_client_toml(&encoded).expect("启用加密压缩后仍可回读");
+    assert!(back.proxies[0].use_encryption);
+    assert!(back.proxies[0].use_compression);
+}
+
 // -----------------------------------------------------------------------
 // allowPorts（PortRange / parse_port_ranges / port_allowed）
 // -----------------------------------------------------------------------

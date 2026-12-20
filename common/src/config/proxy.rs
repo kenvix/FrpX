@@ -50,6 +50,12 @@ pub struct ProxyTransportConfig {
     pub proxy_protocol_version: String,
 }
 
+impl ProxyTransportConfig {
+    fn is_empty(&self) -> bool {
+        self.proxy_protocol_version.is_empty()
+    }
+}
+
 /// 单个代理的配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyConfig {
@@ -61,7 +67,7 @@ pub struct ProxyConfig {
     /// 内网服务地址，形如 `127.0.0.1:22`。
     pub local_addr: String,
     /// 希望服务端开放的公网端口（tcp / udp 必填）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub remote_port: u16,
 
     // ---- http / https 专用 ----
@@ -82,16 +88,26 @@ pub struct ProxyConfig {
     /// 数据面加密（官方 transport.useEncryption）。配了之后这条代理的业务
     /// 数据会套一层 AES-128-CFB（密钥由 token 派生，与控制通道同一套 pbkdf2）。
     /// 格式与官方逐字节对齐（16 字节明文 IV + CFB 流），所以两端必须一致。
-    #[serde(default, rename = "useEncryption", alias = "use_encryption")]
+    #[serde(
+        default,
+        rename = "useEncryption",
+        alias = "use_encryption",
+        skip_serializing_if = "is_false"
+    )]
     pub use_encryption: bool,
 
     /// 数据面压缩（官方 transport.useCompression）。Snappy **framing** 格式，
     /// 位于加密的外层（写：先压缩再加密；读：先解密再解压）。默认关闭。
-    #[serde(default, rename = "useCompression", alias = "use_compression")]
+    #[serde(
+        default,
+        rename = "useCompression",
+        alias = "use_compression",
+        skip_serializing_if = "is_false"
+    )]
     pub use_compression: bool,
 
     /// 改写发给内网服务的 Host 头。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_header_rewrite: String,
     /// 普通 `http` 代理转发前要设置/覆盖的请求头（官方 `requestHeaders.set`）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -204,7 +220,7 @@ pub struct ProxyConfig {
     pub proxy_protocol_version: String,
 
     /// 官方 frp 的写法：`[proxies.transport] proxyProtocolVersion = "v2"`。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ProxyTransportConfig::is_empty")]
     pub transport: ProxyTransportConfig,
 
     /// 官方 xtcp 代理的 `[proxies.natTraversal]`。
@@ -664,6 +680,10 @@ fn is_false(value: &bool) -> bool {
 }
 
 fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
 

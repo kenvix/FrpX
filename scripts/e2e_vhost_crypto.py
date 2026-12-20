@@ -300,8 +300,8 @@ def transport(enc: bool, comp: bool) -> str:
     if not enc and not comp:
         return ""
     return "\n  [proxies.transport]\n" + (
-        "  use_encryption = true\n" if enc else ""
-    ) + ("  use_compression = true\n" if comp else "")
+        "  useEncryption = true\n" if enc else ""
+    ) + ("  useCompression = true\n" if comp else "")
 
 
 def main() -> int:
