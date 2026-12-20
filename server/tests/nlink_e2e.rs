@@ -87,17 +87,21 @@ fn claimed_ports() -> &'static Mutex<HashSet<u16>> {
 
 /// TCP / UDP 都空闲的端口（QUIC 与"敲门 + 端口"用例要用）。
 fn free_port() -> u16 {
-    for _ in 0..128 {
-        let tcp = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(l) => l,
+    for _ in 0..512 {
+        // 先让 UDP 从 Windows 的 UDP 动态端口范围取号：Windows runner 上
+        // Hyper-V/WinNAT 会把大量 TCP 临时端口列为 UDP 排除端口，先绑 TCP
+        // 再碰 UDP 时容易连续失败（WSAEACCES）；从 UDP 取号再验证 TCP 同号
+        // 通常一次就能命中两边都允许的端口。
+        let udp = match std::net::UdpSocket::bind("127.0.0.1:0") {
+            Ok(s) => s,
             Err(_) => continue,
         };
-        let port = match tcp.local_addr() {
+        let port = match udp.local_addr() {
             Ok(a) => a.port(),
             Err(_) => continue,
         };
-        let udp = match std::net::UdpSocket::bind(("127.0.0.1", port)) {
-            Ok(s) => s,
+        let tcp = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
             Err(_) => continue,
         };
         {
