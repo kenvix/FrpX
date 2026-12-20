@@ -1735,6 +1735,10 @@ mod tests {
     /// 协商了 v1 `udp_large` 的客户端能用 binary 帧承载 65,507 B 的访客 UDP 数据报，
     /// 回程同样不被 10,240 截断。
     #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS 默认 net.inet.udp.maxdgram=9216，访客侧无法发送 65,507 B 的 UDP 数据报（EMSGSIZE）；Linux/Windows 覆盖该上限"
+    )]
     async fn udp_proxy_session_v1_udp_large_relays_65507_end_to_end() {
         let registry = Arc::new(Registry::unlimited());
         let caps = frpx_common::frp::msg::FrpxCaps {
