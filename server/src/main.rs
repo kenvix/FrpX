@@ -3159,13 +3159,18 @@ mod tests {
             ("::", "0.0.0.0"),
             ("::", "127.0.0.1"),
             ("127.0.0.1", "::"),
-            ("0.0.0.0", "::1"),
-            ("::1", "0.0.0.0"),
         ] {
             assert_eq!(
                 bind_hosts_overlap(a, b, udp),
                 !bsd_v6only,
-                "macOS/BSD UDP 跨族 {a} -> {b}：BSD v6only=1 应允许，macOS 双栈应冲突"
+                "macOS/BSD UDP 跨族 {a} -> {b}：通配 :: 在 BSD v6only=1 允许共存，macOS 双栈冲突"
+            );
+        }
+        // `0.0.0.0` 只占 IPv4，不覆盖 IPv6 具体地址 `::1`；macOS 与 BSD 都允许。
+        for (a, b) in [("0.0.0.0", "::1"), ("::1", "0.0.0.0")] {
+            assert!(
+                !bind_hosts_overlap(a, b, udp),
+                "macOS/BSD UDP 跨族 {a} -> {b}：IPv4 通配不覆盖 IPv6 具体地址"
             );
         }
     }
