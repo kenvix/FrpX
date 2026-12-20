@@ -594,12 +594,15 @@ fn all_management_actions_missing_service_report_clear_error() {
             text(&out)
         );
         let msg = text(&out);
+        // RUST_BACKTRACE=1 时 anyhow 会附加栈回溯；栈帧里的 `panicking`
+        // 不等于错误正文，只检查回溯之前的诊断文本。
+        let diagnostic = msg.split("Stack backtrace:").next().unwrap_or(&msg);
         assert!(
-            msg.contains(&name) && msg.contains("不存在"),
+            diagnostic.contains(&name) && diagnostic.contains("不存在"),
             "`service {action}` 应清晰报告服务不存在：\n{msg}"
         );
         assert!(
-            !msg.to_lowercase().contains("panic"),
+            !diagnostic.to_lowercase().contains("panic"),
             "`service {action}` 不应 panic：\n{msg}"
         );
     }
