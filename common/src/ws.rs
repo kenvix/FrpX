@@ -2706,6 +2706,12 @@ mod tests {
                 .await
                 .expect("服务端读客户端 outbox");
             assert_eq!(got, expect_outbox, "反向字节流必须逐字节无损");
+            let mut close_probe = [0u8; 1];
+            let n = server
+                .read(&mut close_probe)
+                .await
+                .expect("服务端等待客户端关闭");
+            assert_eq!(n, 0, "客户端 shutdown 后服务端应读到 EOF");
         });
 
         // 用 split + join 让读写两半分别获得调度；手写单线程 poll 循环在测试

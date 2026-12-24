@@ -57,11 +57,8 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn closed_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind 临时端口");
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    port
+fn reserve_loopback_listener() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").expect("保留本机回环端口")
 }
 
 fn read_lossy(path: &Path) -> String {
@@ -269,9 +266,12 @@ fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
     };
 
     let dir = unique_dir("same-stamp");
-    let control_port = closed_port();
-    let https_port = closed_port();
-    let web_port = closed_port();
+    let control_listener = reserve_loopback_listener();
+    let control_port = control_listener.local_addr().expect("读取控制端口").port();
+    let https_listener = reserve_loopback_listener();
+    let https_port = https_listener.local_addr().expect("读取 HTTPS 端口").port();
+    let web_listener = reserve_loopback_listener();
+    let web_port = web_listener.local_addr().expect("读取面板端口").port();
     let backend_port = spawn_http_backend();
     let (c1_pem, c2_pem, key_pem, c1_der, c2_der) = same_size_cert_pair();
 
@@ -333,6 +333,8 @@ fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
         .stdout(Stdio::from(fs::File::create(&server_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&server_err).unwrap()));
     hide_window(&mut srv_cmd);
+    drop(control_listener);
+    drop(https_listener);
     let _srv = KillOnDrop(srv_cmd.spawn().expect("启动 frpx-server"));
 
     let mut cli_cmd = Command::new(CLIENT_BIN);
@@ -342,6 +344,7 @@ fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
         .stdout(Stdio::from(fs::File::create(&client_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&client_err).unwrap()));
     hide_window(&mut cli_cmd);
+    drop(web_listener);
     let _cli = KillOnDrop(cli_cmd.spawn().expect("启动 frpx-client"));
 
     let dump_logs = || {
