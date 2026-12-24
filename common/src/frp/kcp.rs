@@ -38,13 +38,14 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UdpSocket,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::mpsc::{self, UnboundedReceiver},
     time::interval,
 };
+use tokio_util::sync::PollSender;
 
 use crate::frp::kcp_fec::{self, FecDecoder, FecEncoder, FecPayload};
 use crate::util::RateLimited;
@@ -142,6 +143,12 @@ impl Seg {
         }
     }
 
+    fn datagram(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(HEADER + self.data.len());
+        self.encode(&mut buf);
+        buf
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.conv.to_le_bytes());
         out.push(self.cmd);
@@ -155,58 +162,49 @@ impl Seg {
     }
 }
 
-/// 从一个数据报里切出所有段（KCP 允许一个 UDP 包里装多个段）。
-fn decode_segs(pkt: &[u8]) -> Result<Vec<Seg>, KcpError> {
-    let mut segs = Vec::new();
-    let mut i = 0usize;
-    while i + HEADER <= pkt.len() {
-        let conv = u32::from_le_bytes(pkt[i..i + 4].try_into().unwrap());
-        let cmd = pkt[i + 4];
-        let frg = pkt[i + 5];
-        let wnd = u16::from_le_bytes(pkt[i + 6..i + 8].try_into().unwrap());
-        let ts = u32::from_le_bytes(pkt[i + 8..i + 12].try_into().unwrap());
-        let sn = u32::from_le_bytes(pkt[i + 12..i + 16].try_into().unwrap());
-        let una = u32::from_le_bytes(pkt[i + 16..i + 20].try_into().unwrap());
-        let len = u32::from_le_bytes(pkt[i + 20..i + 24].try_into().unwrap()) as usize;
-        i += HEADER;
-        if pkt.len() - i < len {
+/// 先检查所有段的长度和会话号，再依次借用载荷。
+fn visit_segments(
+    mut pkt: &[u8],
+    conv: Option<u32>,
+    mut visit: impl FnMut(Seg, &[u8]),
+) -> Result<(), KcpError> {
+    if pkt.len() < HEADER {
+        return Err(KcpError::TooShort);
+    }
+    let mut rest = pkt;
+    while rest.len() >= HEADER {
+        let len = u32::from_le_bytes(rest[20..24].try_into().unwrap()) as usize;
+        if len > rest.len() - HEADER {
             return Err(KcpError::Truncated);
         }
-        // **单段数据长度不得超过 MTU**。
-        //
-        // `len` 是 u32 字段，原先只受"实际数据报长度"约束 ——
-        // 一个 65507 字节的 UDP 数据报就能塞进一个 65507 字节的段。
-        // 正常的 KCP 实现里单段 data 绝不会超过 MTU（默认 1400），
-        // 这里按 MTU 收紧，把"用巨段撑爆接收队列"这条路一并堵掉。
-        //
-        // 与 `recv()` 里的总长上限是**两层**：这一层挡住巨段，
-        // 那一层挡住"很多正常段拼成巨消息"。
         if len > IKCP_MTU_DEF {
             return Err(KcpError::SegTooLarge {
                 len,
                 mtu: IKCP_MTU_DEF,
             });
         }
-        segs.push(Seg {
-            conv,
-            cmd,
-            frg,
-            wnd,
-            ts,
-            sn,
-            una,
-            data: pkt[i..i + len].to_vec(),
-            resendts: 0,
-            rto: 0,
-            fastack: 0,
-            xmit: 0,
-        });
-        i += len;
+        if conv.is_some_and(|id| id != u32::from_le_bytes(rest[..4].try_into().unwrap())) {
+            return Err(KcpError::WrongConv);
+        }
+        rest = &rest[HEADER + len..];
     }
-    if segs.is_empty() {
-        return Err(KcpError::TooShort);
+
+    while pkt.len() >= HEADER {
+        let len = u32::from_le_bytes(pkt[20..24].try_into().unwrap()) as usize;
+        let seg = Seg {
+            conv: u32::from_le_bytes(pkt[..4].try_into().unwrap()),
+            cmd: pkt[4],
+            frg: pkt[5],
+            wnd: u16::from_le_bytes(pkt[6..8].try_into().unwrap()),
+            ts: u32::from_le_bytes(pkt[8..12].try_into().unwrap()),
+            sn: u32::from_le_bytes(pkt[12..16].try_into().unwrap()),
+            una: u32::from_le_bytes(pkt[16..20].try_into().unwrap()),
+            ..Seg::new(Vec::new())
+        };
+        visit(seg, &pkt[HEADER..HEADER + len]);
+        pkt = &pkt[HEADER + len..];
     }
-    Ok(segs)
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -338,7 +336,7 @@ impl Kcp {
         self.mss
     }
 
-    /// 还有多少字节没被对端确认（写侧积压）。
+    /// 发送队列中尚未发送或尚未收到确认的段数。
     pub fn waitsnd(&self) -> usize {
         self.snd_buf.len() + self.snd_queue.len()
     }
@@ -393,7 +391,7 @@ impl Kcp {
         }
     }
 
-    /// 立即刷一次（不等定时器），用于刚写完想马上发出去的场景。
+    /// 立即生成待发送的数据报。
     pub fn flush_now(&mut self, current: u32) {
         self.current = current;
         self.flush();
@@ -401,52 +399,12 @@ impl Kcp {
 
     /// 收到一个 UDP 数据报。
     pub fn input(&mut self, pkt: &[u8]) -> Result<(), KcpError> {
-        let segs = decode_segs(pkt)?;
-        for seg in segs {
-            if seg.conv != self.conv {
-                return Err(KcpError::WrongConv);
-            }
-            self.handle_seg(&seg);
-        }
-        Ok(())
+        visit_segments(pkt, Some(self.conv), |seg, payload| {
+            self.handle_seg(seg, payload)
+        })
     }
 
-    /// 取出一条完整的应用消息；没有拼完整的就返回 `None`。
-    ///
-    /// **接收侧补上消息大小上限**。
-    ///
-    /// # 问题
-    ///
-    /// **发送侧有上限、接收侧没有** —— 又一处"同一语义只加固了一半"：
-    ///
-    /// | 侧 | 代码 | 行为 |
-    /// |---|---|---|
-    /// | 发送 | `encode_segs` 的 `if count > 255 { return 0; }` | 有上限 |
-    /// | 接收 | 本函数 | **无上限** |
-    ///
-    /// 真实上界（审计报告自算，我核对一致）：
-    /// * 队列段数受 `rcv_wnd` 约束，标准值 **128**；
-    /// * 单段 `data` 只受**实际 UDP 数据报**长度约束（≈ 65507 字节）；
-    /// * ⇒ 单会话累计 ≈ **128 × 65507 ≈ 8 MB**，且下面 `Vec::with_capacity`
-    ///   会**再复制一份** ⇒ 峰值约 2×。
-    ///
-    /// 而 `KcpListener::accept` 对**任意源地址**无条件建会话、无鉴权
-    /// （`conv` 由发起方自定）⇒ 攻击者从多个源 IP 各发一个数据报即可
-    /// 建立大量会话，每个都吃掉这些内存。
-    ///
-    /// # 为什么是 Medium 而不是 High（审计报告主动下调，我同意）
-    ///
-    /// 1. **1:1 占用，非放大** —— `rcv_queue` 装的是实际收到的数据，
-    ///    攻击者要占用 8MB 就得真的发 8MB；
-    /// 2. **KCP 默认不启用**（需显式配 `kcpBindPort`）。
-    ///
-    /// # 上限取值
-    ///
-    /// 取 64 KiB，与 `http_relay::MAX_HEAD` 同量级，且**远大于** frp 实际
-    /// 会用 KCP 承载的单条消息（KCP 在这里只是控制连接的传输层，
-    /// 消息都是小 JSON；真正的数据面走工作连接）。
-    /// 超限时**清空接收队列**并返回 `None`：这条流已经不可信，
-    /// 继续拼下去只会让攻击者拿到更多内存。
+    /// 取出一条完整的应用消息。重组前检查总长度，超限时清空接收队列。
     pub fn recv(&mut self) -> Option<Vec<u8>> {
         // 先确认有一条**完整**的消息（最后一片的 frg == 0）
         let complete = {
@@ -480,85 +438,101 @@ impl Kcp {
             return None;
         }
 
-        let mut out = Vec::with_capacity(complete);
-        while let Some(s) = self.rcv_queue.pop_front() {
-            let last = s.frg == 0;
-            out.extend_from_slice(&s.data);
-            if last {
-                break;
+        let was_full = self.rcv_queue.len() >= self.rcv_wnd as usize;
+        let out = if self.rcv_queue.front()?.frg == 0 {
+            self.rcv_queue.pop_front()?.data
+        } else {
+            let mut out = Vec::with_capacity(complete);
+            while let Some(s) = self.rcv_queue.pop_front() {
+                out.extend_from_slice(&s.data);
+                if s.frg == 0 {
+                    break;
+                }
+            }
+            out
+        };
+        if was_full {
+            self.promote_received();
+            if self.wnd_unused() > 0 {
+                self.probe |= IKCP_ASK_TELL;
             }
         }
         Some(out)
     }
 
-    // -----------------------------------------------------------------------
+    fn promote_received(&mut self) {
+        while self.rcv_queue.len() < self.rcv_wnd as usize
+            && self.rcv_buf.front().is_some_and(|s| s.sn == self.rcv_nxt)
+        {
+            self.rcv_queue.push_back(self.rcv_buf.pop_front().unwrap());
+            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        }
+    }
 
-    fn handle_seg(&mut self, seg: &Seg) {
+    fn handle_seg(&mut self, mut seg: Seg, payload: &[u8]) {
         self.rmt_wnd = seg.wnd as u32;
 
-        // 1) UNA：对端说"这些我都收到了"
-        // UNA 的语义是"我已经收到了 una 之前的**所有**段"，
-        // 所以 sn == una 的那一段**还没被确认**，绝不能一起删掉 ——
-        // 早先这里写成 `> 0`（保留 sn > una），正好把对端最缺的那一段
-        // 当已确认丢出 snd_buf，于是它永远不会被重传，整条流就此卡死。
-        self.snd_buf
-            .retain(|s| i32_from(s.sn.wrapping_sub(seg.una)) >= 0);
-        // snd_una 只能前进（u32 会回绕，不能直接用 max 比大小）
-        if i32_from(seg.una.wrapping_sub(self.snd_una)) > 0 {
-            self.snd_una = seg.una;
+        // 发送队列按序号排列。累计确认只需移除队首已确认的段。
+        let advance = seg.una.wrapping_sub(self.snd_una);
+        if advance != 0 && advance <= self.snd_nxt.wrapping_sub(self.snd_una) {
+            while self
+                .snd_buf
+                .front()
+                .is_some_and(|s| i32_from(s.sn.wrapping_sub(seg.una)) < 0)
+            {
+                self.snd_buf.pop_front();
+            }
+            self.snd_una = self.snd_buf.front().map_or(self.snd_nxt, |s| s.sn);
         }
 
         match seg.cmd {
             IKCP_CMD_ACK => {
-                // 2) RTT 采样
                 let rtt = self.current.wrapping_sub(seg.ts);
                 if rtt < 0x8000_0000 {
                     self.update_rtt(rtt);
                 }
-                // 3) 摘掉被确认的那一段，并给它之后的所有段记一次 fastack
-                if let Some(pos) = self.snd_buf.iter().position(|s| s.sn == seg.sn) {
-                    self.snd_buf.remove(pos);
+                // 只有首次确认较新的段时，才为前面尚未收到确认的段累计快速重传次数。
+                let offset = seg.sn.wrapping_sub(self.snd_una);
+                if offset >= self.snd_nxt.wrapping_sub(self.snd_una) {
+                    return;
                 }
-                let sn = seg.sn;
-                for s in self.snd_buf.iter_mut() {
-                    if i32_from(s.sn.wrapping_sub(sn)) > 0 {
-                        s.fastack += 1;
-                    } else {
-                        break;
+                if offset == 0 {
+                    self.snd_buf.pop_front();
+                    self.snd_una = self.snd_buf.front().map_or(self.snd_nxt, |s| s.sn);
+                } else if let Ok(pos) = self
+                    .snd_buf
+                    .binary_search_by_key(&offset, |s| s.sn.wrapping_sub(self.snd_una))
+                {
+                    self.snd_buf.remove(pos);
+                    if self.fastresend != 0 {
+                        for earlier in self.snd_buf.iter_mut().take(pos) {
+                            if i32_from(seg.ts.wrapping_sub(earlier.ts)) >= 0 {
+                                earlier.fastack = earlier.fastack.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
             IKCP_CMD_PUSH => {
-                // 4) 落在接收窗口内且是新的 → 收下，排 ACK
-                let sn = seg.sn;
-                if i32_from(sn.wrapping_sub(self.rcv_nxt.wrapping_add(self.rcv_wnd))) < 0
-                    && i32_from(sn.wrapping_sub(self.rcv_nxt)) >= 0
-                {
-                    self.acklist.push((sn, seg.ts));
-                    if i32_from(sn.wrapping_sub(self.rcv_nxt)) >= 0 {
-                        // 按 sn 升序插入 rcv_buf（去重）
-                        if !self.rcv_buf.iter().any(|s| s.sn == sn) {
-                            let mut new = seg.clone();
-                            new.resendts = 0;
-                            let pos = self
-                                .rcv_buf
-                                .iter()
-                                .position(|s| i32_from(s.sn.wrapping_sub(sn)) > 0)
-                                .unwrap_or(self.rcv_buf.len());
-                            self.rcv_buf.insert(pos, new);
-                        }
-                        // 把连续的部分搬到 rcv_queue
-                        while let Some(front) = self.rcv_buf.front() {
-                            if front.sn != self.rcv_nxt
-                                || self.rcv_queue.len() >= self.rcv_wnd as usize
-                            {
-                                break;
-                            }
-                            let s = self.rcv_buf.pop_front().unwrap();
-                            self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                            self.rcv_queue.push_back(s);
-                        }
+                let offset = seg.sn.wrapping_sub(self.rcv_nxt);
+                if offset < self.rcv_wnd {
+                    self.acklist.push((seg.sn, seg.ts));
+                    // 顺序到达时直接进入应用接收队列。只有乱序或窗口已满时才暂存。
+                    if offset == 0 && self.rcv_queue.len() < self.rcv_wnd as usize {
+                        seg.data.extend_from_slice(payload);
+                        self.rcv_queue.push_back(seg);
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                        self.promote_received();
+                    } else if let Err(pos) = self
+                        .rcv_buf
+                        .binary_search_by_key(&offset, |s| s.sn.wrapping_sub(self.rcv_nxt))
+                    {
+                        seg.data.extend_from_slice(payload);
+                        self.rcv_buf.insert(pos, seg);
                     }
+                } else if self.rcv_nxt.wrapping_sub(seg.sn) <= self.rcv_wnd {
+                    // 对端可能因确认报文丢失而重发已经交付的段。
+                    self.acklist.push((seg.sn, seg.ts));
                 }
             }
             IKCP_CMD_WASK => self.probe |= IKCP_ASK_TELL,
@@ -610,12 +584,13 @@ impl Kcp {
         let current = self.current;
 
         // ---- 1) ACK ----
-        for (sn, ts) in std::mem::take(&mut self.acklist) {
+        let ack_wnd = self.wnd_unused() as u16;
+        for (sn, ts) in self.acklist.drain(..) {
             let seg = Seg {
                 conv: self.conv,
                 cmd: IKCP_CMD_ACK,
                 frg: 0,
-                wnd: self.wnd_unused() as u16,
+                wnd: ack_wnd,
                 ts,
                 sn,
                 una: self.rcv_nxt,
@@ -625,7 +600,7 @@ impl Kcp {
                 fastack: 0,
                 xmit: 0,
             };
-            self.emit(&seg);
+            self.out.push_back(seg.datagram());
         }
 
         // ---- 2) 对端窗口为 0 时定期探测 ----
@@ -731,7 +706,6 @@ impl Kcp {
         let rtomin = if nodelay { 0 } else { rx_rto >> 3 };
         let mut lost = false;
         let mut change = 0u32;
-        let mut to_emit: Vec<Seg> = Vec::new();
 
         for seg in self.snd_buf.iter_mut() {
             let mut needsend = false;
@@ -769,11 +743,8 @@ impl Kcp {
                 seg.ts = current;
                 seg.wnd = wnd;
                 seg.una = rcv_nxt;
-                to_emit.push(seg.clone());
+                self.out.push_back(seg.datagram());
             }
-        }
-        for s in &to_emit {
-            self.emit(s);
         }
 
         // ---- 6) 收缩窗口 / 判死链 ----
@@ -792,9 +763,7 @@ impl Kcp {
     }
 
     fn emit(&mut self, seg: &Seg) {
-        let mut buf = Vec::with_capacity(HEADER + seg.data.len());
-        seg.encode(&mut buf);
-        self.out.push_back(buf);
+        self.out.push_back(seg.datagram());
     }
 }
 
@@ -820,21 +789,13 @@ const READ_BUF: usize = 2048;
 /// 内部起一个驱动任务：定时 `update`、收发数据报、把拼好的消息交给读端。
 /// `Drop` 时会 abort 驱动任务，socket 随之归还。
 pub struct KcpStream {
-    /// 驱动 → 应用：已经拼完整的应用数据。
-    rx: UnboundedReceiver<Bytes>,
-    /// 上一次取出来但**没读完**的剩余部分。
-    ///
-    /// KCP 一次 `recv` 交出的是一整条应用层消息（可能几 KB），而调用方
-    /// 完全可能只读 1 个字节（服务端探测 yamux 版本字节就是这么干的）。
-    /// 早先这里直接按 `buf.remaining()` 截断、多出来的丢掉 —— 于是 frp 的
-    /// 8 字节魔术字被读走 1 个、丢了 7 个，握手永远等不齐，表现是**静默卡死**。
-    /// 字节流语义必须跟 TcpStream 一致：读多少算多少，剩下的留着下次给。
+    /// 接收队列满时由 KCP 窗口向对端传递背压。
+    rx: mpsc::Receiver<Vec<u8>>,
+    /// 一次读取未能交付的剩余数据。
     pending: Bytes,
-    /// 应用 → 驱动：待发送的应用数据。
-    tx: mpsc::Sender<Bytes>,
+    /// 队列已满时复用正在等待的发送许可。
+    tx: PollSender<Vec<u8>>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// 独占 socket 时的收包任务（服务端共享端口时没有它）。
-    reader: Option<tokio::task::JoinHandle<()>>,
     /// 会话结束时回调（服务端用它把对端从会话表里摘掉）。
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -842,9 +803,6 @@ pub struct KcpStream {
 impl Drop for KcpStream {
     fn drop(&mut self) {
         if let Some(t) = self.task.take() {
-            t.abort();
-        }
-        if let Some(t) = self.reader.take() {
             t.abort();
         }
         if let Some(f) = self.on_drop.take() {
@@ -880,10 +838,14 @@ impl KcpStream {
         conv: u32,
         first: Option<Vec<u8>>,
     ) -> Self {
-        // 独占 socket：起一个收包任务把数据报喂给驱动
-        let (pkt_tx, pkt_rx) = mpsc::unbounded_channel::<(std::net::SocketAddr, Bytes)>();
-        let reader = spawn_reader(Arc::clone(&sock), pkt_tx);
-        Self::drive(sock, candidates, conv, first, pkt_rx, Some(reader), None)
+        Self::drive(
+            sock,
+            candidates,
+            conv,
+            first,
+            PacketSource::Direct(Box::new([0; READ_BUF])),
+            None,
+        )
     }
 
     /// 服务端（**多个会话共享一个 UDP 端口**）用。
@@ -899,17 +861,22 @@ impl KcpStream {
         pkt_rx: UnboundedReceiver<(std::net::SocketAddr, Bytes)>,
         on_drop: Box<dyn FnOnce() + Send>,
     ) -> Self {
-        Self::drive(sock, &[peer], conv, first, pkt_rx, None, Some(on_drop))
+        Self::drive(
+            sock,
+            &[peer],
+            conv,
+            first,
+            PacketSource::External(pkt_rx),
+            Some(on_drop),
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn drive(
         sock: Arc<UdpSocket>,
         candidates: &[std::net::SocketAddr],
         conv: u32,
         first: Option<Vec<u8>>,
-        mut pkt_rx: UnboundedReceiver<(std::net::SocketAddr, Bytes)>,
-        reader: Option<tokio::task::JoinHandle<()>>,
+        mut pkt_rx: PacketSource,
         on_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
         // 与官方一致的参数：MTU 1350（含 8 字节 FEC 头）、nodelay(1, 20, 2, 1)。
@@ -923,8 +890,8 @@ impl KcpStream {
         let cands: Vec<std::net::SocketAddr> = candidates.to_vec();
         let fallback: std::net::SocketAddr = "127.0.0.1:0".parse().expect("硬编码地址必然合法");
         let mut peer = cands.first().copied().unwrap_or(fallback);
-        let (app_tx, app_rx) = mpsc::unbounded_channel();
-        let (net_tx, mut net_rx) = mpsc::channel::<Bytes>(64);
+        let (app_tx, app_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (net_tx, mut net_rx) = mpsc::channel::<Vec<u8>>(64);
 
         let task = tokio::spawn(async move {
             let mut tick = interval(TICK);
@@ -932,16 +899,33 @@ impl KcpStream {
             let mut idx = 0usize;
             let mut locked = false;
             let mut last_switch = std::time::Instant::now();
+            let mut pending = None;
             loop {
-                // 先把 KCP 想发的东西全发出去
-                pump(&mut kcp, &mut fec_encoder, &sock, &peer).await;
-                tokio::select! {
-                    Some(data) = net_rx.recv() => {
-                        if kcp.send(&data) == 0 { continue; }
+                // 等待应用读取时继续处理确认报文、重传和窗口通知。
+                while pending.is_none() {
+                    let Some(msg) = kcp.recv() else { break };
+                    if msg.is_empty() {
+                        continue;
                     }
-                    pkt = pkt_rx.recv() => {
-                        // 数据报来源：独占模式下是自己的收包任务，
-                        // 服务端共享端口模式下是 `KcpListener` 按源地址分派过来的。
+                    match app_tx.try_send(msg) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(msg)) => pending = Some(msg),
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                }
+                tokio::select! {
+                    permit = app_tx.reserve(), if pending.is_some() => {
+                        let Ok(permit) = permit else { return };
+                        permit.send(pending.take().expect("pending message"));
+                    }
+                    Some(data) = net_rx.recv(), if kcp.waitsnd() < 2 * kcp.snd_wnd as usize => {
+                        if data.len() <= kcp.mss {
+                            kcp.snd_queue.push_back(Seg::new(data));
+                        } else {
+                            kcp.send(&data);
+                        }
+                    }
+                    pkt = pkt_rx.recv(&sock) => {
                         let Some((from, data)) = pkt else {
                             return; // 收包侧没了，这条会话也就结束了
                         };
@@ -959,19 +943,11 @@ impl KcpStream {
                         }
                         // FEC 数据分片直接交给 KCP；校验分片可能触发 RS 恢复，
                         // 恢复出的 KCP 报文也在这里一并喂进去。裸 KCP 原样放行。
-                        if feed_datagram(&mut kcp, &mut fec, &data) == 0 {
+                        if feed_datagram(&mut kcp, &mut fec, data.as_ref()) == 0 {
                             continue;
-                        }
-                        while let Some(msg) = kcp.recv() {
-                            if app_tx.send(Bytes::from(msg)).is_err() { return; }
                         }
                     }
                     _ = tick.tick() => {
-                        kcp.update(ms_since(&start));
-                        if kcp.dead {
-                            debug_dead();
-                            return;
-                        }
                         // 还没人对答：换下一个候选端口再试一轮
                         if !locked && cands.len() > 1 && last_switch.elapsed() >= CANDIDATE_SWITCH
                         {
@@ -981,126 +957,78 @@ impl KcpStream {
                         }
                     }
                 }
-                // 应用数据 / ACK 都要尽快落地，不等下一个 tick
                 kcp.update(ms_since(&start));
-                pump(&mut kcp, &mut fec_encoder, &sock, &peer).await;
-                while let Some(msg) = kcp.recv() {
-                    if app_tx.send(Bytes::from(msg)).is_err() {
-                        return;
-                    }
+                if kcp.dead {
+                    debug_dead();
+                    return;
                 }
+                pump(&mut kcp, &mut fec_encoder, &sock, &peer).await;
             }
         });
 
         Self {
             rx: app_rx,
             pending: Bytes::new(),
-            tx: net_tx,
+            tx: PollSender::new(net_tx),
             task: Some(task),
-            reader,
             on_drop,
         }
     }
 }
 
-/// 独占 socket 时的收包任务：把收到的每个数据报连同源地址交给驱动。
-fn spawn_reader(
-    sock: Arc<UdpSocket>,
-    tx: UnboundedSender<(std::net::SocketAddr, Bytes)>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; READ_BUF];
-        loop {
-            match sock.recv_from(&mut buf).await {
-                Ok((n, from)) => {
-                    if tx.send((from, Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                        return;
-                    }
-                }
-                Err(e) if transient(&e) => continue,
-                Err(_) => return,
-            }
-        }
-    })
+type RoutedPacket = (std::net::SocketAddr, Bytes);
+
+/// 独占套接字直接读取到可复用缓冲区。共享监听器和外部调用方通过队列移交数据报。
+enum PacketSource {
+    Direct(Box<[u8; READ_BUF]>),
+    Shared(mpsc::Receiver<RoutedPacket>),
+    External(UnboundedReceiver<RoutedPacket>),
 }
 
-// ---------------------------------------------------------------------------
-// 服务端监听：一个 UDP 端口上接多条 KCP 会话
-// ---------------------------------------------------------------------------
+enum Packet<'a> {
+    Direct(&'a [u8]),
+    Routed(Bytes),
+}
 
-/// 服务端侧的 KCP 监听（对应官方 frps 的 `kcpBindPort`）。
-///
-/// 与 TCP 不同：一个 UDP 端口要同时服务**多个客户端**，所以收包只能有一个
-/// 地方做 —— 这里统一 `recv_from`，再按源地址把数据报分派给对应会话。
-/// 要是让每条会话各自 `recv_from`，属于别人的数据报会被某条会话"抢到又丢掉"，
-/// 症状是客户端随机卡死、极难复现。
-/// 一条会话的收包队列：`KcpListener` 往这里投递属于该会话的数据报。
-type SessionTx = UnboundedSender<(std::net::SocketAddr, Bytes)>;
+impl AsRef<[u8]> for Packet<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Direct(data) => data,
+            Self::Routed(data) => data,
+        }
+    }
+}
+
+impl PacketSource {
+    async fn recv(&mut self, sock: &UdpSocket) -> Option<(std::net::SocketAddr, Packet<'_>)> {
+        let (from, data) = match self {
+            Self::Direct(buf) => loop {
+                match sock.recv_from(&mut buf[..]).await {
+                    Ok((n, from)) => return Some((from, Packet::Direct(&buf[..n]))),
+                    Err(e) if transient(&e) => continue,
+                    Err(_) => return None,
+                }
+            },
+            Self::Shared(rx) => rx.recv().await?,
+            Self::External(rx) => rx.recv().await?,
+        };
+        Some((from, Packet::Routed(data)))
+    }
+}
+
+/// 共享端口上单个会话最多暂存两个接收窗口的数据报。
+const SESSION_PACKETS: usize = IKCP_WND_RCV as usize * 2;
+type SessionTx = mpsc::Sender<RoutedPacket>;
 /// 源地址 → 会话收包队列。
 type SessionTable = Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, SessionTx>>>;
 
-/// **KCP 会话表的条数上限**。
-///
-/// # 为什么必须有
-///
-/// `KcpListener::accept` 对**任意 UDP 源地址/端口**无条件建会话
-/// （会话表的键是 `from`，**含源端口**），而且**没有任何条数上限**。
-/// 每个会话要占：HashMap 条目 + 一条 tokio task + 一个 unbounded channel + 缓冲区。
-///
-/// # 实测（`tmp/audit9/c/c9_1b_kcp_cost.py` / `c9_1c_decisive.py`）
-///
-/// 单会话成本 ≈ **15.3 KB**，成本曲线**严格线性、无拐点**：
-///
-/// | 会话数 | 峰值内存 | 每会话 |
-/// |---|---|---|
-/// | 1000 | 23.4 MB | 16.6 KB |
-/// | 5000 | 82.7 MB | 15.5 KB |
-/// | 15080 | **233.2 MB** | 15.3 KB |
-///
-/// 持续灌 20 秒（每包 **25 字节**）：
-///
-/// ```text
-/// 上行 757 KB（31000 个包）⇒ 内存峰值 238.0 MB（增量 +230.7 MB）
-/// 放大比 = 312×（1 字节上行 → 312 字节内存）
-/// ```
-///
-/// ⇒ **一个 25 字节的 UDP 包换来 15 KB 内存，放大 312 倍。**
-///   服务端不会崩溃（`alive=True`），危害是**内存耗尽**。
-///
-/// # 代码注释原先的定级依据是错的
-///
-/// 上面 `rcv_queue` 那段注释写着「**1:1 占用，非放大** —— 攻击者要占用 8MB
-/// 就得真的发 8MB」。那个算法只算了"会话里堆的数据"（确实是 1:1），
-/// **漏掉了会话本身的开销**。实测放大比是 312×，不是 1:1。
-///
-/// 真正让它是"中危而非高危"的理由是**另一条**：**KCP 默认不启用**
-/// （需显式配 `kcpBindPort`）。这一条注释写对了，但第一条论据必须更正。
-///
-/// # 取值
-///
-/// 1024。理由：
-/// * 正常部署里 "同时有 1024 条 KCP 控制连接" 已经远超任何真实规模
-///   （KCP 只是控制连接的传输层，一条客户端一条连接）；
-/// * 1024 × 15.3 KB ≈ **15 MB** 峰值，可接受；
-/// * 超限时**丢弃新会话**（不回包）—— 让发起方按 KCP 自己的重传超时放弃，
-///   不引入新的协议语义。
-///
-/// 为什么**不**按源 IP 限：同一 NAT 后面可能有多个合法客户端，
-///   按 IP 限会误伤。按**总量**限才只影响"超出容量的那部分"。
+/// 每个监听器默认最多保留 1,024 个会话。达到上限后继续处理已建立会话的数据报。
 pub const MAX_KCP_SESSIONS: usize = 1024;
 
-/// 会话表上限的**安全下限**。
-///
-/// 这个值直接决定内存上界（`max × 15.3 KB`），配得过低会让 KCP 立刻不可用：
-/// 第 N+1 条连接会被静默丢弃，表现为"配了 KCP 但客户端连不上"。
-/// 64 条 ≈ 1 MB 峰值，是任何真实部署都够用的最小值。
+/// 会话数上限的最小可配置值。
 pub const MIN_KCP_SESSIONS: usize = 64;
 
-/// 会话表打满后"丢弃新会话"日志的折叠器。
-///
-/// 该分支**按被丢弃的数据报数触发**、与 `max_sessions` **无关** —— 不折叠
-/// 就能被未认证对手以灌包速率无限刷 debug 日志。与 A-1 的连接失败日志
-/// 同一套工具：每窗口配额 + 压制计数汇总。
+/// 限制容量不足时的日志频率，定期汇总其余事件的数量。
 static KCP_DROP_LOG: RateLimited = RateLimited::with_reporting(5, Duration::from_secs(10));
 
 pub struct KcpListener {
@@ -1174,43 +1102,28 @@ impl KcpListener {
             if n < HEADER {
                 continue;
             }
-            let existing = {
-                let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                g.get(&from).cloned()
-            };
-            if let Some(tx) = existing {
-                if tx.send((from, Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                    // 驱动已经退出但还没来得及摘掉：顺手清理，下一轮重新认作新会话
-                    let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    g.remove(&from);
-                }
-                continue;
-            }
-            // 新会话：conv 由发起方定。FEC 数据分片的 conv 在 8 字节 FEC 头
-            // 之后（kcp-go `Listener.packetInput` 同样从那里取），裸 KCP 则
-            // 直接是前 4 字节。
-            let Some(conv) = conversation_id(&buf[..n]) else {
-                continue;
-            };
-            let (tx, rx) = mpsc::unbounded_channel();
-            {
+            let (conv, rx, identity) = {
                 let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                // **会话表必须封顶**。
-                //
-                // 超过上限时**丢弃这个数据报**（不回包、不建会话）：
-                // * 让发起方按 KCP 自己的重传超时放弃，不引入新的协议语义；
-                // * **不动已有会话** —— 上限满了不影响正在服务的那些连接；
-                // * 不按源 IP 限（同一 NAT 后可能有多个合法客户端，按 IP 会误伤）。
-                //
-                // 实测依据见 [`MAX_KCP_SESSIONS`] 的文档注释：
-                // 单会话 ≈ 15.3 KB，25 字节的包换 15 KB 内存，**放大 312×**。
+                if let Some(tx) = g.get(&from).cloned() {
+                    drop(g);
+                    match tx.try_reserve() {
+                        Ok(permit) => permit.send((from, Bytes::copy_from_slice(&buf[..n]))),
+                        // 单个会话积压时继续处理其他会话，丢失的数据由 KCP 重传。
+                        Err(mpsc::error::TrySendError::Full(())) => {}
+                        Err(mpsc::error::TrySendError::Closed(())) => {
+                            let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.get(&from).is_some_and(|active| active.same_channel(&tx)) {
+                                g.remove(&from);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // 在同一次加锁期间完成查询和注册，避免并发 accept 创建重复会话。
+                let Some(conv) = conversation_id(&buf[..n]) else {
+                    continue;
+                };
                 if g.len() >= self.max_sessions {
-                    // 与"非 KCP 数据报"同一处理：静默丢弃（不回包）。
-                    //
-                    // 这条路径**按被丢弃的数据报数触发**、与
-                    // `max_sessions` 无关 —— 原先自注"日志量受 max_sessions
-                    // 约束"不成立，未认证对手保持灌包就能无限刷 debug 日志。
-                    // 已改用 `RateLimited` 折叠（配额 + 压制计数汇总）。
                     let (ok, suppressed) = KCP_DROP_LOG.allow_with_metadata();
                     if ok {
                         tracing::debug!(
@@ -1223,19 +1136,25 @@ impl KcpListener {
                     }
                     continue;
                 }
+                let (tx, rx) = mpsc::channel(SESSION_PACKETS);
+                let identity = tx.downgrade();
                 g.insert(from, tx);
-            }
+                (conv, rx, identity)
+            };
             let sessions = Arc::clone(&self.sessions);
-            let stream = KcpStream::spawn_served(
+            let stream = KcpStream::drive(
                 Arc::clone(&self.sock),
-                from,
+                &[from],
                 conv,
                 Some(buf[..n].to_vec()),
-                rx,
-                Box::new(move || {
+                PacketSource::Shared(rx),
+                Some(Box::new(move || {
+                    let Some(tx) = identity.upgrade() else { return };
                     let mut g = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    g.remove(&from);
-                }),
+                    if g.get(&from).is_some_and(|active| active.same_channel(&tx)) {
+                        g.remove(&from);
+                    }
+                })),
             );
             return Ok((stream, from));
         }
@@ -1330,8 +1249,8 @@ async fn pump(kcp: &mut Kcp, fec: &mut FecEncoder, sock: &UdpSocket, peer: &std:
     while let Some(pkt) = kcp.out.pop_front() {
         // 每个 KCP 数据报包成 FEC 数据分片；每满 10 个数据分片还会追加 3 个
         // 校验分片。数据分片先发，校验分片随后（与 kcp-go 的发送顺序一致）。
-        for wire in fec.encode(&pkt) {
-            if sock.send_to(&wire, peer).await.is_err() {
+        for wire in fec.encode_batch(&pkt) {
+            if sock.send_to(wire, peer).await.is_err() {
                 return;
             }
         }
@@ -1351,15 +1270,21 @@ impl AsyncRead for KcpStream {
         if !self.pending.is_empty() {
             let n = self.pending.len().min(buf.remaining());
             buf.put_slice(&self.pending[..n]);
-            self.pending = self.pending.slice(n..);
+            if n == self.pending.len() {
+                self.pending = Bytes::new();
+            } else {
+                self.pending.advance(n);
+            }
             return std::task::Poll::Ready(Ok(()));
         }
         match self.rx.poll_recv(cx) {
             std::task::Poll::Ready(Some(bytes)) => {
                 let n = bytes.len().min(buf.remaining());
                 buf.put_slice(&bytes[..n]);
-                // 剩下的留到下次，绝不能丢
-                self.pending = bytes.slice(n..);
+                if n < bytes.len() {
+                    self.pending = Bytes::from(bytes);
+                    self.pending.advance(n);
+                }
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())), // EOF
@@ -1381,29 +1306,10 @@ impl AsyncWrite for KcpStream {
         if n == 0 {
             return std::task::Poll::Ready(Ok(0));
         }
-        match this.tx.try_reserve() {
-            Ok(permit) => {
-                permit.send(Bytes::copy_from_slice(&buf[..n]));
-                std::task::Poll::Ready(Ok(n))
-            }
-            Err(mpsc::error::TrySendError::Full(())) => {
-                // 队列满：注册一个等待（reserve 成功即唤醒），不要无界堆积。
-                let tx = this.tx.clone();
-                let waker = cx.waker().clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = tx.reserve().await;
-                        waker.wake();
-                    });
-                } else {
-                    cx.waker().wake_by_ref();
-                }
-                std::task::Poll::Pending
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => std::task::Poll::Ready(Err(
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "KCP 通道已关闭"),
-            )),
-        }
+        let closed = |_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "KCP 通道已关闭");
+        std::task::ready!(this.tx.poll_reserve(cx)).map_err(closed)?;
+        this.tx.send_item(buf[..n].to_vec()).map_err(closed)?;
+        std::task::Poll::Ready(Ok(n))
     }
 
     fn poll_flush(
@@ -1429,8 +1335,21 @@ pub fn conv_from_sid(sid: &str) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "kcp_ack_tests.rs"]
+mod kcp_ack_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn decode_segs(pkt: &[u8]) -> Result<Vec<Seg>, KcpError> {
+        let mut segs = Vec::new();
+        visit_segments(pkt, None, |mut seg, payload| {
+            seg.data.extend_from_slice(payload);
+            segs.push(seg);
+        })?;
+        Ok(segs)
+    }
 
     /// 一段可控的"虚拟链路"：两端各有一组待发数据报，可按比例丢包。
     struct Wire {

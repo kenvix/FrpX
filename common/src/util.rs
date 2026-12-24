@@ -450,31 +450,12 @@ pub fn reload_log_level(handle: &LogFilterHandle, level: &str) -> bool {
 
 /// 中继转发的缓冲区大小。
 ///
-/// tokio 的 `copy_bidirectional` 默认只给 **8 KiB**；这里选 128 KiB 以减少每条流
-/// 上的 read/write 次数。早先注释说 8 KiB 只能跑 475 Mbps、官方 Go `io.Copy`
-/// 用 32 KiB + 内核零拷贝能到 1.6 Gbps：这些数字**没有保留原始记录，是未复现的
-/// 轶事**；pinned golib v0.8.2 实际用池化 16 KiB 缓冲 + `io.CopyBuffer`（wrapper
-/// 的 ReaderFrom 快路径另说）。可核对的口径：round-11 一次 4 CPU WSL2 回环
-/// （256 MiB、默认 tcpMux）frpx 中位数 87.8、官方 0.72.1 85.3 MiB/s；round-12
-/// Windows 加密单流合并中位数 z 56.4 / 54.6、官方 69.1 / 68.5 MiB/s（tcpMux 开 /
-/// 关），都远低于 1.6 Gbps。round-24 本机 Windows 回环 A/B sweep（旧形状、
-/// 64 MiB 往返、8 样本合并中位数，双向合计）：8/16/32/64/128/256 KiB 分别
-/// 93.6/103.5/107.7/112.8/115.3/73.8 MiB/s，因此保持 128 KiB；绝对数受
-/// 主机负载影响，看同机相对排序。
-///
-/// 内存代价：每条**活跃**转发连接占 2 × 128 KiB。缓冲不再每次中继都
-/// `vec![0u8; RELAY_BUF]`：两个方向各从线程本地小池取一块，结束后归还；
-/// 每线程最多留 [`RELAY_BUF_POOL_SLOTS`] 块（正好一条双向中继），所以
-/// 空闲时每个跑过中继的 worker 线程最多保留 2 × 128 KiB，不随连接数增长。
+/// 每个方向按需借用一块缓冲区。连续读写时原地复用，等待读取数据、
+/// 刷新输出或关闭写端时归还。只有写端尚未接收全部数据时才跨轮询保留缓冲区。
+/// 每个工作线程最多缓存两块，空闲连接不单独占用缓冲区。
 pub const RELAY_BUF: usize = 128 * 1024;
 
-/// 每个线程最多缓存几块中继缓冲。
-///
-/// 一条双向中继同时占用两块（a→b 与 b→a 各一块），所以留 2 块就够
-/// 覆盖连续新连接的稳态复用；再多留只会增加空闲内存，不会提高顺序短连接
-/// 的命中率。用线程本地槽位而不是全局 `Mutex<Vec<...>>`：中继热路径每次
-/// 新连接都要取放缓冲，线程本地没有锁争用；Tokio 的 worker 线程通常也会
-/// 连续处理同一批连接。
+/// 每个线程最多保留双向转发所需的两块缓冲区。
 const RELAY_BUF_POOL_SLOTS: usize = 2;
 
 /// 线程本地缓冲池。槽位内联在 TLS 里，首次访问也不会为“池容器”分配堆内存。
@@ -593,11 +574,11 @@ enum RelayPhase {
     Finished,
 }
 
-/// 单个方向的缓冲与进度。
-///
-/// `buf` 是 `Option`：方向结束（正常 EOF 或出错）就立刻归还缓冲，不必等
-/// 另一方向 drain 完；这样错误路径也不会把已结束方向的 128 KiB 多占
-/// [`RELAY_ERROR_DRAIN_GRACE`]。
+#[cfg(test)]
+#[path = "relay_buffer_tests.rs"]
+mod relay_buffer_tests;
+
+/// 单个方向的转发进度及尚未写完的数据。
 struct RelayDirection {
     buf: Option<RelayBuf>,
     filled: usize,
@@ -609,7 +590,7 @@ struct RelayDirection {
 impl RelayDirection {
     fn new() -> Self {
         Self {
-            buf: Some(RelayBuf::acquire()),
+            buf: None,
             filled: 0,
             written: 0,
             copied: 0,
@@ -641,10 +622,13 @@ where
         match dir.phase {
             RelayPhase::Reading => {
                 let read = {
-                    let buf = dir.buf.as_mut().expect("reading requires relay buffer");
+                    let buf = dir.buf.get_or_insert_with(RelayBuf::acquire);
                     let mut rb = ReadBuf::new(&mut buf.0);
                     match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            dir.buf = None;
+                            return Poll::Pending;
+                        }
                         Poll::Ready(Err(e)) => Err(e),
                         Poll::Ready(Ok(())) => Ok(rb.filled().len()),
                     }
@@ -660,6 +644,7 @@ where
                 };
                 if n == 0 {
                     tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay direction EOF");
+                    dir.buf = None;
                     dir.phase = RelayPhase::ShuttingDown;
                     continue;
                 }
@@ -699,7 +684,10 @@ where
                 }
             }
             RelayPhase::Flushing => match Pin::new(&mut *writer).poll_flush(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    dir.buf = None;
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => {
                     tracing::debug!(target: "frpx::relay", direction = name, copied = dir.copied, "relay flush failed: {e}");
                     dir.buf = None;
@@ -735,41 +723,11 @@ where
 /// 正常 EOF 后，另一个方向可以无限期继续（SSE / 长轮询）。
 const RELAY_ERROR_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// epoll 路径的双向转发：两个方向独立推进，单方向错误不取消另一方向。
+/// 在同一任务中分别推进两个方向，直接借用两端的流。
 ///
-/// # 为什么不用 `tokio::io::copy_bidirectional`
-///
-/// 它的实现先 poll `a -> b` 并用 `?` 立刻返回错误：如果 `a -> b` 的写先
-/// 失败（典型场景：后端提前回了 413 后 close/abort，上传写才报
-/// BrokenPipe/ConnectionReset），已经可读的 `b -> a` 413 连一次 poll 都
-/// 没有就随 future 一起被丢掉；tokio 文档也明确写着出错时 “Some data read
-/// from either stream may be lost”。官方 frp 的 `libio.Join` 是两个独立
-/// goroutine 各拷一个方向，不会这样吞响应。
-///
-/// 这里用两个独立的 [`RelayDirection`] 状态机：任一方向 `Err` 后不取消
-/// 另一个，而是给它 [`RELAY_ERROR_DRAIN_GRACE`] 把已就绪 / 在途的响应送完；
-/// 两边都正常 EOF 时仍保持半关闭（各自 `shutdown` 写端）并等另一方向自然
-/// 结束。
-///
-/// # 为什么每写完一块就 `poll_flush`
-///
-/// 有些 `AsyncWrite` 是缓冲写：`tokio-rustls::TlsStream::poll_write` 可以把
-/// 128 KiB 全部收下并返回 `Ok(128 KiB)`，同时把末尾 12–64 KiB 密文留在
-/// rustls 的内部发送缓冲里；`ProxyStream` 的压缩器也会把未满块的尾部留下。
-/// 旧状态机写完一块就回 `Reading`，而对端 HTTP keep-alive 不会再 EOF，
-/// `relay_between` 末尾那次 flush 就永远等不到 —— 尾部卡在本端，1 MiB 响应
-/// 在约 1020 KiB 处停住（Round 29：Windows `tcpMux=false` 实测 7/10 超时，
-/// `tcpMux=true` 15/15 正常，因为 yamux 自己的写泵会持续 flush）。
-/// 因此 `Writing` 写满后先进入 `Flushing`，`poll_flush` 成功才算这一块送完。
-///
-/// # 为什么不再 `tokio::io::split`
-///
-/// `split(&mut *a)` 为每条流新建一个 `Arc<Mutex<&mut A>>`（两个方向各
-/// 一次），每次读写都要加锁；而这里读、写本就在同一任务里由单个
-/// `poll_fn` 顺序推进，直接 `&mut A` / `&mut B` 就够了，无需引用计数或锁。
-/// 同时缓冲改为 [`RelayBuf`]：稳态下 `relay_between` 不再分配 2 × 128 KiB。
-/// `tokio::io::copy_bidirectional` 的内部实现也是同样的 `poll_fn` 状态机
-/// 形状，只是没有这里的错误后 drain 宽限。
+/// 每写完一块数据就刷新输出，以便 TLS 和压缩流及时发送内部缓冲的数据。
+/// 一端正常关闭后，另一端可以继续传输，适用于 SSE 和长轮询。
+/// 一端出错时，另一端仍有 [`RELAY_ERROR_DRAIN_GRACE`] 的时间发送剩余响应。
 async fn relay_bidirectional_epoll<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,

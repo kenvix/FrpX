@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.3-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.4-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -60,7 +60,7 @@ bilaterally, and fully reversible — zero impact on official frp. See
 
 ### Option 1: crates.io (recommended for Rust users)
 
-The three `frpx-*` crates use workspace version `1.4.3` and are **not yet
+The three `frpx-*` crates use workspace version `1.4.4` and are **not yet
 published on crates.io**; they will become available after the release is
 published there. Until then, download the binaries from
 [Releases](https://github.com/kenvix/FrpX/releases) (Option 2). Once the
@@ -87,7 +87,7 @@ The crates.io and docs.rs links below go live after publication.
 | **frpx-client** | Client executable (equivalent to official `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **Version and availability**: `frpx-*` are new crate names and are not yet
-> published on crates.io; they use workspace version `1.4.3`. Releases before
+> published on crates.io; they use workspace version `1.4.4`. Releases before
 > 1.4.0 used the `nfrp-*` crate names, which remain on crates.io (latest
 > `0.7.11`). For reproducible artifacts, use
 > [Option 2: download binaries](#option-2-download-binaries).
@@ -338,7 +338,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-On Linux, 2815 automated tests passed, including real QUIC stack handshakes, end-to-end
+On Linux, 2828 automated tests passed, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -376,8 +376,9 @@ the `performance` packages contain the same binaries as the default packages.
 ARM also offers `min-size` (-Os). MIPS retains its mixed default, O3, -Os and
 -Oz variants. Size builds use UPX only if packing succeeds and saves space.
 
-KCP selects AVX-512BW, AVX2 or portable error correction at runtime. Snappy
-uses hardware CRC32C when available. See [build profiles](docs/build-profiles.md).
+KCP selects AVX-512BW, AVX2, SSSE3 or ARM64 NEON at runtime. On x64 CPUs
+with only SSE2 it uses the portable implementation. Snappy uses hardware
+CRC32C when available. See [build profiles](docs/build-profiles.md).
 
 ### Server (public host)
 
@@ -932,14 +933,14 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 
 ## Quality assurance
 
-<!-- test-ignored: windows=18 linux=15 -->
+<!-- test-ignored: windows=21 linux=18 -->
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2815 passed / 0 failed / 15 ignored (Linux)
+cargo test --workspace                                  # 2828 passed / 0 failed / 18 ignored (Linux)
 ```
 
-Linux skips five manual benchmarks and ten documentation examples. Windows also skips three Wintun device tests that require administrator privileges and `wintun.dll`.
+Linux skips eight manual benchmarks and ten documentation examples. Windows also skips three Wintun device tests that require administrator privileges and `wintun.dll`.
 
 CI runs the same three gates on every push / PR, plus the full test suite on
 three operating systems, cross-builds for three musl targets, and an end-to-end

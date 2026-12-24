@@ -41,7 +41,7 @@ mod fec_simd;
 pub const DATA_SHARDS: usize = 10;
 /// 每组的校验分片数。
 pub const PARITY_SHARDS: usize = 3;
-/// 一组的全是分片数（seqid 按此取模）。
+/// 每组的分片总数。
 pub const SHARD_SIZE: usize = DATA_SHARDS + PARITY_SHARDS;
 
 /// FEC 头里 seqid(4B) + type(2B) 的长度。
@@ -60,8 +60,10 @@ pub const TYPE_OOB: u16 = 0x00f3;
 /// kcp-go 的 `maxShardSets = 3`（即相差 > 3 组时丢弃）。
 pub const MAX_SHARD_SETS: u32 = 3;
 
-/// seqid 的回绕点：`0xffffffff / 13 * 13`（与 kcp-go `paws` 完全一致）。
-const PAWS: u32 = (u32::MAX / SHARD_SIZE as u32) * SHARD_SIZE as u32;
+/// 序号回绕前可以发送的完整分组数。
+const GROUP_COUNT: u32 = u32::MAX / SHARD_SIZE as u32;
+/// 与 kcp-go 的 `paws` 使用相同的序号回绕点。
+const PAWS: u32 = GROUP_COUNT * SHARD_SIZE as u32;
 
 // ---------------------------------------------------------------------------
 // GF(2^8)：生成多项式 0x11d，生成元 2（与 klauspost/reedsolomon 的默认表一致）
@@ -246,13 +248,11 @@ impl ShardGroup {
     /// 返回顺序与 kcp-go 的 `ReconstructData` 一致：按缺失数据分片的下标升序。
     /// 每个恢复值的布局与收到的数据分片相同：`[2 字节长度][KCP 报文][补零]`。
     fn recover(&self) -> Option<Vec<Vec<u8>>> {
-        let mut available: Vec<usize> = (0..SHARD_SIZE)
-            .filter(|&i| self.shards[i].is_some())
-            .collect();
-        if available.len() < DATA_SHARDS {
-            return None;
+        let mut indices = (0..SHARD_SIZE).filter(|&i| self.shards[i].is_some());
+        let mut available = [0; DATA_SHARDS];
+        for slot in &mut available {
+            *slot = indices.next()?;
         }
-        available.truncate(DATA_SHARDS);
 
         // 选出这 10 个分片对应的编码矩阵行，组成 10x10 的 A，求 A^{-1}。
         let mut work = [[0u8; DATA_SHARDS * 2]; DATA_SHARDS];
@@ -338,7 +338,8 @@ pub struct Decoded<'a> {
 /// kcp-go `fecDecoder` 的移植：按 `seqid / 13` 分组收集分片，凑够 10 片就
 /// 尝试恢复缺失的数据分片。
 pub struct FecDecoder {
-    groups: HashMap<u32, ShardGroup>,
+    // None marks a completed group until it leaves the reorder window.
+    groups: HashMap<u32, Option<ShardGroup>>,
     newest_group: u32,
     have_newest: bool,
 }
@@ -360,7 +361,7 @@ impl FecDecoder {
 
     /// 当前还缓存着的分组数（测试 / 诊断用；正常不超过 `MAX_SHARD_SETS + 1`）。
     pub fn pending_groups(&self) -> usize {
-        self.groups.len()
+        self.groups.values().filter(|state| state.is_some()).count()
     }
 
     /// 喂进一条 UDP 载荷，返回直接可交给 KCP 的内容以及可能恢复出的数据分片。
@@ -430,58 +431,60 @@ impl FecDecoder {
         }
         let group_id = seqid / SHARD_SIZE as u32;
         self.note_group(group_id);
-        self.groups.entry(group_id).or_insert_with(ShardGroup::new);
+        if Self::expired(self.newest_group, group_id) {
+            return;
+        }
 
-        let mut remove = false;
-        let mut recovered_now = Vec::new();
+        let state = self
+            .groups
+            .entry(group_id)
+            .or_insert_with(|| Some(ShardGroup::new()));
+        let Some(group) = state.as_mut() else {
+            // Late parity cannot improve an already complete group.
+            return;
+        };
+        if group.shards[slot].is_some() {
+            return;
+        }
+        // The caller already has the last data shard. Avoid copying it if
+        // no parity is needed to complete the group.
+        if group.count == DATA_SHARDS - 1
+            && slot < DATA_SHARDS
+            && group.shards[DATA_SHARDS..].iter().all(Option::is_none)
         {
-            let group = self.groups.get_mut(&group_id).expect("刚插入");
-            if group.shards[slot].is_some() {
-                // 重复分片：kcp-go 的 shardHeap 也按 seqid 去重。
-                self.prune();
-                return;
-            }
-            group.shards[slot] = Some(shard.to_vec());
-            group.count += 1;
-
-            if group.count >= DATA_SHARDS {
-                let all_data = group.shards[..DATA_SHARDS].iter().all(Option::is_some);
-                if all_data {
-                    // 数据全齐，已经逐个交给 KCP 了；这组不用再留。
-                    remove = true;
-                } else if let Some(rec) = group.recover() {
-                    recovered_now = rec;
-                    remove = true;
-                }
+            *state = None;
+            return;
+        }
+        group.shards[slot] = Some(shard.to_vec());
+        group.count += 1;
+        if group.count >= DATA_SHARDS {
+            if let Some(missing) = group.recover() {
+                *recovered = missing;
+                *state = None;
             }
         }
-        if remove {
-            self.groups.remove(&group_id);
-        }
-        recovered.extend(recovered_now);
-        self.prune();
     }
 
     fn note_group(&mut self, group_id: u32) {
-        // 与 kcp-go 一样在 **seqid 空间**里做回绕比较：`group_id * 13` 在
-        // PAWS 处回到 0 时，`newest * 13` 与 0 的差正好是回绕后的小正数。
-        let base = group_id * SHARD_SIZE as u32;
-        let newest_base = self.newest_group * SHARD_SIZE as u32;
-        if !self.have_newest || (base.wrapping_sub(newest_base) as i32) > 0 {
+        let advance = Self::distance(group_id, self.newest_group);
+        if !self.have_newest || (advance != 0 && advance <= GROUP_COUNT / 2) {
             self.newest_group = group_id;
             self.have_newest = true;
+            self.groups.retain(|&id, _| !Self::expired(group_id, id));
         }
     }
 
-    fn prune(&mut self) {
-        if !self.have_newest {
-            return;
+    // 序号在 PAWS 处回绕。按完整分组计算距离，回绕前后均保留同样大小的窗口。
+    fn distance(newer: u32, older: u32) -> u32 {
+        if newer >= older {
+            newer - older
+        } else {
+            GROUP_COUNT - older + newer
         }
-        let newest_base = self.newest_group * SHARD_SIZE as u32;
-        let keep = MAX_SHARD_SETS as i32 * SHARD_SIZE as i32;
-        self.groups.retain(|&group_id, _| {
-            (newest_base.wrapping_sub(group_id * SHARD_SIZE as u32) as i32) <= keep
-        });
+    }
+
+    fn expired(newest: u32, group: u32) -> bool {
+        Self::distance(newest, group) > MAX_SHARD_SETS
     }
 }
 
@@ -508,10 +511,8 @@ pub fn recovered_payload(shard: &[u8]) -> Option<&[u8]> {
 /// 完全合法，且稀疏流量下也能恢复丢包。
 pub struct FecEncoder {
     next_seqid: u32,
-    /// 当前组已编码的数据分片（完整数据报，含 8 字节 FEC 头）。
-    pending: Vec<Vec<u8>>,
-    /// 当前组最大数据分片长度（完整数据报，含 FEC 头）。
-    max_size: usize,
+    /// 第一个缓冲区存放当前数据报，其余三个累积本组的校验数据。
+    batch: [Vec<u8>; 1 + PARITY_SHARDS],
 }
 
 impl Default for FecEncoder {
@@ -524,8 +525,7 @@ impl FecEncoder {
     pub fn new() -> Self {
         Self {
             next_seqid: 0,
-            pending: Vec::with_capacity(DATA_SHARDS),
-            max_size: 0,
+            batch: std::array::from_fn(|_| Vec::new()),
         }
     }
 
@@ -540,56 +540,52 @@ impl FecEncoder {
     /// `kcp_packet` 长度必须能装进 2 字节的 `size` 字段（KCP 的 MTU 远小于
     /// 65533，实际不会触顶）。
     pub fn encode(&mut self, kcp_packet: &[u8]) -> Vec<Vec<u8>> {
-        debug_assert!(
-            kcp_packet.len() + 2 <= u16::MAX as usize,
-            "KCP 数据报超出 FEC 2 字节长度字段"
-        );
-        let total = FEC_HEADER_SIZE_PLUS2 + kcp_packet.len();
-        let mut data = vec![0u8; total];
-        let seqid = self.next_seqid;
-        self.next_seqid = (seqid + 1) % PAWS;
-        data[..4].copy_from_slice(&seqid.to_le_bytes());
-        data[4..6].copy_from_slice(&TYPE_DATA.to_le_bytes());
-        data[6..8].copy_from_slice(&((kcp_packet.len() + 2) as u16).to_le_bytes());
-        data[8..].copy_from_slice(kcp_packet);
-
-        let mut out = Vec::with_capacity(1 + PARITY_SHARDS);
-        out.push(data.clone());
-        self.max_size = self.max_size.max(total);
-        self.pending.push(data);
-
-        if self.pending.len() == DATA_SHARDS {
-            out.extend(self.encode_parity());
-            self.pending.clear();
-            self.max_size = 0;
-        }
-        out
+        let count = self.prepare(kcp_packet);
+        self.batch[..count].iter_mut().map(std::mem::take).collect()
     }
 
-    /// 对 `pending` 里的 10 个数据分片做 RS 编码，生成 3 个校验分片。
-    ///
-    /// RS 的输入是每个分片的 `[6..max_size]`（即 2 字节长度 + KCP 报文，短的
-    /// 分片补零），输出同样长度；校验分片前 6 字节写 seqid/type，后面的字节
-    /// 就是 RS 输出（前 2 个字节是数据分片的 size 槽位的校验值，kcp-go 也如此）。
-    fn encode_parity(&mut self) -> Vec<Vec<u8>> {
-        let matrix = coding_matrix();
-        let mut out = Vec::with_capacity(PARITY_SHARDS);
-        for coeffs in matrix {
-            let mut parity = vec![0u8; self.max_size];
-            let seqid = self.next_seqid;
-            self.next_seqid = (seqid + 1) % PAWS;
-            parity[..4].copy_from_slice(&seqid.to_le_bytes());
-            parity[4..6].copy_from_slice(&TYPE_PARITY.to_le_bytes());
-            for (j, coeff) in coeffs.iter().enumerate() {
-                if *coeff == 0 {
-                    continue;
-                }
-                let src = &self.pending[j][FEC_HEADER_SIZE..];
-                fec_simd::apply(&mut parity[FEC_HEADER_SIZE..], src, *coeff);
+    /// UDP 发送完成前借用本批数据，下一批复用相同的缓冲区。
+    pub(crate) fn encode_batch(&mut self, kcp_packet: &[u8]) -> &[Vec<u8>] {
+        let count = self.prepare(kcp_packet);
+        &self.batch[..count]
+    }
+
+    fn prepare(&mut self, kcp_packet: &[u8]) -> usize {
+        debug_assert!(kcp_packet.len() <= u16::MAX as usize - 2);
+        let seqid = self.next_seqid;
+        let column = (seqid % SHARD_SIZE as u32) as usize;
+        let (data, parity) = self.batch.split_first_mut().expect("data slot");
+        data.clear();
+        data.reserve(FEC_HEADER_SIZE_PLUS2 + kcp_packet.len());
+        data.extend_from_slice(&seqid.to_le_bytes());
+        data.extend_from_slice(&TYPE_DATA.to_le_bytes());
+        data.extend_from_slice(&((kcp_packet.len() + 2) as u16).to_le_bytes());
+        data.extend_from_slice(kcp_packet);
+
+        // Reed-Solomon 编码按列累积。短分片的尾部视为零，无需保留原包或补齐输入。
+        let complete = column + 1 == DATA_SHARDS;
+        for (index, (wire, row)) in parity.iter_mut().zip(coding_matrix()).enumerate() {
+            if column == 0 {
+                wire.clear();
             }
-            out.push(parity);
+            if wire.len() < data.len() {
+                wire.resize(data.len(), 0);
+            }
+            fec_simd::apply(
+                &mut wire[FEC_HEADER_SIZE..],
+                &data[FEC_HEADER_SIZE..],
+                row[column],
+            );
+            if complete {
+                // PAWS 是组大小的整数倍，三个校验序号都在本组内。
+                let id = seqid + 1 + index as u32;
+                wire[..4].copy_from_slice(&id.to_le_bytes());
+                wire[4..6].copy_from_slice(&TYPE_PARITY.to_le_bytes());
+            }
         }
-        out
+        let count = if complete { 1 + PARITY_SHARDS } else { 1 };
+        self.next_seqid = (seqid + count as u32) % PAWS;
+        count
     }
 }
 

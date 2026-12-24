@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.3-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.4-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 
 ### 方法 1: crates.io（Rust ユーザーに推奨）
 
-3 つの `frpx-*` クレートはワークスペースバージョン `1.4.3` を使用しており、
+3 つの `frpx-*` クレートはワークスペースバージョン `1.4.4` を使用しており、
 **crates.io にはまだ公開されていません**。リリースが crates.io に公開された
 後に利用可能になります。それまでは
 [Releases](https://github.com/kenvix/FrpX/releases) からバイナリを取得してください
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **バージョンと提供状況**: `frpx-*` は新しいクレート名で、crates.io には
-> まだ公開されていません。ワークスペースバージョンは `1.4.3` です。
+> まだ公開されていません。ワークスペースバージョンは `1.4.4` です。
 > 1.4.0 より前のリリースは `nfrp-*` というクレート名を使用しており、こちらは
 > crates.io に残っています（最新は `0.7.11`）。再現可能な成果物が必要なら
 > [方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード) を使ってください。
@@ -303,7 +303,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-Linux で自動テスト 2815 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+Linux で自動テスト 2828 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -337,7 +337,8 @@ Rust 1.89 以上が必要です。Windows では MSVC ツールチェーンを�
 x86、x64、ARM の標準ビルドには全体に O3 を適用します。Linux x64 と ARM の
 `performance` パッケージには標準版と同じ実行ファイルが含まれます。ARM では
 `min-size`（-Os）も選べます。MIPS では従来の標準版、O3、-Os、-Oz を提供します。
-KCP の誤り訂正では、実行時に AVX-512BW、AVX2、汎用処理のいずれかを選択します。
+KCP の誤り訂正では、実行時に AVX-512BW、AVX2、SSSE3、ARM64 NEON のいずれかを選択します。
+SSE2 までしか対応していない x64 プロセッサーでは汎用処理を使用します。
 [ビルド設定](docs/build-profiles.md)
 
 ### サーバー（公開ホスト）
@@ -864,14 +865,14 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 
 ## 品質保証
 
-<!-- test-ignored: windows=18 linux=15 -->
+<!-- test-ignored: windows=21 linux=18 -->
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2815 通過 / 0 失敗 / 15 ignored（Linux）
+cargo test --workspace                                  # 2828 通過 / 0 失敗 / 18 ignored（Linux）
 ```
 
-Linux では手動ベンチマーク 5 件とドキュメントの例 10 件を省略します。Windows ではさらに、管理者権限と `wintun.dll` が必要な Wintun テスト 3 件を省略します。
+Linux では手動ベンチマーク 8 件とドキュメントの例 10 件を省略します。Windows ではさらに、管理者権限と `wintun.dll` が必要な Wintun テスト 3 件を省略します。
 
 CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 つの OS での
 全テスト、3 つの musl ターゲットへのクロスビルド、エンドツーエンドの

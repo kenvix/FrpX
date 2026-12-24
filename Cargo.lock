@@ -933,7 +933,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "frpx-client"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "frpx-common"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "frpx-server"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "anyhow",
  "base64",

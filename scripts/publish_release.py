@@ -9,6 +9,11 @@ import sys
 import time
 
 RELEASE_NOTES = {
+    "v1.4.4": (
+        "FrpX 1.4.4 按需分配 TCP 转发缓冲区，空闲连接不再各自保留 256 KiB。WebSocket 按 16 字节分块处理掩码。\n\n"
+        "KCP 逐片计算纠错数据并复用缓冲区，改进了快速重传和接收窗口管理。"
+        "纠错运算新增 SSSE3 和 ARM64 NEON 实现，保留 AVX-512BW、AVX2 和通用实现。仅支持 SSE2 的 x64 处理器也可以使用同一份安装包。"
+    ),
     "v1.4.3": (
         "FrpX 1.4.3 使用 maxminddb 0.31.0 限制 GeoIP 数据解码时的资源消耗（RUSTSEC-2026-0712）。\n\n"
         "x86、x64 和 ARM 默认使用全局 O3，Linux ARM 和 Android ARM64 另提供 min-size 版。"

@@ -386,6 +386,61 @@ mod tests {
     use super::*;
 
     const OK: &str = r#"{"reject":false,"reject_reason":"","unchange":true,"content":null}"#;
+    const MAX_HTTP_REQUEST_BYTES: usize = 1024 * 1024;
+
+    /// Read one complete HTTP request, including its declared body.
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = [0u8; 4096];
+        let mut all = Vec::new();
+        loop {
+            if let Some(header_end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                let content_length = all[..header_end]
+                    .split(|&b| b == b'\n')
+                    .find_map(|line| {
+                        let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        let colon = line.iter().position(|&b| b == b':')?;
+                        if !line[..colon].eq_ignore_ascii_case(b"content-length") {
+                            return None;
+                        }
+                        std::str::from_utf8(&line[colon + 1..])
+                            .ok()?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let request_end = header_end
+                    .checked_add(4)
+                    .and_then(|n| n.checked_add(content_length))
+                    .expect("test HTTP request length overflowed");
+                assert!(
+                    request_end <= MAX_HTTP_REQUEST_BYTES,
+                    "test HTTP request exceeded the size limit"
+                );
+                if all.len() >= request_end {
+                    all.truncate(request_end);
+                    return String::from_utf8_lossy(&all).into_owned();
+                }
+            }
+
+            let read_len = buf
+                .len()
+                .min(MAX_HTTP_REQUEST_BYTES.saturating_sub(all.len()));
+            assert!(read_len > 0, "test HTTP request exceeded the size limit");
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut buf[..read_len]),
+            )
+            .await
+            .expect("timed out while reading test HTTP request")
+            .unwrap();
+            assert_ne!(
+                n, 0,
+                "connection closed before the HTTP request was complete"
+            );
+            all.extend_from_slice(&buf[..n]);
+        }
+    }
 
     /// 起一个只回固定 JSON 的 HTTP 服务，并返回收到的请求体。
     async fn one_shot_server(
@@ -396,32 +451,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 8192];
-            let mut all = Vec::new();
-            loop {
-                let n = stream.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                all.extend_from_slice(&buf[..n]);
-                if all.windows(4).any(|w| w == b"\r\n\r\n") {
-                    // 有 Content-Length 时继续读到完整体
-                    let text = String::from_utf8_lossy(&all).to_string();
-                    let want = text
-                        .lines()
-                        .find_map(|l| {
-                            l.strip_prefix("Content-Length: ")
-                                .or_else(|| l.strip_prefix("content-length: "))
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if let Some(pos) = all.windows(4).position(|w| w == b"\r\n\r\n") {
-                        if all.len() >= pos + 4 + want {
-                            break;
-                        }
-                    }
-                }
-            }
+            let all = read_http_request(&mut stream).await;
             hits.fetch_add(1, Ordering::SeqCst);
             let body = response.as_bytes();
             let resp = format!(
@@ -430,7 +460,7 @@ mod tests {
             );
             stream.write_all(resp.as_bytes()).await.unwrap();
             stream.write_all(body).await.unwrap();
-            String::from_utf8_lossy(&all).to_string()
+            all
         });
         (format!("http://{addr}/handler"), handle)
     }
@@ -576,8 +606,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 8192];
-            let _ = stream.read(&mut buf).await.unwrap();
+            let _request = read_http_request(&mut stream).await;
             let body = OK.as_bytes();
             let resp = format!(
                 "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -606,9 +635,7 @@ mod tests {
             let mut seen = Vec::new();
             for i in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap();
-                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                seen.push(read_http_request(&mut stream).await);
                 if i == 0 {
                     let resp = format!(
                         "HTTP/1.1 302 Found\r\nLocation: http://{addr}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

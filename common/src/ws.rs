@@ -703,12 +703,7 @@ fn decode_frame(buf: &mut [u8], client: bool, eof: bool) -> WsResult<Option<Fram
         h.payload_len = available;
     }
     if let Some(key) = h.mask {
-        for (i, b) in buf[h.payload_offset..][..h.payload_len]
-            .iter_mut()
-            .enumerate()
-        {
-            *b ^= key[i % 4];
-        }
+        ws_mask::unmask(&mut buf[h.payload_offset..][..h.payload_len], key);
     }
     Ok(Some(h))
 }
@@ -734,6 +729,9 @@ fn build_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
     out
 }
 
+#[path = "ws_mask.rs"]
+mod ws_mask;
+
 fn append_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: bool) {
     out.reserve(payload.len() + 14);
     out.push(0x80 | opcode); // FIN = 1，不分片
@@ -753,7 +751,7 @@ fn append_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: bool) {
         let mut key = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut key);
         out.extend_from_slice(&key);
-        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
+        ws_mask::append_masked(out, payload, key);
     } else {
         out.extend_from_slice(payload);
     }
