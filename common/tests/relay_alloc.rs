@@ -1,17 +1,11 @@
-//! Round 24 性能回归：默认 epoll 中继路径的 2 × 128 KiB 缓冲必须复用。
+//! 中继缓冲只在读到数据后分配。读、flush 或 shutdown 挂起时会归还缓冲，
+//! 部分写入挂起时则保留缓冲，等写入恢复后继续发送。两个方向依次停在
+//! 读等待时，一块缓冲即可复用；两个方向同时停在写等待时，才需要同时
+//! 保留两块缓冲。取消 future 后，已保留的缓冲也会归还到线程本地池。
 //!
-//! 旧实现每次 `relay_between` 都在两个方向各 `vec![0u8; RELAY_BUF]`：
-//! 一条新连接 256 KiB 的分配 / 清零 / 释放，短连接（HTTP 小请求、探活）
-//! 会被这部分固定成本主导。现在缓冲走线程本地小池（每线程最多 2 块，
-//! 正好覆盖一条双向中继的两个方向），稳态中继不再分配这 256 KiB；
-//! 取消 / 提前返回时未来被 drop，RAII 的缓冲归还同样成立。
-//! 旧实现实测每条中继 4 次分配 / 262,224 B（2 × 128 KiB + 2 个 split Arc）；
-//! 新实现冷启动 2 次 / 262,144 B、稳态与取消后均为 0 / 0。
-//!
-//! 这里用计数全局分配器把分配次数钉死，并用手工 `poll` 驱动两条
-//! “门控”内存流，让两个方向都先读到 4 KiB 后挂起 —— 这样两个方向
-//! 的缓冲确实同时在场（不会因一个方向先跑完而共用一块）。全程不建
-//! Tokio runtime、不触发定时器，计数窗口里只有中继自身的分配。
+//! 这里用计数全局分配器核对冷启动、池复用和取消行为，并手工 `poll`
+//! 内存流。全程不建 Tokio runtime、不触发定时器，计数窗口里只有中继自身
+//! 的分配。
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::Future;
@@ -65,10 +59,11 @@ fn count_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 /// 内存里的 `AsyncRead + AsyncWrite`：读侧按顺序吐 `incoming`，写侧逐字节
-/// 核对 `expected`。`gate` 存在时先只吐 4 KiB 然后挂起，直到 `gate` 打开。
+/// 核对 `expected`。读门存在时先只吐 4 KiB 后挂起；写门存在时先接受 4 KiB，
+/// 再挂起，直到相应的门打开。
 ///
-/// 这样第一条中继在单次 `poll` 后两个方向都持有自己的 128 KiB 缓冲并
-/// 返回 `Pending`，然后放行、完成；后续中继在稳态里应复用这两块。
+/// 读门让两个方向依次进入读等待，验证一块缓冲可被复用。写门让两个方向
+/// 同时停在部分写入状态，验证它们各自保留缓冲。
 struct MemStream {
     incoming: Arc<[u8]>,
     read_pos: usize,
@@ -76,6 +71,9 @@ struct MemStream {
     write_pos: usize,
     gate: Option<Arc<AtomicBool>>,
     gate_served: bool,
+    write_gate: Option<Arc<AtomicBool>>,
+    write_gate_served: bool,
+    write_blocked: bool,
     shutdown: bool,
 }
 
@@ -90,6 +88,9 @@ impl MemStream {
             write_pos: 0,
             gate: None,
             gate_served: false,
+            write_gate: None,
+            write_gate_served: false,
+            write_blocked: false,
             shutdown: false,
         }
     }
@@ -97,6 +98,13 @@ impl MemStream {
     fn gated(incoming: Arc<[u8]>, expected: Arc<[u8]>, gate: Arc<AtomicBool>) -> Self {
         Self {
             gate: Some(gate),
+            ..Self::plain(incoming, expected)
+        }
+    }
+
+    fn write_gated(incoming: Arc<[u8]>, expected: Arc<[u8]>, gate: Arc<AtomicBool>) -> Self {
+        Self {
+            write_gate: Some(gate),
             ..Self::plain(incoming, expected)
         }
     }
@@ -146,22 +154,36 @@ impl AsyncWrite for MemStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let end = this.write_pos + buf.len();
+        if let Some(gate) = &this.write_gate {
+            if this.write_gate_served && !gate.load(Ordering::Acquire) {
+                this.write_blocked = true;
+                return Poll::Pending;
+            }
+        }
+        let n = if this.write_gate.is_some() && !this.write_gate_served {
+            GATE_CHUNK.min(buf.len())
+        } else {
+            buf.len()
+        };
+        let end = this.write_pos + n;
         assert!(
             end <= this.expected.len(),
             "写端收到超出预期的字节：{} + {} > {}",
             this.write_pos,
-            buf.len(),
+            n,
             this.expected.len()
         );
         assert_eq!(
             &this.expected[this.write_pos..end],
-            buf,
+            &buf[..n],
             "中继写入了错误字节（偏移 {}）",
             this.write_pos
         );
         this.write_pos = end;
-        Poll::Ready(Ok(buf.len()))
+        if this.write_gate.is_some() {
+            this.write_gate_served = true;
+        }
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(
@@ -205,7 +227,7 @@ fn relay_稳态复用_128kib_双向缓冲_且取消时归还() {
     let upload = data(5 * RELAY_BUF + 123, 1);
     let download = data(3 * RELAY_BUF + 77, 2);
 
-    // ① 冷启动（或池未命中）：两个方向各分配一块 128 KiB，并同时挂起。
+    // ① 两方向依次停在读等待：冷启动只分配一块，随后由另一方向复用。
     let gate = Arc::new(AtomicBool::new(false));
     let mut a = MemStream::gated(upload.clone(), download.clone(), gate.clone());
     let mut b = MemStream::gated(download.clone(), upload.clone(), gate.clone());
@@ -217,7 +239,7 @@ fn relay_稳态复用_128kib_双向缓冲_且取消时归还() {
             let first = fut.as_mut().poll(&mut cx);
             assert!(
                 matches!(first, Poll::Pending),
-                "门控关闭时两个方向都应挂起并各自持有 128 KiB 缓冲"
+                "读门关闭时两个方向都应进入读等待"
             );
             first
         });
@@ -231,12 +253,13 @@ fn relay_稳态复用_128kib_双向缓冲_且取消时归还() {
     a.assert_done();
     b.assert_done();
     eprintln!("cold relay: allocs={cold_allocs} bytes={cold_bytes}");
-    assert!(
-        cold_bytes >= 2 * RELAY_BUF,
-        "冷启动至少要拿到两方向各一块 128 KiB 缓冲（实际 {cold_bytes} B / {cold_allocs} 次）"
+    assert_eq!(
+        (cold_allocs, cold_bytes),
+        (1, RELAY_BUF),
+        "两个方向依次停在读等待时应分配并复用一块 128 KiB 缓冲"
     );
 
-    // ② 稳态：同样两个方向同时挂起，两块缓冲都必须从池里复用。
+    // ② 再次经过相同的读等待时，应复用冷启动留下的缓冲。
     let gate = Arc::new(AtomicBool::new(false));
     let mut a = MemStream::gated(upload.clone(), download.clone(), gate.clone());
     let mut b = MemStream::gated(download.clone(), upload.clone(), gate.clone());
@@ -261,12 +284,11 @@ fn relay_稳态复用_128kib_双向缓冲_且取消时归还() {
     assert_eq!(
         (steady_allocs, steady_bytes),
         (0, 0),
-        "稳态双向中继（两个方向都同时持有缓冲）不应再有任何分配；\
-         旧实现每次是 2 × 128 KiB + 2 个 split Arc"
+        "读等待时可以复用同一块缓冲，稳态中继不应再分配"
     );
 
-    // ③ 取消：只 poll 一次（两个方向都已持有缓冲）就把 future drop，
-    // 之后再来一条完整中继也必须零分配 —— 缓冲必须随 drop 归还。
+    // ③ 取消：只 poll 一次，让两个方向依次停在读等待后 drop future。
+    // 随后完成一条中继，确认取消时归还的缓冲仍能复用。
     let gate = Arc::new(AtomicBool::new(false));
     let mut a = MemStream::gated(upload.clone(), download.clone(), gate.clone());
     let mut b = MemStream::gated(download.clone(), upload.clone(), gate.clone());
@@ -299,5 +321,65 @@ fn relay_稳态复用_128kib_双向缓冲_且取消时归还() {
         (allocs, bytes),
         (0, 0),
         "取消后缓冲必须归还到池中，下一条中继零分配"
+    );
+
+    // ④ 两方向都部分写入后挂起，各自必须保留一块缓冲。池中已有一块，
+    // 因此这里只需新分配另一块。放行后两块缓冲都归还到池中。
+    let write_gate = Arc::new(AtomicBool::new(false));
+    let mut a = MemStream::write_gated(upload.clone(), download.clone(), write_gate.clone());
+    let mut b = MemStream::write_gated(download.clone(), upload.clone(), write_gate.clone());
+    let (write_pending_allocs, write_pending_bytes) = {
+        let mut fut = pin!(relay_between(&mut a, &mut b));
+        let ((), allocs, bytes) = count_allocs(|| {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        });
+        write_gate.store(true, Ordering::Release);
+        let (res, more_allocs, more_bytes) = count_allocs(|| poll_to_completion(&mut fut));
+        assert_eq!(
+            res.expect("写门放行后双向中继应正常完成"),
+            (upload.len() as u64, download.len() as u64)
+        );
+        (allocs + more_allocs, bytes + more_bytes)
+    };
+    a.assert_done();
+    b.assert_done();
+    assert!(a.write_gate_served && b.write_gate_served);
+    assert!(a.write_blocked && b.write_blocked);
+    eprintln!(
+        "simultaneous pending writes: allocs={write_pending_allocs} bytes={write_pending_bytes}"
+    );
+    assert_eq!(
+        (write_pending_allocs, write_pending_bytes),
+        (1, RELAY_BUF),
+        "两个方向同时部分写入挂起时应保留两块缓冲，只新分配池中缺少的一块"
+    );
+
+    // ⑤ 两方向再次同时停在部分写入状态，确认上一轮归还了两块缓冲。
+    let write_gate = Arc::new(AtomicBool::new(false));
+    let mut a = MemStream::write_gated(upload.clone(), download.clone(), write_gate.clone());
+    let mut b = MemStream::write_gated(download.clone(), upload.clone(), write_gate.clone());
+    let (warm_write_allocs, warm_write_bytes) = {
+        let mut fut = pin!(relay_between(&mut a, &mut b));
+        let ((), allocs, bytes) = count_allocs(|| {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        });
+        write_gate.store(true, Ordering::Release);
+        let (res, more_allocs, more_bytes) = count_allocs(|| poll_to_completion(&mut fut));
+        assert_eq!(
+            res.expect("复用双向写缓冲后中继应正常完成"),
+            (upload.len() as u64, download.len() as u64)
+        );
+        (allocs + more_allocs, bytes + more_bytes)
+    };
+    a.assert_done();
+    b.assert_done();
+    assert!(a.write_gate_served && b.write_gate_served);
+    assert!(a.write_blocked && b.write_blocked);
+    assert_eq!(
+        (warm_write_allocs, warm_write_bytes),
+        (0, 0),
+        "两个方向同时挂起写入时应复用上一轮归还的两块缓冲"
     );
 }

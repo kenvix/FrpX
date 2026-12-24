@@ -986,8 +986,24 @@ mod tests {
 
         fn release(&self) {
             let (lock, cv) = &*self.release;
-            *lock.lock().unwrap() = true;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             cv.notify_all();
+        }
+    }
+
+    struct StallVerifierCleanup(Arc<StallVerifier>);
+
+    impl StallVerifierCleanup {
+        fn release(&self) {
+            self.0.release();
+        }
+    }
+
+    impl Drop for StallVerifierCleanup {
+        fn drop(&mut self) {
+            self.0.release();
         }
     }
 
@@ -1002,10 +1018,21 @@ mod tests {
         ) -> Result<ServerCertVerified, rustls::Error> {
             self.entered.store(true, Ordering::SeqCst);
             let (lock, cv) = &*self.release;
-            let mut released = lock.lock().unwrap();
-            while !*released {
-                released = cv.wait(released).unwrap();
-            }
+            tokio::task::block_in_place(|| {
+                let released = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (released, wait_result) = cv
+                    .wait_timeout_while(released, Duration::from_secs(8), |released| !*released)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if wait_result.timed_out() && !*released {
+                    Err(rustls::Error::General(
+                        "test stall verifier release wait timed out after 8 seconds".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })?;
             Ok(ServerCertVerified::assertion())
         }
 
@@ -1082,6 +1109,7 @@ mod tests {
             .expect("服务端监听");
         let addr = srv.local_addr().expect("服务端地址");
         let verifier = Arc::new(StallVerifier::new());
+        let verifier_cleanup = StallVerifierCleanup(Arc::clone(&verifier));
         let cfg = stalled_client_config(verifier.clone());
 
         let client_ep = client_endpoint().await;
@@ -1090,7 +1118,10 @@ mod tests {
             .expect("发起卡顿客户端连接");
         let client_task = tokio::spawn(connecting);
 
-        let incoming = srv.accept().await.expect("服务端应收到 incoming");
+        let incoming = tokio::time::timeout(Duration::from_secs(5), srv.accept())
+            .await
+            .expect("服务端应在 5 秒内收到 incoming")
+            .expect("服务端应收到 incoming");
         let injected = Duration::from_millis(200);
         let server_task = tokio::spawn(async move {
             let start = std::time::Instant::now();
@@ -1099,7 +1130,7 @@ mod tests {
         });
 
         if !wait_until_verifier_entered(&verifier).await {
-            verifier.release();
+            verifier_cleanup.release();
             panic!("卡顿客户端在 5 秒内没有走到证书校验（应已收到 ServerHello）");
         }
 
@@ -1107,7 +1138,7 @@ mod tests {
             .await
             .expect("服务端握手超时任务应在 3 秒内结束")
             .expect("server task join");
-        verifier.release();
+        verifier_cleanup.release();
 
         let err = result.expect_err("卡住的握手必须超时");
         assert!(
