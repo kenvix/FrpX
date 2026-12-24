@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.2-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.3-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ WSL2 (32 логических CPU) сервер без клиента заним
 
 ### Вариант 1: crates.io (рекомендуется для пользователей Rust)
 
-Три крейта `frpx-*` используют версию рабочего пространства `1.4.2` и **пока не
+Три крейта `frpx-*` используют версию рабочего пространства `1.4.3` и **пока не
 опубликованы на crates.io**; они станут доступны после публикации релиза там.
 До этого скачайте бинарные файлы из
 [Releases](https://github.com/kenvix/FrpX/releases) (вариант 2). После публикации
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | Исполняемый файл клиента (аналог официального `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **Версия и доступность**: `frpx-*` — новые имена крейтов, они ещё не
-> опубликованы на crates.io и используют версию рабочего пространства `1.4.2`.
+> опубликованы на crates.io и используют версию рабочего пространства `1.4.3`.
 > В релизах до 1.4.0 применялись имена `nfrp-*`; эти крейты остаются на
 > crates.io (последняя версия — `0.7.11`). Для воспроизводимых артефактов
 > используйте [вариант 2: скачать бинарные файлы](#вариант-2-скачать-бинарные-файлы).

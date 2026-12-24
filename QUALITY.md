@@ -12,7 +12,7 @@ cargo test --workspace --locked
 
 ## 二、Linux 测试分布
 
-FrpX v1.4.2 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
+FrpX v1.4.3 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
@@ -353,7 +353,7 @@ release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `pan
 round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 aws-lc-rs
 与当前 rustc，不是 ring 残留；z / 全局 3 两档没有在 1.100.1 上重测。
 
-上述数据来自历史版本。FrpX 1.4.2 的 x86、x64 和 ARM 默认包统一使用全局 O3，MIPS 默认包沿用混合优化。详见[构建配置](docs/build-profiles.md)。
+上述数据来自历史版本。FrpX 1.4.3 的 x86、x64 和 ARM 默认包统一使用全局 O3，MIPS 默认包沿用混合优化。详见[构建配置](docs/build-profiles.md)。
 
 ### 运行时指令集测试
 
@@ -363,6 +363,16 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
 cargo test --release -p frpx-common --lib benchmark_fec_simd_throughput -- --ignored --nocapture
 cargo test --release -p frpx-common --lib throughput_portable_vs_dispatched -- --ignored --nocapture
 ```
+
+在 AMD Ryzen 9 7945HX 和 Windows x64 上，使用 `rustc -O` 单独编译测试程序。下表列出七轮测试的吞吐量中位数，单位为 MiB/s。
+
+| 测试 | 通用实现 | AVX2 | AVX-512BW | 自动选择 |
+|---|---:|---:|---:|---:|
+| KCP 纠错编码，1,400 字节 | 642 | 6,142 | 7,353 | 7,321 |
+| Snappy 帧校验，1,400 字节 | 619.5 | — | — | 14,404.7 |
+| Snappy 帧校验，65,536 字节 | 608.2 | — | — | 13,159.0 |
+
+KCP 编码测试每轮调用 `FecEncoder::encode` 一万次，计入分片分配和释放，按输入报文的字节数计算吞吐量。Snappy 帧校验使用 SSE4.2。以上测量均在内存中进行，不包含网络收发。仓库中的 `benchmark_fec_simd_throughput` 单独测量纠错运算，范围小于完整编码测试。
 
 ### I/O 模型：默认 Tokio/mio；io_uring 是可选 Linux 裸 TCP 后端
 

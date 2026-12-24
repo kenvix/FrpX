@@ -31,7 +31,7 @@ kcp = ["frpx-common/kcp"]
 pprof = ["frpx-common/pprof"]
 
 [dependencies]
-maxminddb = "0.27.3"
+maxminddb = "0.31.0"
 memmap2 = "0.9.12"
 portable-atomic = { workspace = true }
 quinn = { workspace = true }

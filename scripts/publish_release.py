@@ -9,6 +9,11 @@ import sys
 import time
 
 RELEASE_NOTES = {
+    "v1.4.3": (
+        "FrpX 1.4.3 使用 maxminddb 0.31.0 限制 GeoIP 数据解码时的资源消耗（RUSTSEC-2026-0712）。\n\n"
+        "x86、x64 和 ARM 默认使用全局 O3，Linux ARM 和 Android ARM64 另提供 min-size 版。"
+        "KCP 纠错自动选择 AVX-512BW、AVX2 或通用实现，Snappy 帧校验支持 SSE4.2 和 ARM64 CRC 扩展。"
+    ),
     "v1.4.2": (
         "FrpX 1.4.2 默认以全局 O3 构建 x86、x64 和 ARM 程序。Linux x64 和 ARM 的 performance 包与默认包使用同一份二进制文件。"
         "Linux ARM 和 Android ARM64 另提供 min-size 版，MIPS 保留原有选项。\n\n"

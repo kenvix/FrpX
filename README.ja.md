@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.2-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.3-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 
 ### 方法 1: crates.io（Rust ユーザーに推奨）
 
-3 つの `frpx-*` クレートはワークスペースバージョン `1.4.2` を使用しており、
+3 つの `frpx-*` クレートはワークスペースバージョン `1.4.3` を使用しており、
 **crates.io にはまだ公開されていません**。リリースが crates.io に公開された
 後に利用可能になります。それまでは
 [Releases](https://github.com/kenvix/FrpX/releases) からバイナリを取得してください
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **バージョンと提供状況**: `frpx-*` は新しいクレート名で、crates.io には
-> まだ公開されていません。ワークスペースバージョンは `1.4.2` です。
+> まだ公開されていません。ワークスペースバージョンは `1.4.3` です。
 > 1.4.0 より前のリリースは `nfrp-*` というクレート名を使用しており、こちらは
 > crates.io に残っています（最新は `0.7.11`）。再現可能な成果物が必要なら
 > [方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード) を使ってください。

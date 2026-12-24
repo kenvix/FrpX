@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.2-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.3-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -60,7 +60,7 @@ bilaterally, and fully reversible — zero impact on official frp. See
 
 ### Option 1: crates.io (recommended for Rust users)
 
-The three `frpx-*` crates use workspace version `1.4.2` and are **not yet
+The three `frpx-*` crates use workspace version `1.4.3` and are **not yet
 published on crates.io**; they will become available after the release is
 published there. Until then, download the binaries from
 [Releases](https://github.com/kenvix/FrpX/releases) (Option 2). Once the
@@ -87,7 +87,7 @@ The crates.io and docs.rs links below go live after publication.
 | **frpx-client** | Client executable (equivalent to official `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **Version and availability**: `frpx-*` are new crate names and are not yet
-> published on crates.io; they use workspace version `1.4.2`. Releases before
+> published on crates.io; they use workspace version `1.4.3`. Releases before
 > 1.4.0 used the `nfrp-*` crate names, which remain on crates.io (latest
 > `0.7.11`). For reproducible artifacts, use
 > [Option 2: download binaries](#option-2-download-binaries).

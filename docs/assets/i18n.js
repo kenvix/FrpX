@@ -46,7 +46,7 @@ const I18N = {
     't-nlink': 'NLink v1 协议',
 
     /* ---- home hero ---- */
-    'hero-badge': 'v1.4.2 · 与 frp 0.72.1 实测互通',
+    'hero-badge': 'v1.4.3 · 与 frp 0.72.1 实测互通',
     'hero-title-1': '把内网服务',
     'hero-title-2': '安全地',
     'hero-title-3': '带到公网',
@@ -194,7 +194,7 @@ const I18N = {
     'nav-nlink': 'NLink v1 Protocol',
     't-nlink': 'NLink v1 Protocol',
 
-    'hero-badge': 'v1.4.2 · verified against frp 0.72.1',
+    'hero-badge': 'v1.4.3 · verified against frp 0.72.1',
     'hero-title-1': 'Bring internal services ',
     'hero-title-2': 'to the public',
     'hero-title-3': ' safely',

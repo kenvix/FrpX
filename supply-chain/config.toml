@@ -406,15 +406,15 @@ version = "1.0.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.frpx-client]]
-version = "1.4.2"
+version = "1.4.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.frpx-common]]
-version = "1.4.2"
+version = "1.4.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.frpx-server]]
-version = "1.4.2"
+version = "1.4.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.futures]]
@@ -622,7 +622,7 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.maxminddb]]
-version = "0.27.3"
+version = "0.31.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.md-5]]

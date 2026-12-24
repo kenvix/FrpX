@@ -3,7 +3,7 @@
 FrpX 的 frps / frpc 交叉编译到 Android 的产物 可以直接跑在 Termux 云手机
 MuMu 这类模拟器 也可以塞进自己的 App 里当内置穿透
 
-版本 **1.4.2** 的 `-v` 输出为 `0.72.1`。默认包包含 ARM64 与 x86_64 的 O3 版本。`frpx-android-arm64-min-size.zip` 仅包含 ARM64 的体积优化版，目录结构与默认包的 ARM64 部分一致。
+版本 **1.4.3** 的 `-v` 输出为 `0.72.1`。默认包包含 ARM64 与 x86_64 的 O3 版本。`frpx-android-arm64-min-size.zip` 仅包含 ARM64 的体积优化版，目录结构与默认包的 ARM64 部分一致。
 
 ## 包内结构
 
