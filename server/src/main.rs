@@ -25,18 +25,15 @@ mod service_cli;
     about = "FrpX 服务端（兼容原版 frp）"
 )]
 struct Cli {
-    /// 打印 FrpX 包版本（等价官方 `frps -V` 的格式）
+    /// 显示 FrpX 程序名称和发行版本。
     #[arg(short = 'V')]
     pkg_version: bool,
 
-    /// 打印**上游 frp 兼容版本号**（等价于原版 frps 的 `frps -v`）
-    ///
-    /// 只输出裸版本号（如 `0.71.0`），方便脚本解析。
-    /// 想看 FrpX 自己的版本请用 `--version`。
+    /// 显示兼容的上游 frp 版本。使用 -V 查看 FrpX 发行版本。
     #[arg(short = 'v', long = "version")]
     version: bool,
 
-    /// 打印上游 frp 兼容版本号（FrpX 扩展的别名）
+    /// 显示兼容的上游 frp 版本，与 -v 相同。
     #[arg(long = "frp-version")]
     frp_version: bool,
 

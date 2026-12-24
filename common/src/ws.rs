@@ -1,22 +1,10 @@
-//! WebSocket（RFC 6455）最小实现 —— 只做 frp 传输需要的那部分。
+//! frp 的 WebSocket 传输，在 TCP 或 TLS 连接上完成协议升级。
 //!
-//! 在已建立的 TCP 或 TLS 连接上完成协议升级，并按帧读写二进制数据。
+//! 默认升级路径为 [`FRP_WS_PATH`]。发送端使用二进制帧，接收端按字节流
+//! 交付二进制帧、文本帧和后续分片。控制帧在内部处理。
 //!
-//! # 与官方 frp 的兼容点
-//!
-//! frp 用的是 `golang.org/x/net/websocket`，默认路径为 [`FRP_WS_PATH`]，
-//! 且**载荷是二进制帧**（`c.PayloadType = websocket.BinaryFrame`，
-//! 注释里写明"yamux 的载荷是裸字节流，不是 UTF-8 文本；发文本帧会被
-//! 中间的反代/网关做 UTF-8 校验并掐断连接"）。所以：
-//!
-//! * 我们**只发二进制帧**；
-//! * 读的时候**两种帧都收**（对端要是发了文本帧，把载荷当字节数据用即可）。
-//!
-//! # 掩码规则（不能搞错）
-//!
-//! RFC 6455 §5.3：**客户端发往服务端的帧必须加掩码**，服务端发往客户端的
-//! 帧**必须不加掩码**，违反的一方要主动断连。浏览器/网关都严格校验这一条，
-//! 写反了表现为"握手成功但一收数据就断"。
+//! 客户端发送的帧带掩码，服务端发送的帧不带掩码。分段读取同一帧时，
+//! 接收端根据已读字节数继续使用该帧的四字节掩码。
 
 use std::{
     io,
@@ -123,27 +111,15 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// 握手请求头的大小上限（含所有 header 行）。
 const MAX_HANDSHAKE: usize = 16 * 1024;
 
-/// 单帧载荷上限。yamux 的 `split_send_size` 是 128 KiB，转发缓冲也是 128 KiB，
-/// 正常不会有更大的帧；给到 16 MiB 是留出余量，同时挡住"声称 2^63 字节"的帧头。
+/// 每帧接收的最大载荷。收到帧头后按需读取数据。
 const MAX_FRAME: usize = 16 * 1024 * 1024;
-
-/// 控制帧（ping / pong / close）的载荷上限。
-///
-/// RFC 6455 §5.5 规定控制帧载荷不得超过 125 字节。不检查的后果是
-/// "对端发 16 MiB 的 Ping ⇒ 我们回 16 MiB 的 Pong"这种放大型 DoS。
+/// 读帧头、控制帧和应用小块读取时共用的预读缓冲区大小。
+const READ_CHUNK: usize = 16 * 1024;
+/// 调用方有足够空间时，直接把后续载荷读入调用方缓冲区。
+const DIRECT_READ_MIN: usize = 4096;
+/// 控制帧载荷上限（RFC 6455 §5.5）。
 const MAX_CONTROL_PAYLOAD: usize = 125;
-
-/// `poll_write` 单次最多接受的载荷，也就是单个数据帧的最大载荷。
-///
-/// 旧实现把调用方 buf 全塞进一帧并返回 `Ok(buf.len())`：`poll_outbox` 一次
-/// 调用就把整份 outbox（初始注册可以是几 MB）报成「已消费」，
-/// `buffered_output_remaining()` 立刻归零，而 `poll_drain` 还在慢慢写。注册
-/// 循环的 `write_stall` 只看 outbox 剩余量，于是把「正在持续写」误判成
-/// 「没有进展」；>16 MiB 的 outbox 还会变成一个超过 [`MAX_FRAME`]、被对端
-/// 拒收的单帧。
-///
-/// 拆成 ≤64 KiB 的帧后：调用方拿到的是部分写字节数，outbox 随底层真实写出
-/// 而减少；同时单帧永远小于 [`MAX_FRAME`]。代价只是多几个 6 字节帧头。
+/// 每个发送帧的载荷上限。
 const WRITE_CHUNK: usize = 64 * 1024;
 
 /// `WsStream::tx` 里尚未写进底层流的字节软上限。
@@ -227,32 +203,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = stream;
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let head_end = loop {
-        if let Some(i) = find_head_end(&buf) {
-            break i + 4;
-        }
-        if buf.len() > MAX_HANDSHAKE {
-            return Err(WsError::Handshake("请求头超过 16 KiB".into()));
-        }
-        let mut chunk = [0u8; 1024];
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(WsError::Handshake("对端在请求头发完前断开".into()));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-
-    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-    let (method, path) = parse_request_line(&head);
+    let (buf, head_end) = read_handshake_head(&mut stream, false).await?;
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let (method, _) = parse_request_line(&head);
     if method != "GET" {
         respond_error(&mut stream, 405, "Method Not Allowed", write_timeout).await?;
         return Err(WsError::Handshake(format!("期望 GET，实际 {method}")));
     }
-    // 路径不匹配**不拒绝**：frp 的路径只是个约定，中间可能有网关改写。
-    // 但把它记在返回值里让调用方自己判断（这里只校验协议本身）。
-    let _ = path;
-
+    // 路径可能已经由网关改写，此处只处理协议升级。
     if !header_contains(&head, "upgrade", "websocket") {
         respond_error(&mut stream, 400, "Bad Request", write_timeout).await?;
         return Err(WsError::Handshake("缺少 Upgrade: websocket".into()));
@@ -267,7 +225,7 @@ where
         )));
     }
 
-    let accept = accept_key(&key);
+    let accept = accept_key(key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
@@ -276,8 +234,7 @@ where
     );
     write_handshake(&mut stream, resp.as_bytes(), write_timeout).await?;
 
-    let leftover = buf[head_end..].to_vec();
-    Ok(WsStream::new(stream, false, leftover))
+    Ok(WsStream::from_handshake(stream, false, buf, head_end))
 }
 
 /// 官方 frpc 的默认 `Origin`：`"http://" + uri.Host`（`pkg/util/net/dial.go` 的
@@ -293,7 +250,9 @@ where
 /// `checkOrigin` 要求 `Origin` 非空且能被 `url.ParseRequestURI` 解析，否则回
 /// 403；少了这个头，客户端到官方 frps 的每次升级都会失败。
 fn default_origin(host: &str) -> String {
-    format!("http://{}", host.trim().to_ascii_lowercase())
+    let mut origin = format!("http://{}", host.trim());
+    origin.make_ascii_lowercase();
+    origin
 }
 
 /// 客户端：向 `host` 发起到 `path` 的 WebSocket 升级请求。
@@ -327,39 +286,25 @@ where
          Sec-WebSocket-Key: {key}\r\n"
     );
     if !caller_origin {
-        req.push_str(&format!("Origin: {}\r\n", default_origin(host)));
+        req.push_str("Origin: ");
+        req.push_str(&default_origin(host));
+        req.push_str("\r\n");
     }
     req.push_str("Sec-WebSocket-Version: 13\r\n");
     for (k, v) in extra {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    // 读响应头
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let head_end = loop {
-        if let Some(i) = find_head_end(&buf) {
-            break i + 4;
-        }
-        if buf.len() > MAX_HANDSHAKE {
-            return Err(WsError::Handshake("响应头超过 16 KiB".into()));
-        }
-        let mut chunk = [0u8; 1024];
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(WsError::Handshake("服务端在响应头发完前断开".into()));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let (buf, head_end) = read_handshake_head(&mut stream, true).await?;
+    let head = String::from_utf8_lossy(&buf[..head_end]);
     let (_, status) = parse_request_line(&head);
-    let code: u16 = status
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let code = status.parse::<u16>().unwrap_or(0);
     if code != 101 {
         return Err(WsError::Handshake(format!(
             "服务端返回 {code}（期望 101）：{}",
@@ -374,12 +319,40 @@ where
         ));
     }
 
-    let leftover = buf[head_end..].to_vec();
-    Ok(WsStream::new(stream, true, leftover))
+    Ok(WsStream::from_handshake(stream, true, buf, head_end))
 }
 
-/// 服务端拒绝握手时回一个正经的 HTTP 错误，而不是直接断连 ——
-/// 否则客户端只能看到 `connection reset`，排查时完全不知道是自己发错了。
+/// 两端共用握手读取逻辑。分隔符长 4 字节，新数据只需与上次的末尾 3 字节一起搜索。
+async fn read_handshake_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    is_client: bool,
+) -> WsResult<(Vec<u8>, usize)> {
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        let previous = buf.len();
+        let room = MAX_HANDSHAKE - previous;
+        if room == 0 {
+            let kind = if is_client { "响应头" } else { "请求头" };
+            return Err(WsError::Handshake(format!("{kind}超过 16 KiB")));
+        }
+
+        let mut dst = bytes::BufMut::limit(&mut buf, room);
+        if stream.read_buf(&mut dst).await? == 0 {
+            let message = if is_client {
+                "服务端在响应头发完前断开"
+            } else {
+                "对端在请求头发完前断开"
+            };
+            return Err(WsError::Handshake(message.into()));
+        }
+        let start = previous.saturating_sub(3);
+        if let Some(offset) = find_head_end(&buf[start..]) {
+            return Ok((buf, start + offset + 4));
+        }
+    }
+}
+
+/// 服务端在拒绝升级时返回 HTTP 错误响应。
 async fn respond_error<S: AsyncWrite + Unpin>(
     stream: &mut S,
     code: u16,
@@ -433,52 +406,48 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// 拆第一行，返回 `(第一段, 第二段)`。
-///
-/// 请求行是 `GET /path HTTP/1.1`（返回 `("GET", "/path")`），
-/// 响应行是 `HTTP/1.1 101 Switching Protocols`（返回 `("HTTP/1.1", "101")`）——
-/// 两边的调用点各取所需，所以这里不做区分。
-fn parse_request_line(head: &str) -> (String, String) {
-    let line = head.lines().next().unwrap_or("");
-    let mut it = line.split_whitespace();
-    let a = it.next().unwrap_or("").to_string();
-    let b = it.next().unwrap_or("").to_string();
-    (a, b)
+/// 请求行和状态行只需解析前两个字段。
+fn parse_request_line(head: &str) -> (&str, &str) {
+    let mut fields = head.lines().next().unwrap_or_default().split_whitespace();
+    (
+        fields.next().unwrap_or_default(),
+        fields.next().unwrap_or_default(),
+    )
 }
 
-fn header_value(head: &str, name: &str) -> Option<String> {
-    head.lines().skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.to_string())
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field.trim().eq_ignore_ascii_case(name).then_some(value)
     })
 }
 
 fn header_contains(head: &str, name: &str, needle: &str) -> bool {
-    header_value(head, name)
-        .map(|v| {
-            v.to_ascii_lowercase()
-                .contains(&needle.to_ascii_lowercase())
-        })
-        .unwrap_or(false)
+    header_value(head, name).is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case(needle))
+    })
 }
 
 // ---------------------------------------------------------------------------
 // 帧层
 // ---------------------------------------------------------------------------
 
-/// 把 WebSocket 帧包装成普通异步字节流。
-///
-/// * 读：拆帧、应对 ping/close，只把数据帧的载荷交出去；
-/// * 写：每次 `poll_write` 发一个二进制帧，整帧写完才报告已消费。
+/// 按字节流读写 WebSocket 数据。读取时可分段交付同一帧的载荷。
+/// 写入时返回已进入发送队列的字节数，调用方可通过 `flush` 等待写入完成。
 pub struct WsStream<S> {
     inner: S,
     /// 本端是不是客户端（决定发出去的帧要不要加掩码）。
     is_client: bool,
     /// 当前帧和随后到达的帧共用接收缓冲区。
     raw: Vec<u8>,
-    /// 下一帧的起点。当前帧尚未交付的部分位于 raw[cursor - remaining..cursor]。
+    /// 当前帧已缓冲的部分位于 raw[cursor - remaining..cursor]。
     cursor: usize,
     remaining: usize,
+    /// 当前帧尚未从底层流读取的字节数及下一字节使用的掩码。
+    unread: usize,
+    read_mask: Option<[u8; 4]>,
     /// 已经组好还没写完的帧字节。
     tx: Vec<u8>,
     /// `tx` 里已经写出去的字节数。
@@ -501,6 +470,7 @@ impl<S> std::fmt::Debug for WsStream<S> {
         f.debug_struct("WsStream")
             .field("is_client", &self.is_client)
             .field("rx", &self.remaining)
+            .field("unread", &self.unread)
             .field("raw", &self.raw.len())
             .field("tx", &(self.tx.len() - self.tx_off))
             .field("closed", &self.closed)
@@ -509,12 +479,25 @@ impl<S> std::fmt::Debug for WsStream<S> {
 }
 
 impl<S> WsStream<S> {
+    fn from_handshake(inner: S, is_client: bool, buf: Vec<u8>, head_end: usize) -> Self {
+        if buf.len() == head_end {
+            return Self::new(inner, is_client, Vec::new());
+        }
+        // 直接从握手头之后解析已到达的帧，无需复制或移动剩余字节。
+        Self {
+            cursor: head_end,
+            ..Self::new(inner, is_client, buf)
+        }
+    }
+
     pub(crate) fn new(inner: S, is_client: bool, leftover: Vec<u8>) -> Self {
         Self {
             inner,
             is_client,
             cursor: 0,
             remaining: 0,
+            unread: 0,
+            read_mask: None,
             raw: leftover,
             tx: Vec::new(),
             tx_off: 0,
@@ -579,18 +562,13 @@ struct FrameHeader {
     mask: Option<[u8; 4]>,
 }
 
-/// 解析帧头；数据还不够时返回 `Ok(None)`，其余校验（RSV / 掩码方向 / 长度 /
-/// 控制帧上限）与旧 `take_frame` 一致、只看已经到手的字节。
-///
-/// 抽出来是为了让「完整帧」与「EOF 时的截断帧」共用同一份帧头校验，
-/// 避免两条路径的规则漂移。
+/// 帧头不完整时等待更多字节。可以仅凭帧头确定的协议错误立即返回。
 fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<FrameHeader>> {
     if buf.len() < 2 {
         return Ok(None);
     }
     let b0 = buf[0];
     let b1 = buf[1];
-    #[cfg(test)]
     let fin = b0 & 0x80 != 0;
     if b0 & 0x70 != 0 {
         return Err(WsError::Protocol("RSV 位被置位但没有协商扩展".into()));
@@ -609,6 +587,25 @@ fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<F
         return Err(WsError::Protocol(
             "客户端发来的帧必须带掩码（RFC 6455 §5.1）".into(),
         ));
+    }
+
+    match opcode {
+        OP_BINARY | OP_TEXT | OP_CONT => {}
+        OP_PING | OP_PONG | OP_CLOSE => {
+            if !fin {
+                return Err(WsError::Protocol("WebSocket 控制帧不能分片".into()));
+            }
+            if len7 > MAX_CONTROL_PAYLOAD {
+                return Err(WsError::Protocol(format!(
+                    "控制帧（opcode {opcode:#x}）载荷超过 {MAX_CONTROL_PAYLOAD} 字节上限（RFC 6455 §5.5）"
+                )));
+            }
+        }
+        _ => {
+            return Err(WsError::Protocol(format!(
+                "未知的 WebSocket opcode 0x{opcode:x}"
+            )))
+        }
     }
 
     let (payload_len, header_len) = match len7 {
@@ -636,21 +633,6 @@ fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<F
         )));
     }
 
-    // **控制帧载荷不得超过 125 字节**（RFC 6455 §5.5）。
-    //
-    // 原先只查了通用的 `MAX_FRAME`（16 MiB）。于是恶意对端可以发一个
-    // 16 MiB 载荷的 `Ping`，而 `poll_read` 会**原样回一个 16 MiB 的 `Pong`**
-    // —— 把"发一个字节、回一个字节"变成"发 16 MiB、回 16 MiB"，
-    // 而 `tx` 队列没有独立上限。这是廉价的放大型 DoS。
-    //
-    // RFC 规定控制帧必须 ≤125 且不可分片；这里只查长度（分片由别处的
-    // FIN / OP_CONT 逻辑处理）。
-    if matches!(opcode, OP_PING | OP_PONG | OP_CLOSE) && payload_len > MAX_CONTROL_PAYLOAD {
-        return Err(WsError::Protocol(format!(
-            "控制帧（opcode {opcode:#x}）载荷 {payload_len} 超过 {MAX_CONTROL_PAYLOAD} 字节上限（RFC 6455 §5.5）"
-        )));
-    }
-
     let mask = if masked {
         if buf.len() < header_len + 4 {
             return Ok(None);
@@ -672,9 +654,13 @@ fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<F
     }))
 }
 
-/// 完整帧在原缓冲区内解除掩码。底层流结束时交付已经收到的数据帧载荷。
-fn decode_frame(buf: &mut [u8], client: bool, eof: bool) -> WsResult<Option<FrameHeader>> {
-    let Some(mut h) = parse_frame_header(buf, client)? else {
+/// 控制帧始终完整交付。流式读取数据帧时，只需等到首个载荷字节到达。
+fn decode_frame<const STREAM: bool>(
+    buf: &mut [u8],
+    client: bool,
+    eof: bool,
+) -> WsResult<Option<FrameHeader>> {
+    let Some(h) = parse_frame_header(buf, client)? else {
         if eof && !buf.is_empty() {
             return Err(WsError::Protocol(format!(
                 "WebSocket 帧头在 EOF 处被截断（仅收到 {} 字节）",
@@ -684,26 +670,21 @@ fn decode_frame(buf: &mut [u8], client: bool, eof: bool) -> WsResult<Option<Fram
         return Ok(None);
     };
     let available = buf.len() - h.payload_offset;
-    if available < h.payload_len {
+    let data = matches!(h.opcode, OP_BINARY | OP_TEXT | OP_CONT);
+    if available < h.payload_len && !(STREAM && data && available > 0) {
         if !eof {
             return Ok(None);
         }
-        if !matches!(h.opcode, OP_BINARY | OP_TEXT | OP_CONT) {
-            return Err(WsError::Protocol(format!(
-                "WebSocket 控制帧（opcode {:#x}）在 EOF 处被截断",
-                h.opcode
-            )));
-        }
-        if available == 0 {
-            return Err(WsError::Protocol(format!(
-                "WebSocket 帧载荷在 EOF 处被截断（声明 {} 字节，收到 0 字节）",
-                h.payload_len
-            )));
-        }
-        h.payload_len = available;
+        return Err(WsError::Protocol(format!(
+            "WebSocket 帧在 EOF 处被截断（声明 {} 字节，收到 {available} 字节）",
+            h.payload_len
+        )));
     }
     if let Some(key) = h.mask {
-        ws_mask::unmask(&mut buf[h.payload_offset..][..h.payload_len], key);
+        ws_mask::unmask(
+            &mut buf[h.payload_offset..][..available.min(h.payload_len)],
+            key,
+        );
     }
     Ok(Some(h))
 }
@@ -713,7 +694,7 @@ fn take_frame(
     buf: &mut Vec<u8>,
     our_role_is_client: bool,
 ) -> WsResult<Option<(u8, bool, Vec<u8>)>> {
-    let Some(h) = decode_frame(buf, our_role_is_client, false)? else {
+    let Some(h) = decode_frame::<false>(buf, our_role_is_client, false)? else {
         return Ok(None);
     };
     let end = h.payload_offset + h.payload_len;
@@ -731,6 +712,10 @@ fn build_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
 
 #[path = "ws_mask.rs"]
 mod ws_mask;
+
+#[cfg(test)]
+#[path = "ws_stream_tests.rs"]
+mod ws_stream_tests;
 
 fn append_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: bool) {
     out.reserve(payload.len() + 14);
@@ -754,6 +739,57 @@ fn append_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: bool) {
         ws_mask::append_masked(out, payload, key);
     } else {
         out.extend_from_slice(payload);
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
+    fn poll_fill_raw(&mut self, cx: &mut Context<'_>, room: usize) -> Poll<io::Result<usize>> {
+        self.raw.reserve(room);
+        let mut dst = bytes::BufMut::limit(&mut self.raw, room);
+        tokio_util::io::poll_read_buf(Pin::new(&mut self.inner), cx, &mut dst)
+    }
+
+    /// 大块载荷直接读入调用方的缓冲区。短读和不足 4 KiB 的帧尾共用预读窗口，
+    /// 这样连续传输时无需为几个剩余字节单独读取套接字。
+    fn poll_payload(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        debug_assert!(self.raw.is_empty() && self.remaining == 0 && self.unread > 0);
+        let prefetch = buf.remaining().min(self.unread) < DIRECT_READ_MIN;
+        let data = if prefetch {
+            let n = std::task::ready!(self.poll_fill_raw(cx, READ_CHUNK))?;
+            // 同一次读取可能包含下一帧。只有当前帧的载荷使用当前掩码。
+            &mut self.raw[..n.min(self.unread)]
+        } else {
+            let start = buf.filled().len();
+            if buf.remaining() <= self.unread {
+                std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
+            } else {
+                let mut limited = (&mut self.inner).take(self.unread as u64);
+                std::task::ready!(Pin::new(&mut limited).poll_read(cx, buf))?;
+            }
+            &mut buf.filled_mut()[start..]
+        };
+        let n = data.len();
+        if n == 0 {
+            // 当前帧已交付部分数据，随后收到 EOF。
+            self.unread = 0;
+            self.closed = true;
+            return self.poll_finish_tx(cx);
+        }
+        if let Some(key) = &mut self.read_mask {
+            ws_mask::unmask(data, *key);
+            key.rotate_left(n & 3);
+        }
+        self.unread -= n;
+        if prefetch {
+            self.cursor = n;
+            self.remaining = n;
+            self.deliver(buf);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -788,6 +824,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             this.deliver(buf);
             return Poll::Ready(Ok(()));
         }
+        if this.unread != 0 {
+            return this.poll_payload(cx, buf);
+        }
         if this.closed {
             // EOF 不等于立刻返回：`tx` 里可能还压着自动 Pong（或已接受的应用
             // 数据）。先等它们排空再报 EOF，否则上层看到 EOF 就停止 poll 这条
@@ -807,17 +846,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
 
         // 2) 从 raw 里继续解析；不够就再读
         loop {
-            let frame = decode_frame(&mut this.raw[this.cursor..], this.is_client, this.closed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let frame =
+                decode_frame::<true>(&mut this.raw[this.cursor..], this.is_client, this.closed)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             if let Some(h) = frame {
                 let start = this.cursor + h.payload_offset;
-                this.cursor = start + h.payload_len;
+                let buffered = h.payload_len.min(this.raw.len() - start);
+                this.cursor = start + buffered;
                 match h.opcode {
                     OP_BINARY | OP_TEXT | OP_CONT => {
                         if h.payload_len == 0 {
                             continue;
                         }
-                        this.remaining = h.payload_len;
+                        this.remaining = buffered;
+                        this.unread = h.payload_len - buffered;
+                        if this.unread != 0 {
+                            this.read_mask = h.mask.map(|mut key| {
+                                key.rotate_left(buffered & 3);
+                                key
+                            });
+                        }
                         this.deliver(buf);
                         return Poll::Ready(Ok(()));
                     }
@@ -899,21 +947,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 this.raw.drain(..this.cursor);
                 this.cursor = 0;
             }
-            const CHUNK: usize = 16 * 1024;
-            let room = (MAX_FRAME * 2).saturating_sub(this.raw.len()).min(CHUNK);
+            let room = READ_CHUNK.saturating_sub(this.raw.len());
             if room == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "WebSocket 读缓冲区超限",
                 )));
             }
-            this.raw.reserve(room);
-            let mut dst = bytes::BufMut::limit(&mut this.raw, room);
-            match tokio_util::io::poll_read_buf(Pin::new(&mut this.inner), cx, &mut dst) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => this.closed = true,
-                Poll::Ready(Ok(_)) => {}
+            if std::task::ready!(this.poll_fill_raw(cx, room))? == 0 {
+                this.closed = true;
             }
         }
     }
@@ -1589,7 +1631,10 @@ mod tests {
                 Poll::Ready(Ok(())) => {
                     if !filled.is_empty() {
                         got_tail.extend_from_slice(&filled);
-                        assert_eq!(got_tail, tail, "Ping 流之后的数据帧必须原样交付");
+                        assert!(
+                            tail.starts_with(&got_tail),
+                            "每次读取都必须返回完整帧数据的前缀"
+                        );
                     }
                 }
                 Poll::Ready(Err(e)) => panic!("poll_read 出错：{e}"),
@@ -1936,14 +1981,13 @@ mod tests {
         let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
         let key = header_value(&head, "sec-websocket-key")
             .expect("客户端必须发 Sec-WebSocket-Key")
-            .trim()
-            .to_string();
+            .trim();
         let resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Accept: {}\r\n\r\n",
-            accept_key(&key)
+            accept_key(key)
         );
         stream.write_all(resp.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
@@ -1966,21 +2010,19 @@ mod tests {
             .expect("带 Origin 的升级应当成功");
         let head = server.await.unwrap();
         assert_eq!(
-            header_value(&head, "origin").as_deref().map(str::trim),
+            header_value(&head, "origin").map(str::trim),
             Some("http://frp.example.com:7000"),
             "Origin 必须与官方 frpc 一致（http:// + authority）：\n{head}"
         );
         assert_eq!(
-            header_value(&head, "host").as_deref().map(str::trim),
+            header_value(&head, "host").map(str::trim),
             Some("frp.example.com:7000"),
             "Host 不能被 Origin 改动：\n{head}"
         );
         assert!(header_contains(&head, "upgrade", "websocket"));
         assert!(header_contains(&head, "connection", "upgrade"));
         assert_eq!(
-            header_value(&head, "sec-websocket-version")
-                .as_deref()
-                .map(str::trim),
+            header_value(&head, "sec-websocket-version").map(str::trim),
             Some("13")
         );
         assert!(header_value(&head, "sec-websocket-key").is_some());
@@ -2013,14 +2055,12 @@ mod tests {
         .expect("调用方自带 Origin 的升级应当成功");
         let head = server.await.unwrap();
         assert_eq!(
-            header_value(&head, "origin").as_deref().map(str::trim),
+            header_value(&head, "origin").map(str::trim),
             Some("https://panel.example.com"),
             "显式 Origin 必须原样发出：\n{head}"
         );
         assert_eq!(
-            header_value(&head, "authorization")
-                .as_deref()
-                .map(str::trim),
+            header_value(&head, "authorization").map(str::trim),
             Some("Bearer test-token"),
             "其他自定义头必须保留：\n{head}"
         );

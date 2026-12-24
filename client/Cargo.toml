@@ -61,6 +61,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # 单元测试里构造面板下发的 ServerCmd（里面带 serde_json::Value）
 serde_json = { workspace = true }
 

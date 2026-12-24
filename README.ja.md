@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.4-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.5-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 
 ### 方法 1: crates.io（Rust ユーザーに推奨）
 
-3 つの `frpx-*` クレートはワークスペースバージョン `1.4.4` を使用しており、
+3 つの `frpx-*` クレートはワークスペースバージョン `1.4.5` を使用しており、
 **crates.io にはまだ公開されていません**。リリースが crates.io に公開された
 後に利用可能になります。それまでは
 [Releases](https://github.com/kenvix/FrpX/releases) からバイナリを取得してください
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **バージョンと提供状況**: `frpx-*` は新しいクレート名で、crates.io には
-> まだ公開されていません。ワークスペースバージョンは `1.4.4` です。
+> まだ公開されていません。ワークスペースバージョンは `1.4.5` です。
 > 1.4.0 より前のリリースは `nfrp-*` というクレート名を使用しており、こちらは
 > crates.io に残っています（最新は `0.7.11`）。再現可能な成果物が必要なら
 > [方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード) を使ってください。
@@ -303,7 +303,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-Linux で自動テスト 2828 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+Linux で自動テスト 2848 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -340,6 +340,10 @@ x86、x64、ARM の標準ビルドには全体に O3 を適用します。Linux 
 KCP の誤り訂正では、実行時に AVX-512BW、AVX2、SSSE3、ARM64 NEON のいずれかを選択します。
 SSE2 までしか対応していない x64 プロセッサーでは汎用処理を使用します。
 [ビルド設定](docs/build-profiles.md)
+
+FrpX のバージョンは `frps -V` または `frpc -V` で確認できます。
+`-v`、`--version`、`--frp-version` は互換対象の frp のバージョンを表示します。
+[アップグレードとロールバックの手順（中国語）](docs/operations.md)
 
 ### サーバー（公開ホスト）
 
@@ -869,7 +873,7 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2828 通過 / 0 失敗 / 18 ignored（Linux）
+cargo test --workspace                                  # 2848 通過 / 0 失敗 / 18 ignored（Linux）
 ```
 
 Linux では手動ベンチマーク 8 件とドキュメントの例 10 件を省略します。Windows ではさらに、管理者権限と `wintun.dll` が必要な Wintun テスト 3 件を省略します。
@@ -885,11 +889,13 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
 
 ### ベンチマークと I/O モデル
 
-性能の数字は実測値です。round-11 の数値と round-12 の再検証は [QUALITY.md](QUALITY.md) にあります。
+測定環境と負荷条件は [QUALITY.md](QUALITY.md) に記載しています。
 
-- **メモリは負荷で変わります**：3.5 MB はクライアント未接続のサーバーの値で、
-  frpx-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。アクティブな中継 1 本ごとに
-  サーバー RSS は約 224〜244 KiB 増えます（relay buffer 2 × 128 KiB）。
+- **メモリ使用量**　同じ環境での過去の測定では、クライアント未接続時の
+  サーバーの常駐メモリは約 3.5 MB、トンネルを 100 本登録した状態では
+  7.4〜11.5 MiB でした。FrpX 1.4.4 以降では、TCP 転送の各方向で必要に応じて
+  128 KiB のバッファを借り、未送信データがなくなると返却します。
+  各ワーカースレッドは最大 2 個のバッファを再利用のために保持します。
 - **既定の I/O は Tokio/mio。Linux の `io_uring` は任意の raw TCP バックエンド（既定オフ）**：
   Linux のソケットは mio の epoll、Windows のソケットは mio の IOCP ベースの readiness
   （Tokio の I/O driver であり、独自 IOCP や overlapped `WSARecv`/`WSASend` では

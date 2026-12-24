@@ -14,7 +14,10 @@ cargo build --release --locked -p frpx-server -p frpx-client
 
 将 `target/release` 下的 `frpx-server` 放到服务器，将 `frpx-client` 放到内网主机。以下示例假设程序已加入 PATH。发行包内以兼容上游的 `frps` 和 `frpc` 提供；使用发行包时请相应替换命令名。
 
+使用发行包时，执行 `frps -V` 或 `frpc -V` 查看 FrpX 版本。`-v`、`--version` 和 `--frp-version` 显示兼容的上游 frp 版本。已有安装请参阅[升级与回退](docs/operations.md)，其中包括 Docker Compose、systemd 和 Windows 服务的操作步骤。
+
 ## 构建档位
+
 x86、x64 和 ARM 默认以全局 O3 编译。Linux x64 和 ARM 的 `performance` 包与默认包使用同一份程序。ARM 另有 `min-size` 版，MIPS 保留原有构建选项。KCP 纠错可在运行时自动选择 AVX-512BW、AVX2、SSSE3 或 ARM64 NEON。仅支持 SSE2 的 x64 处理器会使用通用实现。详见[构建配置](docs/build-profiles.md)。
 
 ## 转发一个 TCP 端口

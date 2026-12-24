@@ -30,7 +30,6 @@ use std::net::SocketAddr;
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -210,17 +209,14 @@ async fn connect_target(
         }
     }
     let stream = match tcp.local_bind {
-        Some(local) => connect_happy_eyeballs_bound(&addrs, local, deadline)
-            .await
-            .with_context(|| {
-                format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）")
-            })?,
-        None => crate::httpc::connect_happy_eyeballs(&addrs, deadline)
-            .await
-            .with_context(|| {
-                format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）")
-            })?,
-    };
+        Some(local) => crate::httpc::connect_happy_eyeballs_with(&addrs, deadline, |addr| {
+            dial_bound(addr, local)
+        })
+        .await
+        .with_context(|| format!("从本地地址 {local} 建立连接失败")),
+        None => crate::httpc::connect_happy_eyeballs(&addrs, deadline).await,
+    }
+    .with_context(|| format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）"))?;
     let _ = stream.set_nodelay(true);
     if tcp.keepalive_secs > 0 {
         if let Err(e) = crate::util::set_tcp_keepalive(&stream, tcp.keepalive_secs) {
@@ -231,87 +227,6 @@ async fn connect_target(
         }
     }
     Ok(stream)
-}
-
-/// 绑定指定本地地址的 Happy Eyeballs 拨号，语义与
-/// [`crate::httpc::connect_happy_eyeballs`] 一致（按 `HAPPY_EYEBALLS_STAGGER`
-/// 错峰，整组共享 `deadline`，任一成功即返回）。
-async fn connect_happy_eyeballs_bound(
-    addrs: &[SocketAddr],
-    local: SocketAddr,
-    deadline: Option<Instant>,
-) -> Result<TcpStream> {
-    let total = addrs.len();
-    let mut tasks: JoinSet<(SocketAddr, Result<TcpStream>)> = JoinSet::new();
-    let start = Instant::now();
-    let mut next = 0usize;
-    let mut next_start = start;
-    let mut last_err: Option<(SocketAddr, anyhow::Error)> = None;
-
-    loop {
-        if next < total && Instant::now() >= next_start {
-            let addr = addrs[next];
-            next += 1;
-            tasks.spawn(async move {
-                let result = dial_bound(addr, local).await;
-                (addr, result)
-            });
-            next_start = start + crate::httpc::HAPPY_EYEBALLS_STAGGER * (next as u32);
-            continue;
-        }
-        if tasks.is_empty() && next >= total {
-            break;
-        }
-
-        let has_next = next < total;
-        let stagger_until = next_start;
-        let stagger = async move {
-            if has_next {
-                tokio::time::sleep_until(stagger_until).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let timeout = async {
-            match deadline {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(stagger);
-        tokio::pin!(timeout);
-        tokio::select! {
-            biased;
-            joined = tasks.join_next(), if !tasks.is_empty() => {
-                match joined {
-                    Some(Ok((_addr, Ok(stream)))) => return Ok(stream),
-                    Some(Ok((addr, Err(e)))) => {
-                        last_err = Some((addr, e));
-                        if next < total {
-                            next_start = Instant::now();
-                        }
-                    }
-                    Some(Err(e)) => {
-                        last_err = Some((local, anyhow!("拨号任务异常结束：{e}")));
-                    }
-                    None => {}
-                }
-            }
-            _ = &mut stagger, if has_next => {}
-            _ = &mut timeout, if deadline.is_some() => {
-                return Err(anyhow!(
-                    "建连超时：已尝试 {next}/{total} 个地址，剩余预算已用完"
-                ));
-            }
-        }
-    }
-
-    match last_err {
-        Some((addr, e)) => Err(e).with_context(|| {
-            format!("连接 {addr} 失败（已尝试全部 {total} 个绑定本地地址 {local} 的候选）")
-        }),
-        None => Err(anyhow!("没有可用地址完成建连")),
-    }
 }
 
 async fn dial_bound(addr: SocketAddr, local: SocketAddr) -> Result<TcpStream> {

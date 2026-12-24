@@ -1824,11 +1824,20 @@ quic = true        # connect to the server over QUIC (requires quic_listen)
 
 /* ======================== Performance & I/O ======================== */
 PAGES_EN['performance'] = `
-<h1>Performance &amp; I/O model</h1>
-<p class="lead">Every number comes from a measurement and is tied to a host, a load and build options. None is a WAN guarantee or a CI gate.</p>
+<h1>Performance and I/O</h1>
+<p class="lead">Choose a package for your CPU architecture. To estimate memory use, measure registered tunnels, active transfers and throughput separately.</p>
 
-<h2>Memory: 3.5 MB is a bare server</h2>
-<p>Round 11 measured HEAD <code>493e35d</code> release builds with <code>scripts/bench_mem.py</code> on one Windows 11 + WSL2 Ubuntu 22.04 host (AMD Ryzen 9 7945HX, 32 logical CPUs; median VmRSS):</p>
+<h2>Build profiles and CPU features</h2>
+<p>Default x86, x64 and ARM packages use O3 throughout. The Linux x64 and ARM <code>performance</code> packages contain the same binaries as the default downloads. ARM also has a <code>min-size</code> build. MIPS defaults to size optimization with O3 for selected dependencies. For O3 throughout on MIPS, choose <code>performance</code>.</p>
+<p>KCP error correction selects a kernel at runtime. On x86 and x64 it checks for AVX-512F with AVX-512BW, AVX2 with SSSE3, and SSSE3. ARM64 can use NEON. A portable fallback works on older x64 CPUs with SSE2. Snappy checks for SSE4.2 or ARM64 CRC support separately. Plain TCP forwarding skips KCP error correction.</p>
+
+<h2>Connections and buffers</h2>
+<p>Since 1.4.4, each direction of a TCP relay borrows a 128 KiB buffer on demand. Partial writes retain pending bytes. Once the write completes, the buffer returns to a thread-local pool that caches up to two buffers per worker.</p>
+<p>In a WSL2 Ubuntu 22.04 test, 512 idle relay directions held no buffers. With data pending in all 512 directions they held 64 MiB in total. These figures exclude worker caches, TLS and socket buffers.</p>
+<p>FrpX 1.4.5 streams WebSocket and WSS data as the payload arrives. The maximum frame payload is 16 MiB and the read-ahead window is 16 KiB. Larger reads can go directly into the caller’s buffer. Ping, Pong and Close frames are processed in full.</p>
+
+<h2>Server memory</h2>
+<p>These historical results are from revision <code>493e35d</code> on a Ryzen 9 7945HX running Ubuntu 22.04 under WSL2. Both servers used the FrpX client. The benchmark closed the test connections before sampling VmRSS.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Scenario</th><th>frpx-server</th><th>official frps 0.72.1</th><th>Ratio</th></tr></thead>
@@ -1841,47 +1850,31 @@ PAGES_EN['performance'] = `
 </tbody>
 </table>
 </div>
-<p>The official arm is official <code>frps 0.72.1</code> + <code>frpx-client</code>. That script closes each probe connection before reading RSS, so these numbers exclude active transfers. In a separate 10→100 active-relay test, FrpX added 224–244 KiB RSS per relay (official 206–219 KiB). The old 28.8–31.8 MB figure is close to official 0.72.1 at 1000 tunnels (32.5 MiB); on this host the gap is 2.1–5.1×, not an order of magnitude. Round 12 re-ran the same script on a newer build (WSL2): bare 3,504 KiB, 100 tunnels 11,176 KiB (32 logical CPUs) / 7,132 KiB (4 CPUs), 0 tunnels 4,752 / 4,300 KiB — same magnitudes (ratios 2.3–5.2×; N=1000 and active-relay rows were not re-run).</p>
 
-<h2>Throughput: loopback baseline</h2>
-<p><code>scripts/bench_relay.py</code> measures end-to-end goodput of one TCP proxy (Python peer/backend, loopback, timer covers the transfer only). The round-11 4-CPU WSL2 audit (default tcpMux, 256 MiB): FrpX median 87.8 MiB/s, official 0.72.1 85.3 MiB/s (3 runs each); round 12 did not re-run this cell. That is a same-host baseline only.</p>
-<p>On this Windows 11 host (32 logical CPUs, 128 MiB, one stream, MiB/s), the round-11 single batch was 59.2 / 54.8 / 69.8 / 69.2 (tcpMux on) and 46.0 / 54.2 / 63.5 / 62.7 (off). Round 12 re-ran the same prebuilt binaries and added four interleaved rounds (profile order rotated); pooling round 11 + rerun + interleaved gives 10 samples per profile (6 for official). Pooled medians:</p>
-<div class="table-wrap">
-<table>
-<thead><tr><th>Mode</th><th>z+LTO</th><th>package opt 3</th><th>global opt 3</th><th>official 0.72.1*</th></tr></thead>
+<h2>WebSocket loopback throughput</h2>
+<p>Each run transferred 256 MiB from the backend over TLS with TCP multiplexing on Windows 11 x64. Extra proxy encryption and compression were off. After warmup, the benchmark alternated versions 1.4.3 and 1.4.4 for 12 pairs of runs.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Version</th><th>Median throughput</th><th>Interquartile range</th><th>Median combined CPU time</th></tr></thead>
 <tbody>
-<tr><td>Encrypted, tcpMux on</td><td>56.37</td><td>54.88</td><td>61.34</td><td>69.09</td></tr>
-<tr><td>Encrypted, tcpMux off</td><td>54.64</td><td>53.47</td><td>63.72</td><td>68.51</td></tr>
-</tbody>
-</table>
-</div>
-<p>* Official column: pooled n=6 medians (round 11: 69.15 / 62.72; round 12: 56.10 / 72.94). In the same-round <code>--official-bin-dir</code> runs the FrpX arm was package 3 (pooled 57.23 / 55.89). The official arm is noisy — from one batch to the next tcpMux-on moved 69.2→56.1 and tcpMux-off 62.7→72.9; plain mode was wider still (official plain tcpMux-on: 60.9–115.9 in round 11, 54.0–128.2 in round 12). Do not quote a single official value as a precise baseline.</p>
-<p>On pooled 10-sample medians, <strong>package 3 vs z is −2.6% (tcpMux on) / −2.2% (off)</strong> — within noise on v1 encrypted E2E (round-12 rerun: 52.7 vs 55.6 off and 58.5 vs 56.6 on; four interleaved rounds: +3.2% on / −3.6% off). <strong>Global 3 vs z is +8.8% / +16.6%</strong> (rerun: +8.9% on / +27.3% off) — consistently positive, but not the 18–38% quoted from the round-11 single batch. Against a fresh <code>493e35d</code> rebuild (49.7 / 38.0 MiB/s), pooled current z (56.4 / 54.6) is +13.4% / +43.9%; the literal 59.2 / 46.0 is one noisy batch. Pooled official is still faster on encrypted loopback (69.09 / 68.51 vs FrpX package 3 at 57.23 / 55.89, ~21–23%), but no longer ~2×.</p>
-<p>The round-11 plain-mode numbers also need their raw data: the <code>pkg3-plain-mux</code> batch was [44.63, 40.46, 73.83] (median 44.63; two of the three samples are below 45), not a one-off outlier. The 70.9 value was the <em>FrpX</em> arm of a separate <code>official-plain-mux</code> batch (FrpX 70.89, official 94.19); the 44.6 batch had no same-round official run. Round 12 measured <code>pkg3-plain-mux</code> at a median of 82.35 (80.5–97.5), so 44.6 is not representative. Plain single-batch spreads were huge (<code>z</code> plain tcpMux-on 28.5–75.5; official plain tcpMux-on 54.0–128.2, a 137% spread): treat sub-20% differences from one batch as noise and prefer pooled/interleaved runs with min–max.</p>
-
-<h2>Release profile: z by default, opt 3 for hot crates</h2>
-<p>Global <code>opt-level=3</code> grows frpx-server / frpx-client by 60.0% / 47.9% (5,770,752→9,232,384 B, 4,595,200→6,797,312 B). Round 12 re-ran the in-memory probes (two sequential runs, same binaries) after round 11: the robust package-3 win is AES-GCM, not v1 E2E. <code>AeadWriter::seal</code> rose 236→596–621 MiB/s (~2.5–2.6×) and raw AES-256-GCM 273→393–409 MiB/s (+47%); v1 CFB on package 3 was 529–532 MiB/s vs z 480–507 (about +6%), so round 11's “CFB lower than z” was one-run noise. <code>ProxyStream</code> +10% for package 3 did not reproduce: rerun write was +3–7% and read was slightly below z (474.6–485.9 vs 491.8–493.2). Global 3 reached raw AES-256-GCM 2020–2024 MiB/s, <code>AeadWriter::seal</code> 768–838 and v1 CFB 671–676 MiB/s (~1.3–1.4× z).</p>
-<p>The E2E script only runs v1 (CFB): <code>scripts/bench_relay.py</code> has no <code>--protocol v2</code> and the AES-GCM path was never measured end-to-end. On v1 E2E, package 3 is within noise of z (−2.6% / −2.2% pooled, see above) and global 3 is +8.8% / +16.6%. <code>Cargo.toml</code> keeps <code>opt-level="z"</code> as the default and overrides only <code>frpx-common</code> + the crypto dependencies (+9.5% / +11.6% size) on the strength of the AEAD microbench; if encrypted throughput matters more, switch the default to 3: v1 encrypted loopback rises ~+9–17% over z (pooled; one rerun batch +8.9% / +27.3%) and raw GCM ~7.3–7.5×, at +48–60% size.</p>
+<tr><td>1.4.3</td><td>86.15 MiB/s</td><td>84.28 to 89.22 MiB/s</td><td>17.53 s/GiB</td></tr>
+<tr><td>1.4.4</td><td>83.82 MiB/s</td><td>77.48 to 88.14 MiB/s</td><td>16.41 s/GiB</td></tr>
+</tbody></table></div>
+<p>Each version transferred data faster in six pairs. Median CPU time across the two processes fell by about 6.4% in 1.4.4.</p>
 
 <h2>I/O model</h2>
 <ul>
-<li><strong>Linux sockets (default)</strong>: Tokio → mio epoll; no tokio_unstable and no Tokio io-uring feature.</li>
-<li><strong>Windows sockets</strong>: Tokio → mio IOCP-backed readiness, not a project-owned IOCP and no overlapped <code>WSARecv</code>/<code>WSASend</code>.</li>
-<li><strong>Optional Linux io_uring raw-TCP backend (default off)</strong>: <code>common/src/io_uring_relay.rs</code> (round 12, <code>71f4061</code>) uses <code>io-uring 0.7.17</code> with registered fixed buffers, <code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> and eventfd. It only engages when both ends are bare <code>TcpStream</code>s (consumed <code>PrefixedStream</code>/<code>BoxStream</code> wrappers allowed). Enable with <code>--features frpx-common/io-uring</code> and <code>FRPX_IO_URING=auto</code> (or <code>require</code>); unset/<code>off</code> keeps epoll. TLS/yamux/encryption/compression/throttling still use epoll. <code>auto</code> falls back to epoll only on ring setup failure; <code>FRPX_IO_URING_SPLICE=1</code> enables the optional splice path (fixed-buffer READ/WRITE otherwise). Verified end-to-end on WSL2 6.18 and fallback on WSL1 4.4. Round 29 (3e15eae) retest: default <code>tls_enable=true</code> + <code>tcp_mux=true</code> means work streams are wrapped and io_uring is unreachable in the default config; set both false on both ends to reach it. WSL2 medians: epoll 21.0 vs uring-fixed 17.9 vs uring-splice 21.3 MiB/s (no gain); release still builds without the feature, CI now compiles/tests the optional path.</li>
-<li><strong>Linux TUN</strong>: <code>AsyncFd</code> with one read/write per packet (no io_uring, no batching); <strong>Windows Wintun</strong>: a blocking <code>WaitForMultipleObjectsEx</code> thread plus a bounded <code>mpsc</code> channel, not IOCP.</li>
-<li><strong>Relay</strong>: default <code>copy_bidirectional_with_sizes</code> with 2 × 128 KiB heap buffers per active relay; the io_uring fixed-buffer backend is used only in the opt-in raw-TCP case above.</li>
+<li>Linux uses Tokio and mio with epoll by default. On Windows, mio receives socket readiness notifications through IOCP.</li>
+<li>On Linux, build with <code>--features frpx-common/io-uring</code> and set <code>FRPX_IO_URING=auto</code> to enable the optional backend for relays with direct access to both TCP sockets. TLS, yamux, compression and rate limiting continue to use Tokio.</li>
+<li>Linux TUN uses <code>AsyncFd</code>. Windows Wintun uses a dedicated thread and a bounded receive queue.</li>
 </ul>
-<p>Full numbers, variance and reproduction commands are in <code>QUALITY.md</code> (section “Performance benchmarks and I/O model”).</p>
+<p>See <a href="https://github.com/kenvix/FrpX/blob/main/QUALITY.md">QUALITY.md</a> for further results and reproduction steps.</p>
 
-<h2>Reproduce</h2>
-<pre><code>python3 scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
-python3 scripts/bench_relay.py --frpx-bin-dir target/release
-python3 scripts/bench_relay.py --frpx-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
-python3 scripts/bench_relay.py --frpx-bin-dir target/release --encrypt --no-tls --no-tcp-mux --mib 128 --repeat 3
-# optional Linux io_uring raw-TCP backend (off by default)
-cargo build --release -p frpx-server -p frpx-client --features frpx-common/io-uring
-FRPX_IO_URING=auto ./target/release/frpx-server -c frps.toml
-cargo run --release -p frpx-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072</code></pre>
+<h2>Measure memory and TCP throughput</h2>
+<p>Run these commands in the repository root. The memory test requires Linux. The loopback test times the transfer only.</p>
+<pre><code>cargo build --release --locked -p frpx-server -p frpx-client
+python scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
+python scripts/bench_relay.py --frpx-bin-dir target/release
+python scripts/bench_relay.py --frpx-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3</code></pre>
 `;
 
 /* ======================== Windows service (SCM) ======================== */

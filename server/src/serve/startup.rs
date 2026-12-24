@@ -465,7 +465,8 @@ impl Shutdown {
         }
     }
 
-    /// 领一个只计数、不绑定任务的守卫（SSH 会话等由别的运行时持有生命周期的场景）。
+    /// SSH 会话由网关持有，单独记录活动会话数量。
+    #[cfg(feature = "ssh_gateway")]
     pub(crate) fn guard(self: &Arc<Self>) -> ShutdownGuard {
         self.active.fetch_add(1, Ordering::SeqCst);
         ShutdownGuard {

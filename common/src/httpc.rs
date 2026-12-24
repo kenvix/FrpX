@@ -20,7 +20,6 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -281,120 +280,99 @@ async fn request_inner(
     parse_response(&raw)
 }
 
-/// 多地址拨号时相邻两次尝试的错峰间隔（对齐 Go `net.Dialer.FallbackDelay`
-/// 的 300ms 量级：既不等前一个的完整超时，也不一窝蜂同时发 SYN）。
+/// 上一个地址尚未返回时，等待此间隔再尝试下一个地址。
 pub const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
 
-/// 一次建连尝试的 future 类型（已装箱，便于 `FuturesUnordered` 并发轮询）。
-type DialAttempt = Pin<Box<dyn Future<Output = (SocketAddr, std::io::Result<TcpStream>)> + Send>>;
+/// 整组候选地址的连接时间已用完。
+#[derive(Debug, thiserror::Error)]
+#[error("连接超时，已尝试 {started}/{total} 个地址")]
+pub struct ConnectTimeout {
+    started: usize,
+    total: usize,
+}
 
-/// 对**已解析**的地址列表做错峰 Happy Eyeballs 连接。
-///
-/// * 第一个地址立即尝试；之后每 [HAPPY_EYEBALLS_STAGGER] 启动下一个，
-///   任一成功立即返回并取消其余尝试；
-/// * 有 `deadline` 时整组尝试共用同一个截止时刻 —— 每个尝试都受**剩余预算**
-///   约束，黑洞首地址不会耗尽全部时间让后面的地址没机会；
-/// * `deadline = None` 时保留“不设整组超时”语义，但仍然错峰并行。
-///
-/// 供 `client` 的 VirtualNet / 健康检查等独立出站连接复用（它们各自已有
-/// 解析出来的 `SocketAddr` 列表）。
+/// 依次尝试解析出的地址。首个连接成功后立即取消其他尝试。
 pub async fn connect_happy_eyeballs(
     addrs: &[SocketAddr],
     deadline: Option<Instant>,
 ) -> Result<TcpStream> {
-    connect_happy_eyeballs_with(addrs.to_vec(), deadline, HAPPY_EYEBALLS_STAGGER, |addr| {
-        Box::pin(async move { (addr, TcpStream::connect(addr).await) })
+    connect_happy_eyeballs_with(addrs, deadline, |addr| async move {
+        Ok(TcpStream::connect(addr).await?)
     })
     .await
 }
 
-/// [`connect_happy_eyeballs`] 的可注入版本：`start` 决定每个地址怎么拨，
-/// 单测用它精确模拟“首个地址黑洞、第二个可达”。
-async fn connect_happy_eyeballs_with<F>(
-    addrs: Vec<SocketAddr>,
+/// 使用调用方的连接方法。所有尝试都在当前任务内轮询，可以借用配置。
+/// 只有多个候选地址才建立并发队列。快速失败时立即尝试下一地址。
+pub async fn connect_happy_eyeballs_with<F, Fut>(
+    addrs: &[SocketAddr],
     deadline: Option<Instant>,
-    stagger: Duration,
     mut start: F,
 ) -> Result<TcpStream>
 where
-    F: FnMut(SocketAddr) -> DialAttempt,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<TcpStream>>,
 {
     let total = addrs.len();
     if total == 0 {
         bail!("没有可连接的地址");
     }
-    let mut pending = addrs.into_iter();
-    let mut next = pending.next();
-    let mut started = 0usize;
-    let mut next_start = Instant::now();
-    let mut inflight: FuturesUnordered<DialAttempt> = FuturesUnordered::new();
-    let mut last_err: Option<anyhow::Error> = None;
-
-    loop {
-        // 到点就启动下一个地址（第一个立即启动）。
-        if let Some(addr) = next.take() {
-            if started == 0 || Instant::now() >= next_start {
-                inflight.push(start(addr));
-                started += 1;
-                next = pending.next();
-                next_start = Instant::now() + stagger;
-                continue;
-            }
-            // 还没到错峰时刻：放回去，由下面的 stagger 分支唤醒。
-            next = Some(addr);
-        }
-        if inflight.is_empty() {
-            break;
-        }
-
-        let stagger_until = next_start;
-        let has_next = next.is_some();
-        let stagger_sleep = async move {
-            if has_next {
-                tokio::time::sleep_until(stagger_until).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let deadline_sleep = async move {
-            match deadline {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(stagger_sleep);
-        tokio::pin!(deadline_sleep);
-
-        tokio::select! {
-            biased;
-            joined = inflight.next(), if !inflight.is_empty() => {
-                match joined {
-                    Some((_addr, Ok(stream))) => return Ok(stream),
-                    Some((addr, Err(e))) => {
-                        last_err = Some(
-                            anyhow::Error::new(e).context(format!("连接 {addr} 失败"))
-                        );
-                        // 快速失败（ECONNREFUSED 等）立刻试下一个，不必等错峰。
-                        if next.is_some() {
-                            next_start = Instant::now();
-                        }
-                    }
-                    None => {}
-                }
-            }
-            _ = &mut stagger_sleep, if has_next => {}
-            _ = &mut deadline_sleep, if deadline.is_some() => {
-                let err = last_err.take().unwrap_or_else(|| anyhow!("建连超时"));
-                return Err(err.context(format!(
-                    "连接超时：已尝试 {started}/{total} 个地址，剩余预算已用完"
-                )));
-            }
-        }
+    // timeout_at 先轮询内部 future，必须在发起连接前单独处理已过期的期限。
+    if deadline.is_some_and(|at| at <= Instant::now()) {
+        return Err(ConnectTimeout { started: 0, total }.into());
     }
+    let mut started = 0;
+    let attempts = async {
+        if let &[addr] = addrs {
+            started = 1;
+            return start(addr)
+                .await
+                .with_context(|| format!("连接 {addr} 失败"));
+        }
 
-    let err = last_err.unwrap_or_else(|| anyhow!("所有地址都连接失败"));
-    Err(err.context(format!("{total} 个解析地址全部连接失败")))
+        let mut inflight = FuturesUnordered::new();
+        for &addr in addrs {
+            if started > 0 && deadline.is_some_and(|at| at <= Instant::now()) {
+                return Err(ConnectTimeout { started, total }.into());
+            }
+            let attempt = start(addr);
+            started += 1;
+            inflight.push(async move { (addr, attempt.await) });
+            if started == total {
+                break;
+            }
+            tokio::select! {
+                biased;
+                result = inflight.next() => {
+                    if let Some((_, Ok(stream))) = result {
+                        return Ok(stream);
+                    }
+                }
+                _ = tokio::time::sleep(HAPPY_EYEBALLS_STAGGER) => {}
+            }
+        }
+        // 全部候选地址已开始连接。只要还有尝试未完成，就继续等待。
+        while let Some((addr, result)) = inflight.next().await {
+            if result.is_ok() || inflight.is_empty() {
+                return result
+                    .with_context(|| format!("连接 {addr} 失败，已尝试全部 {total} 个地址"));
+            }
+        }
+        bail!("没有可连接的地址")
+    };
+
+    let Some(at) = deadline else {
+        return attempts.await;
+    };
+    match tokio::time::timeout_at(at, attempts).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectTimeout { started, total }.into()),
+    }
 }
+
+#[cfg(test)]
+#[path = "dial_tests.rs"]
+mod dial_tests;
 
 /// 直连一个 `host:port`。
 ///
@@ -2005,24 +1983,18 @@ mod tests {
         ];
         let started = Instant::now();
         let deadline = started + Duration::from_millis(600);
-        let err = connect_happy_eyeballs_with(
-            addrs,
-            Some(deadline),
-            HAPPY_EYEBALLS_STAGGER,
-            move |addr| {
-                attempts_for_dial.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move {
-                    // 模拟黑洞：一直不返回，直到整组 deadline 取消。
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    (addr, Ok(TcpStream::connect(addr).await.unwrap()))
-                })
-            },
-        )
+        let err = connect_happy_eyeballs_with(&addrs, Some(deadline), move |_addr| {
+            attempts_for_dial.fetch_add(1, Ordering::SeqCst);
+            // 模拟黑洞：一直不返回，直到整组 deadline 取消。
+            std::future::pending::<anyhow::Result<TcpStream>>()
+        })
         .await
         .expect_err("全黑洞地址必须按共享 deadline 超时");
         let elapsed = started.elapsed();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("超时"), "错误应说明超时：{msg}");
+        assert!(
+            err.downcast_ref::<ConnectTimeout>().is_some(),
+            "错误应保留 ConnectTimeout 类型：{err:#}"
+        );
         assert!(
             elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(2),
             "应在共享 deadline 附近返回（实际 {elapsed:?}）"

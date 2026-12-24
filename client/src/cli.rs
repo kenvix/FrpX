@@ -1,13 +1,8 @@
-//! 客户端命令行接口（clap 定义）。
+//! 客户端命令行参数、子命令和补全脚本。
 //!
-//! 职责：声明 `frpx-client` 的顶层参数、`verify` / `reload` / `status` / `stop`
-//! 子命令，以及官方 frpc 的 single-proxy 快捷命令、`nathole` 与 `completion`。
-//! Windows 构建另有 `service` 子命令（SCM 安装 / 启停 / 暂停 / 状态 / 服务态
-//! 运行；参数类型在 `service_cli` 模块，仅 Windows 编译）。
-//! 只做解析、参数到配置 JSON 的纯转换与补全脚本生成，不含任何网络/业务逻辑。
-//! 并发/所有权契约：纯数据，`main` 解析后按值持有；没有任务、通道、原子计数。
-//! 不变量：字段名与 clap 注解（尤其 `-v/--frp-version` 只输出裸版本号）是面板 /
-//! 启动器逐字符解析的对外契约，改动会直接改变 `frpc -v` 的输出。
+//! `-V` 显示 FrpX 发行版本。为兼容上游管理工具，`-v`、`--version` 和
+//! `--frp-version` 只输出兼容的 frp 版本号。Windows 另有管理系统服务的
+//! `service` 子命令。
 
 use std::collections::BTreeMap;
 
@@ -33,7 +28,7 @@ pub(crate) fn parse_config_path_allow_empty(
     about = "FrpX 客户端（兼容原版 frp）"
 )]
 pub(crate) struct Cli {
-    /// 打印 FrpX 包版本（等价官方 `frpc -V` 的格式）
+    /// 显示 FrpX 程序名称和发行版本。
     #[arg(short = 'V')]
     pub(crate) pkg_version: bool,
 
@@ -45,18 +40,11 @@ pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 
-    /// 打印上游 frp 兼容版本号（同官方 `frpc -v` / `frpc --version`）
-    ///
-    /// 只输出裸版本号（如 `0.71.0`），一个多余的字都不加 —— 因为面板和启动器
-    /// 会逐字符解析它：NetTool 里的樱花、OpenFrp 都是跑 `frpc -v` 拿到版本号后
-    /// 报给平台，平台据此决定下发 **legacy INI** 还是 **TOML** 配置。
-    /// 这一项解析不出来时对方会当我们是远古版本，于是丢来一份 INI。
-    ///
-    /// 想看 FrpX 自己的版本请用 `--version`。
+    /// 显示兼容的上游 frp 版本。使用 -V 查看 FrpX 发行版本。
     #[arg(short = 'v', long = "version")]
     pub(crate) version: bool,
 
-    /// 打印上游 frp 兼容版本号（FrpX 扩展的别名）
+    /// 显示兼容的上游 frp 版本，与 -v 相同。
     #[arg(long = "frp-version")]
     pub(crate) frp_version: bool,
 

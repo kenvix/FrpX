@@ -47,40 +47,30 @@ use tracing::{debug, info, warn};
 
 use crate::{p2p, ClientSession};
 
-/// 等控制会话就绪（客户端重连期间会短暂等待）。
+/// 收到新的本地连接时，最多等待 15 秒供客户端重新连接。
 async fn wait_session(
     session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
 ) -> Result<Arc<ClientSession>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(s) = (*session_rx.borrow()).clone() {
-            return Ok(s);
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            bail!("等待控制会话就绪超时（客户端还在重连？）");
-        }
-        if tokio::time::timeout(remaining, session_rx.changed())
-            .await
-            .is_err()
-        {
-            bail!("等待控制会话就绪超时（客户端还在重连？）");
-        }
+    if let Some(session) = session_rx.borrow_and_update().clone() {
+        return Ok(session);
     }
+    tokio::time::timeout(Duration::from_secs(15), wait_session_forever(session_rx))
+        .await
+        .context("等待控制会话就绪超时")?
 }
 
-/// 官方 STCP VirtualNet visitor 的等待：与普通 visitor 的 15 秒不同，该插件
-/// 是常驻的，控制会话暂时没起来时要一直等，而不是把任务退出。
+/// 常驻访问者在控制连接恢复后继续工作，客户端停止时结束等待。
 async fn wait_session_forever(
     session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
 ) -> Result<Arc<ClientSession>> {
     loop {
-        if let Some(s) = (*session_rx.borrow()).clone() {
-            return Ok(s);
+        if let Some(session) = session_rx.borrow_and_update().clone() {
+            return Ok(session);
         }
-        if session_rx.changed().await.is_err() {
-            bail!("等待控制会话就绪时客户端已停止");
-        }
+        session_rx
+            .changed()
+            .await
+            .context("等待控制会话就绪时客户端已停止")?;
     }
 }
 
@@ -1226,19 +1216,9 @@ async fn run_inner<U: Into<WireIdentity>>(
     Ok(())
 }
 
-/// SUDP 访问方：本地 UDP 监听 + **一条**持久 visitor 工作连接。
-///
-/// 与官方 SUDP 行为一致：
-/// * 本地开**一个** UDP socket（`bind_addr:bind_port`），收发都用它；
-/// * 建**一条** `NewVisitorConn` 工作连接，帧上跑 `UdpPacket` 消息（type 13）；
-/// * 服务端的响应按帧里的 `remote_addr` 写回对应访客 —— 注意**必须用监听的那个
-///   socket 回**：访客只认自己发往的那个端口，另起一个随机端口的 socket 发出去，
-///   对端要么收不到、要么当成陌生来源丢掉（"能发出去"不等于"对端认"）；
-/// * 空闲 30 秒没数据就往工作连接发 `Ping` 保活（官方 frps 对 UDP 工作连接设 60s 读超时）；
-/// * 工作连接断开后回到外层重新等一个有效会话再重建通道 —— 控制连接重连不该
-///   让 visitor 直接死掉。
-///
-/// 一条持久工作连接 + 一个本地 socket —— 不是"每个报文新建一条连接"。
+/// SUDP 访问者通过一个本地 UDP 套接字和一条持久工作连接转发数据报。
+/// 回复时按 `remote_addr` 从原端口发回。提供端的 Ping 和其他入站消息
+/// 都会重置 60 秒读超时。工作连接断开后，使用当前控制会话重新连接。
 async fn run_sudp(
     session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: VisitorConfig,
@@ -1262,18 +1242,7 @@ async fn run_sudp(
 
     let mut buf = vec![0u8; 65507];
     loop {
-        // 每次（重）建通道都取当前有效会话：控制连接重连后这里会拿到新的那份
-        let session = loop {
-            match wait_session(session_rx).await {
-                Ok(s) => break s,
-                Err(e) => {
-                    warn!(visitor = %cfg.name, "等待控制会话超时，1 秒后重试：{e:#}");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        };
-        // 每次（重）建通道都按当前生效身份算目标名：登录前的空 user / 旧
-        // OIDC sub 或登录插件改写后的身份，都会在这里自然生效。
+        let session = wait_session_forever(session_rx).await?;
         let target = visitor_target(&cfg, &identity.current_user());
         let mut udp_conn = match open_sudp_work_conn(&session, &cfg, &target).await {
             Ok(c) => c,
@@ -1649,6 +1618,66 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         format!("{prefix}-{}-{nanos}", std::process::id())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_session_returns_stop_error_when_sender_is_closed() {
+        let (tx, mut rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        drop(tx);
+
+        let result = tokio::time::timeout(Duration::from_millis(100), wait_session(&mut rx)).await;
+        let err = match result {
+            Ok(Err(err)) => err,
+            Ok(Ok(_)) => panic!("发送端关闭时 wait_session 不应返回会话"),
+            Err(_) => panic!("发送端关闭后 wait_session 应在短时间内返回"),
+        };
+
+        assert!(
+            err.to_string().contains("客户端已停止"),
+            "错误应说明客户端已停止：{err:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_session_times_out_after_fifteen_seconds_while_sender_is_alive() {
+        let (_tx, mut rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        let started = tokio::time::Instant::now();
+
+        let err = match wait_session(&mut rx).await {
+            Ok(_) => panic!("发送端仍存活且没有会话时 wait_session 应超时"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.to_string().contains("超时"),
+            "错误应说明等待超时：{err:#}"
+        );
+        assert_eq!(elapsed, Duration::from_secs(15));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_session_forever_returns_stop_error_when_sender_closes_while_waiting() {
+        let (tx, mut rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        let waiter = wait_session_forever(&mut rx);
+        tokio::pin!(waiter);
+        assert!(
+            futures::poll!(waiter.as_mut()).is_pending(),
+            "wait_session_forever 应先等待新的 watch 值"
+        );
+        drop(tx);
+
+        let result = tokio::time::timeout(Duration::from_millis(100), &mut waiter).await;
+        let err = match result {
+            Ok(Err(err)) => err,
+            Ok(Ok(_)) => panic!("发送端关闭时 wait_session_forever 不应返回会话"),
+            Err(_) => panic!("发送端关闭后 wait_session_forever 应及时返回"),
+        };
+
+        assert!(
+            err.to_string().contains("客户端已停止"),
+            "错误应说明客户端已停止：{err:#}"
+        );
     }
 
     /// `bindPort = -1` 的 visitor 不再“启动即消失”：它必须登记成本地 fallback

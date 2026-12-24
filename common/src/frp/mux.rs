@@ -9,14 +9,16 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Result;
 use futures::future::poll_fn;
+use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
@@ -176,45 +178,15 @@ async fn session_close_requested(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// 会话健康检查的心跳。
+/// 服务端定期检查会话的保活和空闲状态。
 const SESSION_TICK: Duration = Duration::from_secs(2);
 
-/// **没有任何活跃流**的会话在此期限后被关闭。
-///
-/// # 为什么需要
-///
-/// yamux 会话本身没有任何时间上界：crate 不设 keepalive，frp 侧原先也没设。
-/// 攻击者只发一个 `0x00`（让服务端建立会话）后静默，或只开一条注定
-/// 握手超时的流（12 字节），会话就能被**无限期**挂住 —— 实测量化：
-/// ① 只发 0x00 的连接 50s 后仍存活，500 条可线性囤积（+515 句柄 / +6.4MB）；
-/// ② 未认证开流 ≈9.5 KiB/条、跨会话无全局上限；旧 yamux 单会话上限 512 条时
-///    攻击者 129 KB 流量 + 22 个 fd 就能把服务端内存抬 +100 MB。
-///
-/// x31 把 yamux 硬上限提高到 12288（见 [`MUX_HARD_STREAM_LIMIT`]）后，未认证流
-/// 仍受 `MuxAcceptor` 通道容量（8）与全局 `PREAUTH_MAX`（2048）反压，不会因为
-/// 单会话上限提高就按流数线性囤积。
-///
-/// # 为什么 30s 是安全的
-///
-/// 合法 frpc 的 mux 会话里**控制流在客户端存活期间一直开着** ——
-/// "活跃流为 0 持续 30s"只可能是：① 未认证占位；② 已经死掉的僵尸会话。
-/// 两种都应该断开。（控制流出问题但 TCP 还在时，断会话会让客户端按既有
-/// 重连逻辑重建整条连接，不会造成不可用。）
+/// 服务端只回收没有活跃流且距上次开流已超过此期限的会话。
+/// 正常登录的客户端会持续持有控制流。
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// yamux 会话保活参数。
-///
-/// 官方把间隔交给 Go yamux：每 `interval` 秒向对端发 Ping，超时收不到 Pong
-/// 就关会话。rust-yamux **没有** keepalive API（0.13 / 0.14 均无），frpx 用
-/// 等价看门狗落地：
-/// - `tick`：驱动器的保活轮询节拍 —— 既让 crate 自带的 RTT Ping/Pong 持续
-///   流动（它只在连接被 poll 且距上次 Pong ≥ 10s 时才发 Ping），也按此节奏
-///   检查对端是否还在说话；
-/// - `deadline`：**从对端读到任何字节**的间隔超过它，即判定会话已死并关闭
-///   （所有流一起断开，上层按既有逻辑重连）。
-///
-/// 对本端与官方对端都互通：官方 yamux 的 Ping 由 crate 原生应答，crate 发的
-/// Ping 官方也会回 Pong —— 看门狗只是补上"静默即断"的判定。
+/// yamux 会话的保活参数。驱动任务定期轮询连接，使 yamux 能收发 RTT Ping/Pong。
+/// 收到任何数据都表示对端仍在响应，包括业务数据和控制帧。
 #[derive(Clone, Copy, Debug)]
 pub struct MuxKeepalive {
     /// 驱动器保活轮询节拍。
@@ -223,22 +195,14 @@ pub struct MuxKeepalive {
     pub deadline: Duration,
 }
 
-/// 保活判定线相对 `tcpMuxKeepaliveInterval` 的宽限（秒）。
-///
-/// 官方 Go yamux 的判定是"到点发 Ping，Pong 超时（`ConnectionWriteTimeout`
-/// = 10 秒）就关会话"，即"间隔 + 10 秒"量级。
+/// 除配置的保活间隔外，另留 10 秒供对端响应。
 const KEEPALIVE_PONG_GRACE: u64 = 10;
-
-/// 判定线的下限（秒）。健康会话的对端字节间隔上限 ≈ 10~12 秒（crate 的
-/// RTT Ping/Pong 节奏，两端都有节拍驱动器保证），30 秒给出 ≥2.5 倍余量。
+/// 为 yamux 自身的 RTT Ping/Pong 留出足够的时间。
 const KEEPALIVE_DEADLINE_FLOOR: u64 = 30;
 
 impl MuxKeepalive {
-    /// 由 `tcpMuxKeepaliveInterval`（秒）折算；`0` = 关闭（返回 `None`）。
-    ///
-    /// - 判定线 = `secs + 10`，下限 30 秒（见上面两个常数的注释）；
-    /// - 节拍 = `secs / 2`，夹在 [2s, 30s]：下限对齐既有 `SESSION_TICK`，
-    ///   上限保证大间隔时轮询也不会迟钝（判定线始终 ≥ 2×节拍）。
+    /// 根据秒数计算保活参数。0 表示关闭保活。
+    /// 超时时间至少为 30 秒，客户端每 2 至 30 秒检查一次。
     pub fn from_secs(secs: u64) -> Option<Self> {
         if secs == 0 {
             return None;
@@ -257,8 +221,6 @@ impl MuxKeepalive {
 struct SessionState {
     /// 已交出（或正为 `open_stream` 预约）且尚未 drop 的流数量。
     active: AtomicUsize,
-    /// 最近一次交出流的时刻。
-    last_open: Mutex<tokio::time::Instant>,
     /// 活跃流归零时发一条通知。只有客户端驱动需要（"所有 `MuxSession`
     /// 句柄释放后把已有流服务到结束"），服务端创建时不装接收端。
     drained_tx: Option<mpsc::UnboundedSender<()>>,
@@ -367,34 +329,68 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedStream<S> {
     }
 }
 
-/// 载体流上的"最近收到对端字节"时间戳（保活看门狗用）。
-///
-/// 只加时间戳、不改变数据面行为：每次成功读到 >0 字节记一次时间。读发生在
-/// 帧粒度（几十 KiB 一次），一次 `Mutex` 的开销可忽略。
-struct TapStream {
-    inner: BoxStream,
-    last_recv: Arc<Mutex<tokio::time::Instant>>,
+/// 读操作和超时检查都由同一个驱动任务执行。只共享相对于会话起点的
+/// 纳秒数，不通过这个值同步其他数据，因此可以使用宽松的内存顺序。
+struct ReceiveClock {
+    start: Instant,
+    last_ns: AtomicU64,
+    policy: MuxKeepalive,
 }
 
-impl AsyncRead for TapStream {
+impl ReceiveClock {
+    fn new(policy: MuxKeepalive) -> Self {
+        Self {
+            start: Instant::now(),
+            last_ns: AtomicU64::new(0),
+            policy,
+        }
+    }
+
+    #[inline]
+    fn record(&self) {
+        let elapsed = self.start.elapsed().as_nanos();
+        self.last_ns
+            .store(elapsed.min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    }
+
+    fn timed_out(&self) -> bool {
+        let last = Duration::from_nanos(self.last_ns.load(Ordering::Relaxed));
+        if self.start.elapsed().saturating_sub(last) < self.policy.deadline {
+            return false;
+        }
+        tracing::warn!(
+            "yamux 会话在 {:?} 内未收到对端数据，保活超时，关闭连接",
+            self.policy.deadline
+        );
+        true
+    }
+}
+
+struct TapStream<'a> {
+    inner: BoxStream,
+    last_recv: Option<&'a ReceiveClock>,
+}
+
+impl AsyncRead for TapStream<'_> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        let Some(clock) = this.last_recv else {
+            return this.inner.as_mut().poll_read(cx, buf);
+        };
         let before = buf.filled().len();
         let r = this.inner.as_mut().poll_read(cx, buf);
         if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            if let Ok(mut t) = this.last_recv.lock() {
-                *t = tokio::time::Instant::now();
-            }
+            clock.record();
         }
         r
     }
 }
 
-impl AsyncWrite for TapStream {
+impl AsyncWrite for TapStream<'_> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -425,72 +421,49 @@ fn serve_with_timeouts(
     idle_timeout: Duration,
     keepalive: Option<MuxKeepalive>,
 ) -> MuxAcceptor {
-    // 通道容量 = "已创建但还没被 accept 走"的流的上限。yamux 驱动任务在
-    // `send` 上被挂住后不会再从 TCP 读新帧（内核缓冲形成反压）——服务端
-    // accept 循环在**未认证会话**上等预认证名额时正是停在这里。容量 64 时
-    // 每条停滞会话仍会囤 64 条流对象（C9-3 复验实测）；压到 8 后，
-    // "已创建但未认证"的流数量 ≈ 闸门上限 + 会话数 × ~9，与攻击流多少无关。
-    // 正常会话 accept 是毫秒级，容量 8 对合法客户端无任何可感知影响。
+    // 当接收端等待认证名额时，每个会话最多排队 8 条新流。
+    // 队列满后驱动任务暂停接收，直到腾出位置或收到关闭通知。
     let (tx, rx) = mpsc::channel::<BoxStream>(8);
     let (close_tx, mut close_rx) = watch::channel(false);
     let state = Arc::new(SessionState {
         active: AtomicUsize::new(0),
-        last_open: Mutex::new(tokio::time::Instant::now()),
         drained_tx: None,
         requests_closed: AtomicBool::new(false),
     });
-    let last_recv = Arc::new(Mutex::new(tokio::time::Instant::now()));
-    let tap = TapStream {
-        inner: stream,
-        last_recv: last_recv.clone(),
-    };
-    let mut conn = Connection::new(tap.compat(), mux_config(), Mode::Server);
-    let share = state.clone();
+    let mut last_open = Instant::now();
+    let last_recv = keepalive.map(ReceiveClock::new);
     tokio::spawn(async move {
+        let tap = TapStream {
+            inner: stream,
+            last_recv: last_recv.as_ref(),
+        };
+        let mut conn = Connection::new(tap.compat(), mux_config(), Mode::Server);
+        // 每个会话复用一个定时器，接收新流时无需重新注册。
+        let tick = tokio::time::sleep(idle_tick);
+        tokio::pin!(tick);
         loop {
-            let tick = tokio::time::sleep(idle_tick);
-            tokio::pin!(tick);
             let item = tokio::select! {
                 _ = session_close_requested(&mut close_rx) => break,
                 item = poll_fn(|cx| conn.poll_next_inbound(cx)) => item,
                 _ = &mut tick => {
-                    // 保活看门狗：静默超过判定线 = 会话已死。
-                    if let Some(ka) = keepalive {
-                        let silence = last_recv
-                            .lock()
-                            .map(|t| t.elapsed())
-                            .unwrap_or_default();
-                        if silence >= ka.deadline {
-                            tracing::warn!(
-                                "yamux 会话保活超时：{:?} 内没收到对端任何字节，断开\
-                                 （tcpMuxKeepaliveInterval 判定；设 0 可关闭）",
-                                ka.deadline
-                            );
-                            break;
-                        }
+                    if last_recv.as_ref().is_some_and(ReceiveClock::timed_out) {
+                        break;
                     }
-                    let idle = share.active.load(Ordering::Relaxed) == 0;
-                    let since = share
-                        .last_open
-                        .lock()
-                        .map(|t| t.elapsed())
-                        .unwrap_or_default();
-                    if idle && since >= idle_timeout {
+                    if state.active.load(Ordering::Relaxed) == 0 && last_open.elapsed() >= idle_timeout {
                         tracing::debug!(
                             "yamux 会话空闲超时（{:?} 内没有任何活跃流），断开",
                             idle_timeout
                         );
                         break;
                     }
+                    tick.as_mut().reset(Instant::now() + idle_tick);
                     continue;
                 }
             };
             match item {
                 Some(Ok(s)) => {
-                    if let Ok(mut t) = share.last_open.lock() {
-                        *t = tokio::time::Instant::now();
-                    }
-                    let slot = SlotGuard::acquire(share.clone());
+                    last_open = Instant::now();
+                    let slot = SlotGuard::acquire(state.clone());
                     let counted = CountedStream {
                         inner: s.compat(),
                         _slot: slot,
@@ -538,24 +511,16 @@ pub struct MuxSession {
 impl MuxSession {
     pub fn new(stream: BoxStream, keepalive: Option<MuxKeepalive>) -> Self {
         let (req_tx, req_rx) = mpsc::channel(64);
-        let last_recv = Arc::new(Mutex::new(tokio::time::Instant::now()));
-        let tap = TapStream {
-            inner: stream,
-            last_recv: last_recv.clone(),
-        };
         let (drained_tx, drained_rx) = mpsc::unbounded_channel();
         let state = Arc::new(SessionState {
             active: AtomicUsize::new(0),
-            last_open: Mutex::new(tokio::time::Instant::now()),
             drained_tx: Some(drained_tx),
             requests_closed: AtomicBool::new(false),
         });
-        let conn = Connection::new(tap.compat(), mux_config(), Mode::Client);
         tokio::spawn(drive_client(
-            conn,
+            stream,
             req_rx,
-            keepalive,
-            last_recv,
+            keepalive.map(ReceiveClock::new),
             state.clone(),
             drained_rx,
         ));
@@ -598,22 +563,24 @@ impl MuxSession {
 ///
 /// 两者都要独占 `&mut Connection`，所以放在同一个 `poll_fn` 里顺序处理，
 /// 用 `pending` 暂存"已经取出但还没就绪"的开流请求。
-async fn drive_client<S>(
-    mut conn: Connection<S>,
+async fn drive_client(
+    stream: BoxStream,
     mut req_rx: mpsc::Receiver<OpenReq>,
-    keepalive: Option<MuxKeepalive>,
-    last_recv: Arc<Mutex<tokio::time::Instant>>,
+    last_recv: Option<ReceiveClock>,
     state: Arc<SessionState>,
     mut drained_rx: mpsc::UnboundedReceiver<()>,
-) where
-    S: futures::AsyncRead + futures::AsyncWrite + Unpin,
-{
+) {
+    let tap = TapStream {
+        inner: stream,
+        last_recv: last_recv.as_ref(),
+    };
+    let mut conn = Connection::new(tap.compat(), mux_config(), Mode::Client);
     // 保活节拍（只在启用时建定时器）：它保证空闲会话也被持续 poll —— crate 的
     // RTT Ping 只在"距上次 Pong ≥ 10s 且连接被 poll"时才发；没有节拍时，一个
     // 无业务、无心跳写入的空闲会话可以静默很久，"对端静默"就失去了判据
     // （server 侧本来就有 SESSION_TICK 在持续 poll）。
-    let mut ticker = keepalive.map(|ka| {
-        let mut t = tokio::time::interval(ka.tick);
+    let mut ticker = last_recv.as_ref().map(|clock| {
+        let mut t = tokio::time::interval(clock.policy.tick);
         // 忙时错过的节拍直接跳过：保活只需要"至少每 tick 醒一次"。
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
@@ -689,20 +656,8 @@ async fn drive_client<S>(
             Some(ticker) => tokio::select! {
                 ev = fut => ev,
                 _ = ticker.tick() => {
-                    // 保活看门狗：静默超过判定线 = 会话已死。
-                    if let Some(ka) = keepalive {
-                        let dead = last_recv
-                            .lock()
-                            .map(|t| t.elapsed() >= ka.deadline)
-                            .unwrap_or(false);
-                        if dead {
-                            tracing::warn!(
-                                "yamux 会话保活超时：{:?} 内没收到对端任何字节，会话关闭\
-                                 （tcpMuxKeepaliveInterval 判定；设 0 可关闭）",
-                                ka.deadline
-                            );
-                            break;
-                        }
+                    if last_recv.as_ref().is_some_and(ReceiveClock::timed_out) {
+                        break;
                     }
                     continue;
                 }
@@ -1380,5 +1335,85 @@ mod tests {
         assert_eq!(&c, b"b");
 
         drop((s257, peer257, held, session));
+    }
+
+    async fn send_yamux_ping_and_wait_for_pong(raw_peer: &mut tokio::io::DuplexStream, nonce: u32) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut frame = [0u8; 12];
+        frame[1] = 2; // Ping
+        frame[8..12].copy_from_slice(&nonce.to_be_bytes());
+        raw_peer.write_all(&frame).await.expect("写入 Yamux Ping");
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let (typ, flags, _, field) = read_yamux_frame(raw_peer)
+                    .await
+                    .expect("客户端关闭时未收到 Pong");
+                if typ == 2 && flags & 0x2 != 0 && field == nonce {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("等待客户端 Pong 超时");
+    }
+
+    /// 客户端收到有效的 Yamux 控制帧后应重置保活计时，从而允许连接跨过旧判定点。
+    #[tokio::test(start_paused = true)]
+    async fn 客户端收到数据后重置保活静默计时() {
+        let (client_io, mut raw_peer) = tokio::io::duplex(4096);
+        let _session = MuxSession::new(
+            Box::pin(client_io),
+            Some(MuxKeepalive {
+                tick: Duration::from_millis(10),
+                deadline: Duration::from_millis(100),
+            }),
+        );
+        tokio::task::yield_now().await;
+
+        // 首帧到达时连接已接近原判定点；客户端必须记录收到该帧的时刻。
+        tokio::time::advance(Duration::from_millis(80)).await;
+        send_yamux_ping_and_wait_for_pong(&mut raw_peer, 0x1234_5678).await;
+
+        // 已超过会话启动后的 100ms，但距刚收到的帧只有 80ms，第二个 Pong
+        // 证明客户端仍在运行，且刚才收到的数据重置了静默计时。
+        tokio::time::advance(Duration::from_millis(80)).await;
+        send_yamux_ping_and_wait_for_pong(&mut raw_peer, 0x8765_4321).await;
+    }
+
+    /// 客户端长时间收不到对端数据时，应由保活看门狗结束会话。
+    #[tokio::test(start_paused = true)]
+    async fn 客户端保活看门狗关闭静默会话() {
+        let (client_io, _raw_peer) = tokio::io::duplex(4096);
+        let session = MuxSession::new(
+            Box::pin(client_io),
+            Some(MuxKeepalive {
+                tick: Duration::from_millis(10),
+                deadline: Duration::from_millis(100),
+            }),
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(110)).await;
+        tokio::task::yield_now().await;
+
+        let result = tokio::time::timeout(Duration::from_secs(1), session.try_open_stream())
+            .await
+            .expect("客户端会话关闭后，开流请求应迅速结束");
+        assert!(
+            matches!(result, Err(MuxOpenError::SessionClosed)),
+            "静默超时后应报告会话关闭"
+        );
+    }
+
+    /// 关闭保活后，长时间静默不会结束客户端会话。
+    #[tokio::test(start_paused = true)]
+    async fn 客户端保活关闭时不判定静默() {
+        let (client_io, mut raw_peer) = tokio::io::duplex(4096);
+        let _session = MuxSession::new(Box::pin(client_io), None);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+
+        send_yamux_ping_and_wait_for_pong(&mut raw_peer, 0x1020_3040).await;
     }
 }

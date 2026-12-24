@@ -2,9 +2,11 @@
 
 ## 一、选择安装包
 
+在 [GitHub Releases](https://github.com/kenvix/FrpX/releases) 下载与运行环境匹配的安装包。Linux x64 和 ARM 服务器直接使用默认包即可。MIPS 设备若优先考虑吞吐量，可选择 `performance`。磁盘空间有限时，先比较目标平台的实际文件大小。
+
 | 平台 | 默认包 | 其他选项 |
 |---|---|---|
-| Windows x64、Android x64 和 ARM64 | 全局 O3 | Android ARM64 另提供 `frpx-android-arm64-min-size.zip` |
+| Windows x64、Android x64、Android ARM64 | 全局 O3 | Android ARM64 另提供 `frpx-android-arm64-min-size.zip` |
 | Linux x64 | 全局 O3 | `performance` 与默认包使用相同的二进制文件 |
 | Linux ARMv7、ARM64 | 全局 O3 | `performance` 与默认包使用相同的二进制文件，`min-size` 使用全局 `-Os` |
 | MIPS、MIPSLE | `mips-default`，全局 `-Oz`，中继、加密和压缩依赖使用 O3 | `performance`、`min-size`、`min-size-oz` |
@@ -21,27 +23,29 @@
 | ARM64 | NEON、通用实现 |
 | 其他架构 | 通用实现 |
 
-KCP 编码和丢包恢复共用同一组函数。x86 和 x64 版首次处理至少 16 字节的分片时检测处理器和操作系统的支持情况，随后复用选定的函数。更短的分片直接使用通用实现。只有 SSE2 的 x64 处理器可以使用同一份安装包。
+KCP 编码和丢包恢复共用同一组函数。x86 和 x64 版首次处理至少 16 字节的分片时检测处理器和操作系统的支持情况，随后复用选定的函数。更短的分片直接使用通用实现。较早的 x64 处理器即使只支持 SSE2，也可以使用同一份安装包。
 
 Snappy 接收端单独检测 SSE4.2 或 ARM64 CRC 扩展。缺少相应指令集时使用查表算法。普通 TCP 转发不执行 KCP 纠错。
 
-## 二、Cargo 用法与产物目录
+## 二、Cargo 构建命令与输出目录
 
-在仓库根目录执行，下面以同时构建服务端和客户端为例：
+在仓库根目录执行以下命令，同时构建服务端和客户端。示例使用默认的 Cargo 输出目录。MIPS 和 MIPSLE 需要先准备 OpenWrt SDK 和 Rust nightly 工具链，配置方法见[本地构建与打包](#七本地构建与打包)。
 
-| 档位 | 命令 | 原始产物目录（未指定 / 指定 `--target`） |
+| 构建配置 | 命令 | 输出目录（未指定 / 指定 `--target`） |
 |---|---|---|
 | `release` | `cargo build --release --locked -p frpx-server -p frpx-client` | `target/release/` / `target/<triple>/release/` |
-| `mips-default` | `cargo build --profile mips-default --locked --target <triple>` | `target/<triple>/mips-default/` |
+| `mips-default` | `cargo +nightly build --locked --profile mips-default --workspace -Z build-std=std,panic_abort --target <triple> -p frpx-server -p frpx-client` | `target/<triple>/mips-default/` |
 | `performance` | `cargo build --profile performance --locked -p frpx-server -p frpx-client` | `target/performance/` / `target/<triple>/performance/` |
 | `min-size` | `cargo build --profile min-size --locked -p frpx-server -p frpx-client` | `target/min-size/` / `target/<triple>/min-size/` |
 | `min-size-oz` | `cargo build --profile min-size-oz --locked -p frpx-server -p frpx-client` | `target/min-size-oz/` / `target/<triple>/min-size-oz/` |
 
-`--release` 等价于 `--profile release`；其他档位直接传 `--profile <name>`。输出目录名是 profile 名，不是资产里的 variant 名。Cargo 原始产物始终叫 `frpx-server`、`frpx-client`；打包时才改成 `frps`、`frpc`。
+`--release` 等价于 `--profile release`。其他配置使用 `--profile <name>`，输出目录以配置名命名。Cargo 构建的程序名为 `frpx-server`、`frpx-client`，打包时分别改为 `frps`、`frpc`。
 
-## 三、目标平台、资产名与安装关系
+运行 `frps -V` 或 `frpc -V` 查看 FrpX 版本。各构建配置使用相同的版本号。选择安装包时请核对文件名和目标平台。更新已有服务时，请参阅[升级与回退](operations.md)。
 
-| rustc target | 资产平台名 `<platform>` | OpenWrt `DISTRIB_ARCH` | IPK `Architecture` | 可用档位 |
+## 三、Linux 目标平台与安装包名称
+
+| rustc target | 安装包平台名 `<platform>` | OpenWrt `DISTRIB_ARCH` | IPK `Architecture` | 构建配置 |
 |---|---|---|---|---|
 | `x86_64-unknown-linux-musl` | `linux-amd64` | `x86_64` | `x86_64` | `release` / `performance` |
 | `aarch64-unknown-linux-musl` | `linux-arm64` | `aarch64_*` | `aarch64_cortex-a53` | `release` / `performance` / `min-size` |
@@ -49,151 +53,135 @@ Snappy 接收端单独检测 SSE4.2 或 ARM64 CRC 扩展。缺少相应指令集
 | `mipsel-unknown-linux-musl` | `linux-mipsle` | `mipsel_24kc` | `mipsel_24kc` | `mips-default` / `performance` / `min-size` / `min-size-oz` |
 | `mips-unknown-linux-musl` | `linux-mips` | `mips_24kc` | `mips_24kc` | `mips-default` / `performance` / `min-size` / `min-size-oz` |
 
-`performance` 覆盖全部五行，`min-size` 适用于 ARM 和 MIPS；`min-size-oz` 只覆盖最后两行。平台名固定用 `linux-mipsle`（不是 `mipsel`）、`linux-arm-hf`（不是 `armhf`）。Windows、Android 等不在本文的变体范围。
+### Linux 压缩包
 
-**tar.gz**：默认档是短名 `frpx-<platform>.tar.gz`，即 `frpx-linux-amd64.tar.gz`、`frpx-linux-arm64.tar.gz`、`frpx-linux-arm-hf.tar.gz`、`frpx-linux-mipsle.tar.gz`、`frpx-linux-mips.tar.gz`。其他档位是：
+默认包的文件名为 `frpx-<platform>.tar.gz`。其他安装包的文件名中还包含构建配置，格式为 `frpx-<variant>-<platform>.tar.gz`。
 
-```text
-frpx-<variant>-<platform>.tar.gz
-variant ∈ { performance, min-size, min-size-oz }
+| 示例文件名 | 适用平台与构建配置 |
+| --- | --- |
+| `frpx-linux-amd64.tar.gz` | Linux x64 默认包 |
+| `frpx-performance-linux-amd64.tar.gz` | Linux x64 高性能包，程序与默认包相同 |
+| `frpx-min-size-linux-arm-hf.tar.gz` | ARMv7 硬浮点，按体积优化 |
+| `frpx-min-size-oz-linux-mipsle.tar.gz` | 小端 MIPS，使用 `-Oz` |
 
-例：frpx-performance-linux-amd64.tar.gz
-    frpx-min-size-linux-arm-hf.tar.gz
-    frpx-min-size-oz-linux-mipsle.tar.gz
-```
+每个压缩包中都有 `frps` 和 `frpc`。各构建配置使用相同的命令行参数、配置格式和通信协议。
 
-**IPK**：默认包名 `frpx`，文件名 `frpx_<version>_<arch>.ipk`；变体包名 `frpx-<variant>`，文件名 `frpx-<variant>_<version>_<arch>.ipk`，例如 `frpx-min-size_<version>_aarch64_cortex-a53.ipk`。`<version>` 取构建时 workspace 版本，`<arch>` 见上表。
+### OpenWrt IPK
 
-命名和内容边界：
+默认软件包名为 `frpx`，文件名为 `frpx_<version>_<arch>.ipk`。其他软件包的名称包含构建配置，例如 `frpx-min-size_<version>_aarch64_cortex-a53.ipk`。其中 `<version>` 取自 Cargo 工作区版本，`<arch>` 对应上表的 `Architecture` 列。
 
-- `scripts/release.py pack --variant <variant>` 只决定资产前缀，不会选择 Cargo profile，也不会运行 UPX。先用对应 profile 构建，再按需压缩，最后用同一 variant 打包。
-- tar.gz 与 IPK 内仍是 `frps`、`frpc`、示例配置和 OpenWrt 启动脚本；命令行、配置、线协议及 `-v` 输出不因档位改变。UPX 同样不改这些接口。
-- 所有档位安装同一组 `/usr/bin` 与 `/etc` 路径。变体 IPK 在 control 中声明 `Provides: frpx`、`Conflicts: frpx`，与默认包及其他档位互斥；同一设备只装一个档位，切换前先卸载原档位。
-- 压缩发生在打包之前。`release.py pack` 的包内自检和最终 `SHA256SUMS`、签名针对压缩后的最终字节；`dist/upx-<variant>-<platform>.json` 记录同一二进制的压缩前后值，两者不要混用。
+各版本都安装到相同的 `/usr/bin` 和 `/etc` 路径。其他构建配置的 IPK 在控制文件中声明 `Provides: frpx` 和 `Conflicts: frpx`。在同一台设备上切换软件包时，请先备份配置，再卸载原软件包并安装新软件包。
 
-## 四、UPX：什么时候压缩，什么时候保留原件
+## 四、UPX 压缩
 
-只有 `min-size` 和 `min-size-oz` 会尝试 UPX；`performance` 和默认 `release` 不动。流水线在 x86_64 Linux 构建机固定下载并校验 UPX 5.3.1 的 `amd64_linux` 包，不依赖 runner 自带版本。UPX 是构建机工具，不会进入路由器。
+Linux 的 `min-size` 和 `min-size-oz` 发布任务使用 UPX 5.3.1。CI 在 x64 Linux 构建机上运行 [minify_binaries.py](../scripts/minify_binaries.py)，用 `--no-env --no-color --no-progress -q --best --lzma` 压缩每个程序的临时副本。设备上无需安装 UPX。
 
-`scripts/minify_binaries.py` 对每个二进制调用 `--no-env --no-color --no-progress --best --lzma`（`--no-env` 防止宿主 `UPX` 环境变量被当作选项；二进制路径用 `--upx` 或 `FRPX_UPX_BIN` 指定），在临时副本上尝试压缩；规则是**压缩成功、`upx -t` 通过、`upx -d` 还原后的 SHA-256 与原文件一致、且候选严格小于原字节**才替换。两个二进制独立判断，可以出现一个被压缩、另一个保留原件。输入文件不存在或 UPX 缺失/不可用时，脚本直接以退出码 2 结束，不改动任何文件。
+压缩文件更小、通过 `upx -t` 且解压结果与输入一致时，脚本才会替换原文件。使用 `--dry-run` 时保留原文件。
 
-| 结果 | 对原文件 | 报告 `status` | 脚本退出码 |
-|---|---|---|---:|
-| 候选更小，且 `upx -t` 通过 | 替换为候选 | `compressed` | 0 |
-| 候选不比原件小（含相等） | 保持原字节 | `kept` | 0 |
-| UPX 返回非零、无法执行或超时 | 保持原字节 | `upx_failed` | 0 |
-| 候选更小，但 `upx -t` 失败、`upx -d` 还原失败或还原哈希不等 | 保持原字节，丢弃候选 | `verify_failed` | 0 |
-| 找不到 UPX，或输入文件不存在 | 不修改文件，不生成报告 | — | 2 |
-| 替换原文件失败 | 保留原文件 | `replace_failed` | 1 |
+| 报告状态 | 处理结果 | 退出码 |
+| --- | --- | ---: |
+| `compressed` | 已替换为压缩文件 | 0 |
+| `would_compress` | 试运行时满足替换条件 | 0 |
+| `kept` | 压缩后体积未减小，保留原文件 | 0 |
+| `upx_failed` | UPX 执行失败或超时，保留原文件 | 0 |
+| `verify_failed` | 完整性检查未通过，保留原文件 | 0 |
+| `replace_failed` | 无法替换原文件 | 1 |
+| 无报告 | 缺少 UPX 或输入文件 | 2 |
 
-`--dry-run` 不替换原文件；本可压缩时报告状态是 `would_compress`，其余判定与正式运行相同。报告 JSON 包含工具路径/版本、每个二进制的 `before_bytes`、`after_bytes`、`before_sha256`、`after_sha256`、`status`、原因与节省字节，以及汇总和耗时；CI 还把结果写入 GitHub Step Summary。流水线在压缩步骤前已安装固定 UPX，所以缺少 UPX 的退出码 2 表示构建环境不完整，而不是“已跳过压缩”。
-
-必须注意：
-
-- 资产名带 `min-size` 不保证其中的二进制都被 UPX 压缩；是否压缩以报告为准。`--variant` 不含 UPX 状态，文件名里也没有对应的 “upx” 标记。
-- 条件里的“更小”只比较**同一个二进制压缩前后**，不比较 `min-size` 与 `release`，也不比较 `-Oz` 与 `-Os`。`min-size` 里没有被替换的二进制仍是原样的 `-Os` 产物；即使替换成功，也不保证比默认包小。
-- `upx -t` 只验证压缩数据可完整还原；本步骤不运行压缩后的二进制，更不代表目标路由器上的性能或兼容性已验证。UPX 下载包的 SHA-256 校验和 `upx -t` 是两件事。
+发布任务在 `dist/upx-<variant>-<platform>.json` 中记录工具版本、压缩前后的字节数、状态和耗时。也可以在 GitHub Actions 的任务摘要中查看结果。构建配置由安装包名标明，`frpc` 和 `frps` 是否使用了 UPX 则分别记录在报告中。
 
 ## 五、性能与体积
 
-选择 `min-size` 时，建议在目标设备上同时测量安装体积、启动时间和持续吞吐量。UPX 会增加启动时的解压开销。
+先根据业务选择传输协议，再在相同的 TLS、多路复用和压缩设置下，比较空闲连接的常驻内存、持续传输的 CPU 用量及吞吐量。短连接还应记录从建立连接到收到首批数据的时间。KCP 纠错和 WebSocket 掩码的内存测试只计入相应操作的开销。测试环境和测量结果见[质量与测试](../QUALITY.md)。
 
-## 六、qemu、musl 与 OpenWrt 边界
+在存储空间有限的设备上，分别记录下载包大小、安装后占用的空间、启动时间和运行时的峰值内存。UPX 在程序启动时解压，启动耗时会受到处理器性能的影响。
 
-- 五个目标都用 musl，但 **musl 不等于全静态**。`x86_64`、`aarch64`、`armv7` 由 `cross` 构建；`mips`、`mipsel` 由 OpenWrt SDK 的 gcc 构建，当前默认产物是动态 musl PIE，依赖目标系统匹配的 `/lib/ld-musl-<arch>-sf.so.1` 加载器。其他目标是否静态、是否 PIE，以未压缩产物的 `file` / `readelf -l` 为准；不要从一个架构外推另一个，也不要在文档里统称“全静态”。
-- `armv7-unknown-linux-musleabihf` 只适用于带 VFP / NEON 的硬浮点 OpenWrt ARMv7；MIPS 大端 `mips_24kc` 与小端 `mipsel_24kc` 不能混装，`min-size-oz` 也只接受这两个架构。
-- qemu-user 测试动态 MIPS 时必须提供 SDK sysroot 中的 musl loader，例如 `qemu-mipsel-static -L "$SYSROOT" <bin> -v`；只有 `qemu-*-static` 而没有 `-L` 不足以运行动态产物。ARM 动态产物同理，静态产物无需 loader。
-- qemu-user 只仿真用户态指令，不覆盖路由器内核、procd、logd、opkg、文件系统与真实 CPU/内存；x86_64 的 OpenWrt rootfs 容器也只覆盖 x86_64。已有 MIPS qemu 冒烟针对的是默认、未 UPX 的构建，不是新档位或压缩候选。qemu 的 RSS、启动耗时与吞吐包含仿真开销，不能当 MIPS/ARM 真机数据。
-- UPX 后 `file`、`ldd`、`size` 等可能只看到解压 stub 而失真；格式和链接方式检查放在压缩前做，压缩后以 `upx -t`、最终哈希和实际运行结果为准。`upx -t` 通过仍不等于在目标 OpenWrt 上可运行。
+## 六、OpenWrt 兼容性
 
-## 七、本地复现
+| 运行环境 | 需要确认的条件 |
+| --- | --- |
+| ARMv7 | 硬浮点 ABI 与设备的 VFP、NEON 支持情况 |
+| MIPS | 区分大端 `mips_24kc` 和小端 `mipsel_24kc`，使用与目标系统匹配的 musl 加载器 |
+| 原生 Linux | 压缩前用 `file` 和 `readelf -l` 查看程序的架构、链接方式和解释器路径 |
 
-要尽量接近流水线结果，使用相同的 rustc、`cross` 或 OpenWrt SDK、以及同版本 UPX；工具链或 UPX 版本不同，字节数和是否被压缩都可能不同。以下在 Linux 仓库根目录执行。
+Linux 的五个目标平台均使用 musl。x64、ARM64 和 ARMv7 使用 `cross` 构建，MIPS 使用 OpenWrt SDK 的 GCC。如果 `readelf -l` 显示 MIPS 程序使用动态链接，运行时还需要与其字节序和 ABI 匹配的 `/lib/ld-musl-<arch>-sf.so.1`。
 
-### 1. 构建
+使用 QEMU 用户模式运行动态链接的程序时，通过 `-L` 指定 SDK 中包含加载器和共享库的根目录。以下示例使用小端 MIPS，假定 SDK 的目标根目录为 `/opt/openwrt/mipsel-root`。
 
-ARMv8 的 `min-size` 示例（`cross` 与对应 target 的安装同 [release.yml](../.github/workflows/release.yml) 的 `variants-linux`；x86_64、ARMv7 只需换 `--target`，`--profile performance` 得到性能档）：
-
-```bash
-cross build --locked --profile min-size --workspace \
-  --target aarch64-unknown-linux-musl
-# 输出：target/aarch64-unknown-linux-musl/min-size/frpx-server、frpx-client
+```text
+qemu-mipsel-static -L /opt/openwrt/mipsel-root ./frps -V
 ```
 
-MIPS 是 Tier 3 目标，需要 nightly、`rust-src` 和 `-Zbuild-std=std,panic_abort`；用 OpenWrt SDK 的 gcc，并按 [release.yml](../.github/workflows/release.yml) 的 `variants-mips` 设置 `PATH`、`STAGING_DIR` 及 MIPS/MIPSEL 对应的 linker、`CC_*`、`AR_*`：
+可在仿真环境中检查程序能否启动和解析配置。在实际设备上检查 procd 启停、日志、重载、TLS 和 OIDC 登录、代理注册及持续转发。仿真进程的内存占用和吞吐量包含 QEMU 自身的开销。
 
-```bash
-# 小端 -Oz；大端换 --target mips-unknown-linux-musl，普通体积档换 --profile min-size
-cargo +nightly build --locked --profile min-size-oz --workspace \
-  -Z build-std=std,panic_abort \
-  --target mipsel-unknown-linux-musl
-# 输出：target/mipsel-unknown-linux-musl/min-size-oz/frpx-server、frpx-client
+## 七、本地构建与打包
+
+在 Linux 构建机上进入仓库根目录。[发布工作流](../.github/workflows/release.yml)列出了各平台所用的 Rust 工具链、SDK 和环境变量。
+
+### 1. 编译
+
+使用 `cross` 构建 ARM64 的小体积版本。
+
+```text
+cross build --locked --profile min-size --workspace --target aarch64-unknown-linux-musl
 ```
 
-### 2. 用固定 UPX 条件压缩，保留原件供对比
+程序位于 `target/aarch64-unknown-linux-musl/min-size/`，文件名为 `frpx-server` 和 `frpx-client`。
 
-下面先按流水线的方式取得 UPX 5.3.1（仅 x86_64 Linux 主机可执行；其他宿主可改用系统 UPX，但报告版本会不同）：
+MIPS 需要 nightly 工具链、`rust-src` 组件及 OpenWrt SDK。按目标字节序配置 `PATH`、`STAGING_DIR`、链接器和相应的 `CC_*`、`AR_*`，再编译标准库及项目。以下示例为小端 MIPS 的 `min-size-oz` 版本。
 
-```bash
-curl -fsSL -o upx.tar.xz \
-  https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-amd64_linux.tar.xz
-echo "a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad  upx.tar.xz" | sha256sum -c -
-mkdir -p upx-bin && tar -xJf upx.tar.xz -C upx-bin --strip-components=1
-UPX_BIN="$PWD/upx-bin/upx"
-"$UPX_BIN" --version | head -n1
+```text
+cargo +nightly build --locked --profile min-size-oz --workspace -Z build-std=std,panic_abort --target mipsel-unknown-linux-musl -p frpx-server -p frpx-client
 ```
 
-脚本会**原地替换**，先各留一份未压缩与待压缩目录（不存在的 `/tmp` 目标）：
+大端 MIPS 使用 `mips-unknown-linux-musl`。需要 `-Os` 时将构建配置改为 `min-size`。
 
-```bash
-RAW=/tmp/frpx-arm64-raw
-PACKED=/tmp/frpx-arm64-packed
-cp -a target/aarch64-unknown-linux-musl/min-size "$RAW"
-cp -a "$RAW" "$PACKED"
+### 2. 压缩副本
 
-# 可先加 --dry-run 只观察判定和字节差
-python3 scripts/minify_binaries.py "$PACKED/frpx-server" "$PACKED/frpx-client" \
-  --upx "$UPX_BIN" --report /tmp/upx-arm64.json
+以下示例在 Linux 上使用 PowerShell 7。准备与 CI 同版本的 UPX，将 `$upx` 改为实际路径。只复制待打包的文件，保留 Cargo 输出目录中的原程序，以便在目标设备上比较两者的启动时间和吞吐量。
+
+```powershell
+$upx = '/opt/upx/upx'
+$source = 'target/aarch64-unknown-linux-musl/min-size'
+$work = New-Item -ItemType Directory -Path ('dist/arm64-' + [Guid]::NewGuid().ToString('N'))
+foreach ($name in 'frpx-server', 'frpx-client') {
+    Copy-Item -LiteralPath (Join-Path $source $name) -Destination $work.FullName -ErrorAction Stop
+}
+$server = Join-Path $work.FullName 'frpx-server'
+$client = Join-Path $work.FullName 'frpx-client'
+$report = Join-Path $work.FullName 'upx-arm64.json'
+python3 scripts/minify_binaries.py $server $client --upx $upx --report $report
 ```
 
-MIPS 将目录改为 `target/mipsel-unknown-linux-musl/min-size-oz`（或 `min-size`）；`performance` 与默认 `release` 不需要这一步。
+查看报告中的 `status`、`before_bytes` 和 `after_bytes`。仅需预览压缩效果时，在命令末尾加上 `--dry-run`。
 
-### 3. 打包、校验与回归
+### 3. 打包
 
-```bash
-python3 scripts/release.py pack --variant min-size \
-  --target linux-arm64:"$PACKED" --out dist/min-size
-python3 scripts/build_ipk.py --bin-dir "$PACKED" --arch aarch64_cortex-a53 \
-  --package-name frpx-min-size --out dist/min-size
+沿用上一步的 PowerShell 会话，生成 ARM64 压缩包和 OpenWrt IPK。
 
-# 对最终 tar/IPK 重新计算校验和；签名走发布密钥/流程
-( cd dist/min-size && sha256sum frpx-min-size-linux-arm64.tar.gz frpx-min-size_*.ipk > SHA256SUMS )
-
-python3 scripts/test_minify_binaries.py
-python3 scripts/check-openwrt-naming.py
+```powershell
+$target = 'linux-arm64:' + $work.FullName
+python3 scripts/release.py pack --variant min-size --target $target --out dist/min-size
+python3 scripts/build_ipk.py --bin-dir $work.FullName --arch aarch64_cortex-a53 --package-name frpx-min-size --out dist/min-size
 ```
 
-默认档省略 `--variant`（或传 `default`）、`--package-name` 默认 `frpx`；`performance` 用 `--variant performance`、`--package-name frpx-performance`，且不要先用 UPX。`min-size-oz` 的 `--variant`、`--package-name` 同名替换，且只用于最后两个 MIPS 平台。
+`release.py pack` 的 `--variant` 选项决定安装包的名称。先用对应的 Cargo 配置编译，按需压缩，再传入准备好的程序目录。默认包省略 `--variant`，IPK 软件包名使用 `frpx`。其他配置的 IPK 软件包名使用 `frpx-<variant>`。
 
-### 4. 只在仿真里冒烟，再上真机量
+### 4. 在目标设备上比较性能
 
-```bash
-# 例：小端 MIPS；$SYSROOT 是 OpenWrt SDK 中含 lib/ld-musl-mipsel-sf.so.1 的目录
-# 先按第 2 步另留一份未压缩 MIPS 产物；以下沿用第 2 步 ARMv8 的 $RAW、$PACKED
-qemu-mipsel-static -L "$SYSROOT" /tmp/frpx-mipsel-raw/frpx-server -v
+将两个目录中的程序分别放在目标设备的独立目录里。保持处理器、OpenWrt 和 musl 版本、可用内存、传输协议与代理配置一致，重复运行相同的负载。记录每组的启动时间、峰值内存、吞吐量及测量次数。
 
-# 对比未压缩/压缩后的吞吐（两边用同一组参数，分别跑）
-python3 scripts/bench_relay.py --frpx-bin-dir "$RAW" \
-  --encrypt --no-tcp-mux --mib 128 --repeat 3 --json /tmp/bench-raw.json
-python3 scripts/bench_relay.py --frpx-bin-dir "$PACKED" \
-  --encrypt --no-tcp-mux --mib 128 --repeat 3 --json /tmp/bench-packed.json
+在装有 Python 3 的目标设备上进入仓库根目录，运行 [bench_relay.py](../scripts/bench_relay.py) 测试回环转发。下例分别从两个目录读取程序，启用代理加密，关闭 TCP 多路复用，重复传输三次，每次 128 MiB。
+
+```text
+python3 scripts/bench_relay.py --frpx-bin-dir /opt/frpx/raw --encrypt --no-tcp-mux --mib 128 --repeat 3 --json raw.json
+python3 scripts/bench_relay.py --frpx-bin-dir /opt/frpx/packed --encrypt --no-tcp-mux --mib 128 --repeat 3 --json packed.json
 ```
 
-`bench_relay.py` 只测 v1/CFB，没有 `--protocol v2`；需要内存基线时在 Linux 原生主机或真机上用 `scripts/bench_mem.py --frpx-bin-dir <RAW|PACKED> --tunnels 0,100 --repeat 3`，它读取进程 `/proc/<pid>/status`，不要把 qemu-user 的进程 RSS 当目标机 RSS。冷启动时间、峰值内存、procd 托管、重载、TLS/OIDC、真实转发与长时间稳定性仍需在目标路由器上测；每次记录设备/CPU、OpenWrt 与 musl 版本、rustc/SDK、UPX 版本、配置和重复次数。
+两个目录都应包含 `frpx-server` 和 `frpx-client`，也可以使用发行包中的 `frps` 和 `frpc`。脚本默认只测试 FrpX。需要与上游 frp 比较时，用 `--official-bin-dir` 指定同时包含上游服务端和客户端的目录。
 
-## 八、目前不能声称
+此脚本测试 v1 协议的转发，启用代理加密时使用 CFB。在 Linux 上加上 `--rss` 可同时采样常驻内存。[bench_mem.py](../scripts/bench_mem.py) 仅支持 Linux，通过 `/proc` 读取进程的内存占用。以下示例比较注册 0 条和 100 条代理时的结果。
 
-- 任一档位在 ARMv7 / ARMv8 / MIPS 真机上更快、更慢、更省内存或启动更快；
-- `min-size` 一定比默认 `release` 小，或 `min-size-oz` 一定比 `min-size` 小；
-- 每个目标、每个二进制都会被 UPX 压缩，或 tar.gz / IPK 下载包一定等比例缩小；
-- UPX 后 RSS 一定下降，或 `upx -t` 通过、qemu 冒烟通过就等于真机验收通过。
+```text
+python3 scripts/bench_mem.py --frpx-bin-dir /opt/frpx/raw --tunnels 0,100 --repeat 3
+```

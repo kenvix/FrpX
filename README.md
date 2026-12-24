@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.4-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.5-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -60,7 +60,7 @@ bilaterally, and fully reversible — zero impact on official frp. See
 
 ### Option 1: crates.io (recommended for Rust users)
 
-The three `frpx-*` crates use workspace version `1.4.4` and are **not yet
+The three `frpx-*` crates use workspace version `1.4.5` and are **not yet
 published on crates.io**; they will become available after the release is
 published there. Until then, download the binaries from
 [Releases](https://github.com/kenvix/FrpX/releases) (Option 2). Once the
@@ -87,7 +87,7 @@ The crates.io and docs.rs links below go live after publication.
 | **frpx-client** | Client executable (equivalent to official `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **Version and availability**: `frpx-*` are new crate names and are not yet
-> published on crates.io; they use workspace version `1.4.4`. Releases before
+> published on crates.io; they use workspace version `1.4.5`. Releases before
 > 1.4.0 used the `nfrp-*` crate names, which remain on crates.io (latest
 > `0.7.11`). For reproducible artifacts, use
 > [Option 2: download binaries](#option-2-download-binaries).
@@ -338,7 +338,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-On Linux, 2828 automated tests passed, including real QUIC stack handshakes, end-to-end
+On Linux, 2848 automated tests passed, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -379,6 +379,15 @@ ARM also offers `min-size` (-Os). MIPS retains its mixed default, O3, -Os and
 KCP selects AVX-512BW, AVX2, SSSE3 or ARM64 NEON at runtime. On x64 CPUs
 with only SSE2 it uses the portable implementation. Snappy uses hardware
 CRC32C when available. See [build profiles](docs/build-profiles.md).
+
+**Upgrading an existing installation**
+
+Run `frps -V` or `frpc -V` to check the installed FrpX release. The
+`-v`, `--version` and `--frp-version` flags report the compatible upstream
+frp version. Before restarting a service, run the new binary with
+`verify -c <config>` under the service account. See the
+[upgrade and rollback guide in Chinese](docs/operations.md) for Docker
+Compose, systemd and Windows services.
 
 ### Server (public host)
 
@@ -937,7 +946,7 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2828 passed / 0 failed / 18 ignored (Linux)
+cargo test --workspace                                  # 2848 passed / 0 failed / 18 ignored (Linux)
 ```
 
 Linux skips eight manual benchmarks and ten documentation examples. Windows also skips three Wintun device tests that require administrator privileges and `wintun.dll`.
@@ -952,12 +961,13 @@ matrix, what dependency security actually covers (`cargo audit` / `deny` /
 
 ### Benchmarks and I/O model
 
-Performance claims are measured, not assumed; the round-11 numbers and the round-12
-re-validation are in [QUALITY.md](QUALITY.md).
+See [QUALITY.md](QUALITY.md) for the test environments and workloads.
 
-- **Memory is load-dependent.** The 3.5 MB figure is a bare server with no client;
-  with frpx-client and 100 tunnels it was 7.4–11.5 MiB on the benchmark host. Each
-  active relay adds roughly 224–244 KiB of server RSS (2 × 128 KiB relay buffers).
+- **Memory use depends on traffic.** Earlier measurements on the same host
+  showed about 3.5 MB for an idle server and 7.4–11.5 MiB with 100 registered
+  tunnels. Starting with FrpX 1.4.4, each direction of a TCP relay borrows a
+  128 KiB buffer on demand and returns it once no pending data remains.
+  Each worker thread caches up to two buffers.
 - **I/O is stock Tokio/mio by default; Linux `io_uring` is an optional raw-TCP path.**
   Linux sockets use mio's epoll readiness; Windows sockets use mio's IOCP-backed
   readiness (Tokio's I/O driver — not a project-owned IOCP, and no overlapped

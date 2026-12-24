@@ -1829,10 +1829,19 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 /* ======================== 性能与 I/O ======================== */
 PAGES_ZH['performance'] = `
 <h1>性能与 I/O 模型</h1>
-<p class="lead">数字来自实测，并且和主机、负载、构建选项绑定。它们不是 WAN 吞吐保证，也不是 CI 门禁。</p>
+<p class="lead">选择安装包时先确认处理器架构。评估资源占用时，分别记录已注册的隧道数、正在传输的连接数和实际吞吐量。</p>
 
-<h2>内存：3.5 MB 只是空载</h2>
-<p>round-11 在单台 Windows 11 + WSL2 Ubuntu 22.04 主机（AMD Ryzen 9 7945HX，32 逻辑 CPU）上用 <code>scripts/bench_mem.py</code> 对 HEAD <code>493e35d</code> 的 release 构建实测（VmRSS 中位数）：</p>
+<h2>安装包与指令集</h2>
+<p>x86、x64 和 ARM 默认使用全局 O3 优化。Linux x64 和 ARM 的默认包与 <code>performance</code> 包使用相同的程序。ARM 另有 <code>min-size</code> 版。MIPS 默认按体积优化，部分依赖使用 O3，追求吞吐量时可选 <code>performance</code>。</p>
+<p>KCP 纠错会在运行时选择 AVX-512F 与 AVX-512BW、AVX2 与 SSSE3、SSSE3、ARM64 NEON 或通用实现。仅支持 SSE2 的 x64 处理器也可以使用默认包。Snappy 会单独检测 SSE4.2 或 ARM64 CRC 扩展。普通 TCP 转发无需执行 KCP 纠错。</p>
+
+<h2>连接与缓冲区</h2>
+<p>从 1.4.4 开始，TCP 双向转发按需借用 128 KiB 的缓冲区。写入尚未完成时，该方向保留剩余数据。数据写完后归还缓冲区，每个工作线程最多缓存两块。</p>
+<p>在 WSL2 Ubuntu 22.04 的测试中，512 个空闲转发方向持有的缓冲区合计为 0。若每个方向都有待写数据，合计为 64 MiB。这个数字只计算各方向持有的缓冲区，不含线程缓存、TLS 或套接字缓冲区。</p>
+<p>FrpX 1.4.5 通过 WebSocket 或 WSS 接收数据时，收到首批载荷后即可开始转发。单帧载荷上限为 16 MiB，预读窗口为 16 KiB。较大的读取请求可直接使用调用方的缓冲区。Ping、Pong 和 Close 始终按完整控制帧处理。</p>
+
+<h2>服务端常驻内存</h2>
+<p>以下为提交 <code>493e35d</code> 的历史测量结果。测试在 Ryzen 9 7945HX 的 WSL2 Ubuntu 22.04 环境中运行，两组都用 FrpX 客户端。脚本在读取 VmRSS 前关闭测试连接。</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>场景</th><th>frpx-server</th><th>官方 frps 0.72.1</th><th>比值</th></tr></thead>
@@ -1845,47 +1854,31 @@ PAGES_ZH['performance'] = `
 </tbody>
 </table>
 </div>
-<p>官方对照臂是官方 <code>frps 0.72.1</code> + <code>frpx-client</code>；该脚本探测完端口即关闭连接，所以这些数不含正在传输的连接。10→100 条持续活跃的 TCP 转发会让 FrpX 服务端每连接增加 224–244 KiB RSS（官方 206–219 KiB）。旧文案里的 28.8–31.8 MB 更接近官方在 1000 条隧道时的 32.5 MiB；同机实测差距是 2.1–5.1 倍，不是数量级。round-12 在更新构建（WSL2）上复跑同一脚本：空载 3,504 KiB、100 条隧道 11,176 KiB（32 逻辑 CPU）/7,132 KiB（4 CPU）、0 隧道 4,752 / 4,300 KiB，与前表同量级（比值 2.3–5.2 倍；N=1000 与活跃转发未重跑）。</p>
 
-<h2>吞吐：回环基线</h2>
-<p><code>scripts/bench_relay.py</code> 测一条 TCP 代理的端到端 goodput（Python 对端 / 后端、回环、计时只含传输阶段）。round-11 的 4 CPU WSL2 审计：默认 tcpMux、256 MiB 下 FrpX 中位数 87.8 MiB/s，官方 0.72.1 85.3 MiB/s（各 3 次）；round-12 没有重跑这一格。这只是同机基线。</p>
-<p>Windows 11 本机（32 逻辑 CPU、128 MiB、单流、MiB/s）上，round-11 单批中位数是 tcpMux 开 59.2 / 54.8 / 69.8 / 69.2、关 46.0 / 54.2 / 63.5 / 62.7（z / 包级 3 / 全局 3 / 官方）。round-12 用同一批二进制复跑，并加了 4 轮交错（每轮轮换 profile 顺序）；把 round-11 + 复跑 + 交错合并，每格 10 个样本（官方 6 个）。合并中位数：</p>
-<div class="table-wrap">
-<table>
-<thead><tr><th>模式</th><th>z+LTO</th><th>包级 3</th><th>全局 3</th><th>官方 0.72.1*</th></tr></thead>
+<h2>WebSocket 回环传输</h2>
+<p>在 Windows 11 x64 上开启 TLS 和 TCP 多路复用，关闭代理层额外加密与压缩，每次从后端传输 256 MiB。预热后交替运行 1.4.3 和 1.4.4，共 12 组配对测试。</p>
+<div class="table-wrap"><table>
+<thead><tr><th>版本</th><th>吞吐量中位数</th><th>吞吐量四分位区间</th><th>两端 CPU 时间中位数</th></tr></thead>
 <tbody>
-<tr><td>加密，tcpMux 开</td><td>56.37</td><td>54.88</td><td>61.34</td><td>69.09</td></tr>
-<tr><td>加密，tcpMux 关</td><td>54.64</td><td>53.47</td><td>63.72</td><td>68.51</td></tr>
-</tbody>
-</table>
-</div>
-<p>* 官方列是两批共 n=6 的合并中位数（round-11 的 69.15 / 62.72、round-12 的 56.10 / 72.94）；同轮 <code>--official-bin-dir</code> 的 FrpX 臂是包级 3（合并 57.23 / 55.89）。官方臂波动很大：仅跨一批 tcpMux 开 69.2→56.1、关 62.7→72.9；明文更甚（官方明文 tcpMux 开：round-11 60.9–115.9、round-12 54.0–128.2）。不要把单个官方点当精确基线。</p>
-<p>按 10 样本合并中位数，<strong>包级 3 相对 z 是 −2.6%（tcpMux 开）/ −2.2%（关）</strong> —— 在 v1 加密端到端上属噪声内（round-12 单批复跑：关 52.7 vs 55.6、开 58.5 vs 56.6；4 轮交错：开 +3.2% / 关 −3.6%）。<strong>全局 3 相对 z 是 +8.8% / +16.6%</strong>（单批复跑：开 +8.9% / 关 +27.3%）—— 方向稳定为正，但不是 round-11 单批的 18–38%。相对 <code>493e35d</code> 的全新重建基线（49.7 / 38.0 MiB/s），当前 z 合并中位数 56.4 / 54.6 是 +13.4% / +43.9%；单个 59.2 / 46.0 批次噪声大。同机官方加密仍快于 FrpX（合并 69.09 / 68.51 vs 包级 3 的 57.23 / 55.89，约 +21–23%），但不再是 2 倍。</p>
-<p>round-11 明文批次的 44.6 与 70.9 也要按原始数据读：<code>pkg3-plain-mux</code> 那批三个样本是 [44.63, 40.46, 73.83]（中位数 44.63，三取二低于 45），不是「偶尔一次」；70.9 是另一个 <code>official-plain-mux</code> 批里 <em>FrpX 臂</em>的值（FrpX 70.89，官方 94.19），44.6 那批没有同轮官方值。round-12 复测 <code>pkg3-plain-mux</code> 中位数 82.35（80.5–97.5），44.6 不具代表性。明文单批波动极大（<code>z</code> 明文 tcpMux 开 28.5–75.5；官方明文 tcpMux 开 54.0–128.2，跨度 137%）：单批中位数不能支持 &lt;20% 的 profile 差异判断，要看合并/交错样本与 min–max。</p>
-
-<h2>release profile：默认 z，热点 crate 用 3</h2>
-<p>全局 <code>opt-level=3</code> 让 frpx-server / frpx-client 分别增大 60.0% / 47.9%（5,770,752→9,232,384 B、4,595,200→6,797,312 B）。round-12 用同一批 probe 二进制顺序复测两轮（round-11 之后）：包级 3 稳定可复现的收益在 AES-GCM，不是 v1 E2E。<code>AeadWriter::seal</code> 236→596–621 MiB/s（约 2.5–2.6×），raw AES-256-GCM 273→393–409 MiB/s（+47%）；包级 3 的 v1 CFB 为 529–532 MiB/s，z 为 480–507（约 +6%），所以 round-11 的「CFB 低于 z」是单次噪声。<code>ProxyStream</code> 的包级 +10% 没有复现：复测写 +3–7%、读反而略低于 z（474.6–485.9 vs 491.8–493.2）。全局 3 的 raw AES-256-GCM 为 2020–2024 MiB/s、<code>AeadWriter::seal</code> 768–838、v1 CFB 671–676 MiB/s（约 z 的 1.3–1.4×）。</p>
-<p>端到端脚本只跑 v1（CFB）：<code>scripts/bench_relay.py</code> 没有 <code>--protocol v2</code>，AES-GCM 路径从未做过端到端测量。v1 E2E 上包级 3 与 z 在噪声内（合并 −2.6% / −2.2%，见上），全局 3 为 +8.8% / +16.6%。<code>Cargo.toml</code> 保留 <code>opt-level="z"</code> 为默认，只对 <code>frpx-common</code> + 加密依赖提级（体积 +9.5% / +11.6%），依据是 AEAD 微基准；更看重加密吞吐时可把默认改成 3：v1 加密回环相对 z 约 +9–17%（合并；单批复测 +8.9% / +27.3%）、raw GCM 约 7.3–7.5×，代价是 +48–60% 体积。</p>
+<tr><td>1.4.3</td><td>86.15 MiB/s</td><td>84.28 至 89.22 MiB/s</td><td>17.53 秒/GiB</td></tr>
+<tr><td>1.4.4</td><td>83.82 MiB/s</td><td>77.48 至 88.14 MiB/s</td><td>16.41 秒/GiB</td></tr>
+</tbody></table></div>
+<p>两个版本各有 6 组传输更快，吞吐量未显示稳定差异。1.4.4 两端合计的 CPU 时间中位数减少约 6.4%。</p>
 
 <h2>I/O 模型</h2>
 <ul>
-<li><strong>Linux socket（默认）</strong>：Tokio → mio epoll；没有 tokio_unstable，也没启用 Tokio 自带的 io-uring feature。</li>
-<li><strong>Windows socket</strong>：Tokio → mio 的 IOCP-backed readiness，不是项目自有 IOCP，也没有 overlapped <code>WSARecv</code>/<code>WSASend</code>。</li>
-<li><strong>可选 Linux io_uring 裸 TCP 后端（默认关）</strong>：<code>common/src/io_uring_relay.rs</code>（round-12，<code>71f4061</code>）用 <code>io-uring 0.7.17</code> 的低层 ring、预注册固定缓冲、<code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> 与 eventfd。只对两端都是裸 <code>TcpStream</code> 的连接生效（允许已消费前缀的 <code>PrefixedStream</code>/<code>BoxStream</code>）。用 <code>--features frpx-common/io-uring</code> 编译并设置 <code>FRPX_IO_URING=auto</code>（或 <code>require</code>）才启用；不设置 / <code>off</code> 保持 epoll。TLS / yamux / 加密 / 压缩 / 限流仍走 epoll。<code>auto</code> 仅在 ring 安装失败时回退 epoll；设置 <code>FRPX_IO_URING_SPLICE=1</code> 可启用可选 splice 路径（否则固定缓冲 READ/WRITE）。WSL2 6.18 上验证了端到端，WSL1 4.4 上验证了回退。Round 29（3e15eae）复测：默认 <code>tls_enable=true</code> + <code>tcp_mux=true</code> 会包住工作流，默认配置下 io_uring 不可达；两端需同时关闭二者。WSL2 中位数 epoll 21.0 vs uring-fixed 17.9 vs uring-splice 21.3 MiB/s（没有收益）；release 仍不编译 feature，CI 现在编译并测试该可选路径。</li>
-<li><strong>Linux TUN</strong>：<code>AsyncFd</code> + 每包一次 read/write（没有 io_uring、没有批量）；<strong>Windows Wintun</strong>：阻塞 <code>WaitForMultipleObjectsEx</code> 线程 + 有界 <code>mpsc</code> 通道，不是 IOCP。</li>
-<li><strong>relay</strong>：默认 <code>copy_bidirectional_with_sizes</code>，每条活跃连接 2 × 128 KiB 堆缓冲；io_uring 固定缓冲后端只在上面那个可选的裸 TCP 场景使用。</li>
+<li>Linux 默认使用 Tokio 和 mio 的 epoll 后端。Windows 通过 IOCP 接收套接字就绪通知。</li>
+<li>Linux 上可在编译时启用 <code>--features frpx-common/io-uring</code>，在运行时设置 <code>FRPX_IO_URING=auto</code>。仅当转发两端均可直接使用 TCP 套接字时，才会使用该后端。TLS、yamux、压缩和限速仍使用 Tokio。</li>
+<li>Linux TUN 使用 <code>AsyncFd</code>。Windows Wintun 使用专用线程和有容量限制的接收队列。</li>
 </ul>
-<p>更细的数字、波动与复现命令见仓库 <code>QUALITY.md</code> 的「性能基准与 I/O 模型」。</p>
+<p>更多测量结果和复现命令见 <a href="https://github.com/kenvix/FrpX/blob/main/QUALITY.md">质量与测试</a>。</p>
 
-<h2>复现</h2>
-<pre><code>python3 scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
-python3 scripts/bench_relay.py --frpx-bin-dir target/release
-python3 scripts/bench_relay.py --frpx-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
-python3 scripts/bench_relay.py --frpx-bin-dir target/release --encrypt --no-tls --no-tcp-mux --mib 128 --repeat 3
-# 可选 Linux io_uring 裸 TCP 后端（默认关）
-cargo build --release -p frpx-server -p frpx-client --features frpx-common/io-uring
-FRPX_IO_URING=auto ./target/release/frpx-server -c frps.toml
-cargo run --release -p frpx-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072</code></pre>
+<h2>测量内存与 TCP 吞吐量</h2>
+<p>在仓库根目录运行。内存测试需要 Linux，回环测试只计入实际传输时间。</p>
+<pre><code>cargo build --release --locked -p frpx-server -p frpx-client
+python scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
+python scripts/bench_relay.py --frpx-bin-dir target/release
+python scripts/bench_relay.py --frpx-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3</code></pre>
 `;
 
 /* ======================== Windows 服务（SCM） ======================== */

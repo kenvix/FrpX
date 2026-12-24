@@ -2,6 +2,8 @@
 
 `frpx-server` 接收客户端的控制连接，并按代理配置将请求转发给对应的客户端。它是源码构建的程序名；发行包内以兼容上游的 `frps` 提供。以下命令使用 `frpx-server`，使用发行包时请替换为 `frps`。
 
+使用 `frps -V` 核对 FrpX 版本。更新已有服务时，请参阅[升级与回退](../docs/operations.md)。
+
 ## 配置与运行
 
 以下示例仅允许客户端申请 TCP 或 UDP 端口 18080。请在防火墙中限制控制端口 7000 和代理端口 18080 的访问来源。
@@ -47,6 +49,12 @@ password = "REPLACE_WITH_ADMIN_PASSWORD"
 向 `/api/session/login` 发送 POST 请求，请求体为包含 password 字段的 JSON 对象。登录和退出请求都需要 `X-Frpx-Csrf: 1`。登录成功后保留响应中的会话 Cookie，并在后续请求中发送。退出时向 `/api/session/logout` 发送 POST 请求。浏览器发起的写请求也需要上述请求头。
 
 服务端管理接口不再接受 HTTP Basic 认证。采集受保护的 `/metrics` 时也需要有效会话。健康检查可继续使用 `/api/healthz`。
+
+## TCP 多路复用
+
+`transport.tcpMux` 开启后，控制连接和工作连接可以共用同一条 TCP 连接。服务端和客户端各自读取 `transport.tcpMuxKeepaliveInterval`，默认值为 30 秒。任意入站数据都能刷新接收时间，包括业务数据和 yamux 控制帧。
+
+默认设置下，服务端连续 40 秒没有收到数据时，会在下一次检查时关闭会话。自定义间隔时，超时阈值为该间隔加 10 秒，最短 30 秒。将间隔设为 0 可关闭本端的接收超时检查。服务端仍会定期检查没有活跃流的会话，在距上次开流至少 30 秒后回收它们。
 
 ## 向 Nginx 发布网站
 

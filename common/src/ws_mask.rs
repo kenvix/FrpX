@@ -1,5 +1,5 @@
-//! WebSocket masking for complete frame payloads. Each block spans four
-//! repetitions of the four-byte mask, so the tail starts with key[0].
+//! WebSocket masking for payload slices. The supplied key starts at the first
+//! byte of the slice. Each 16-byte block spans four complete mask cycles.
 use std::mem::MaybeUninit;
 
 #[inline]

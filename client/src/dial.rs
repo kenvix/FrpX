@@ -1,22 +1,14 @@
-//! 出站拨号与底层连接建立（TCP / TLS / WebSocket / HTTP Upgrade / KCP）。
+//! 客户端出站连接，供控制连接和工作连接共用。
 //!
-//! 职责：解析服务端地址，按 `dialServerTimeout` / `connectServerLocalIP` /
-//! `dialServerKeepalive` 拨号，并套上 TLS / WebSocket / HTTP Upgrade / KCP，供控制连接与工作
-//! 连接复用。
-//! 并发/所有权契约：全部是无状态函数，每条连接各建一条流；不持有任务、通道或
-//! 原子计数。
-//! 不变量：整组解析地址共用一个拨号 deadline（`dialServerTimeout` 扣掉给
-//! 握手预留的预算；`0` = 不设超时），不再让每个地址各领一份完整超时；
-//! 标准 QUIC 控制连接也从同一份登录预算里领取 deadline（否则默认 12.5 秒
-//! 重试预算会超过默认 10 秒登录超时）；
-//! keepalive 语义必须与官方 frpc 一致（`0` = 不打开）；日志里的代理地址
-//! 必须经 `redact_proxy` 脱敏。
+//! DNS 解析和全部候选地址共用连接期限，为后续协议握手预留时间。
+//! 出站代理、直连 TCP 和 WebSocket 使用同一套本地地址与 TCP 保活设置。
 
 use std::future::Future;
+#[cfg(any(feature = "kcp", test))]
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 #[cfg(feature = "kcp")]
 use frpx_common::frp;
 use frpx_common::{
@@ -25,7 +17,6 @@ use frpx_common::{
     http_upgrade, util, ws,
 };
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -80,12 +71,6 @@ pub(crate) async fn nlink_quic_server_addr(cfg: &ClientConfig) -> Result<std::ne
         .await
         .with_context(|| format!("解析 NLink QUIC 地址 {s} 失败（检查 [nlink] quic_addr）"))
 }
-
-/// 多地址拨号时下一个地址的启动错峰。
-///
-/// 对齐官方 Go `net.Dialer` 的 `FallbackDelay`（默认 300ms）量级：不等前一个
-/// 地址的完整超时，也不一窝蜂同时发 SYN。
-const DIAL_STAGGER: Duration = Duration::from_millis(250);
 
 /// 从 `dialServerTimeout` 中预留给后续 TLS / WebSocket / Login 握手的上限。
 ///
@@ -165,6 +150,7 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
         socket.connect(addr).await.map_err(anyhow::Error::from)
     };
     let stream = fut.await?;
+    debug!(%addr, "已连接服务端");
 
     // TCP keepalive：官方挂在拨号器
     // （`libnet.WithKeepAlive`）上，控制连接与每条新拨的工作连接都过这里，
@@ -182,13 +168,7 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
     Ok(stream)
 }
 
-/// 在一组已解析地址上拨号：Happy Eyeballs 风格的多地址回退。
-///
-/// * 先试第一个地址；`DIAL_STAGGER` 内没有结果就并行启动下一个；任一地址
-///   成功立即返回并取消其余尝试（快速失败时立刻启动下一个，不必等错峰）；
-/// * 有超时时，整组地址共用**同一个** deadline（[`dial_deadline`] /
-///   [`dial_budget`]）；黑洞首地址不会再让后面的地址没有时间；
-/// * `dial_server_timeout = 0` 时保留「不设超时」语义，只错峰并行。
+/// 复用公共库的多地址连接逻辑，并在超时时给出客户端配置项及其取值。
 async fn dial_any<F, Fut>(
     addrs: Vec<std::net::SocketAddr>,
     deadline: Option<Instant>,
@@ -196,98 +176,14 @@ async fn dial_any<F, Fut>(
     dial: F,
 ) -> Result<TcpStream>
 where
-    F: Fn(std::net::SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<TcpStream>> + Send + 'static,
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: Future<Output = Result<TcpStream>>,
 {
-    let total_addrs = addrs.len();
-    if addrs.is_empty() {
-        bail!("解析服务端地址没有返回任何可用地址");
-    }
-    // 已过期的 deadline（例如负的 `dialServerTimeout`）必须先于任何建连判定：
-    // 否则 Linux 上 127.0.0.1 的即时 ECONNREFUSED 会在 `biased` select 里抢先
-    // 返回，把「立即超时」变成连接失败。Go `net.Dialer` 对过期 deadline 也是
-    // 不建连、直接 `i/o timeout`。
-    if deadline.is_some_and(|at| at <= Instant::now()) {
-        bail!(
-            "等待建连超时（dialServerTimeout = {dial_server_timeout} 秒；\
-             已先为 TLS / 登录握手预留一部分预算）"
-        );
-    }
-    let dial = Arc::new(dial);
-    let start = Instant::now();
-    let mut tasks: JoinSet<(std::net::SocketAddr, Result<TcpStream>)> = JoinSet::new();
-    let mut next = 0usize;
-    let mut next_start = start;
-    let mut last_err: Option<(std::net::SocketAddr, anyhow::Error)> = None;
-
-    loop {
-        // 到点就启动下一个地址（第一个立即启动）。
-        if next < total_addrs && Instant::now() >= next_start {
-            let addr = addrs[next];
-            next += 1;
-            let dial = dial.clone();
-            tasks.spawn(async move {
-                let result = dial(addr).await;
-                (addr, result)
-            });
-            next_start = start + DIAL_STAGGER * (next as u32);
-            continue;
-        }
-        if tasks.is_empty() && next >= total_addrs {
-            break;
-        }
-
-        // `sleep_until` 需要拥有自己的时刻值：直接借 `next_start` 会在
-        // select 分支里改 `next_start` 时和仍然存活的 future 冲突。
-        let stagger_until = next_start;
-        let stagger = async move {
-            if next < total_addrs {
-                tokio::time::sleep_until(stagger_until).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        let timeout = async {
-            match deadline {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(stagger);
-        tokio::pin!(timeout);
-        tokio::select! {
-            biased;
-            joined = tasks.join_next(), if !tasks.is_empty() => {
-                match joined {
-                    Some(Ok((addr, Ok(stream)))) => {
-                        debug!(%addr, "拨号连通");
-                        return Ok(stream);
-                    }
-                    Some(Ok((addr, Err(e)))) => {
-                        // 快速失败（ECONNREFUSED 等）立刻试下一个，不必等错峰。
-                        last_err = Some((addr, e));
-                        if next < total_addrs {
-                            next_start = Instant::now();
-                        }
-                    }
-                    Some(Err(e)) => debug!("拨号任务异常结束：{e}"),
-                    None => {}
-                }
-            }
-            _ = &mut stagger => {}
-            _ = &mut timeout, if deadline.is_some() => {
-                return Err(anyhow!(
-                    "等待建连超时（dialServerTimeout = {dial_server_timeout} 秒；\
-                     已先为 TLS / 登录握手预留一部分预算）"
-                ));
-            }
-        }
-    }
-
-    match last_err {
-        Some((addr, e)) => Err(e)
-            .with_context(|| format!("连接 {addr} 失败（已尝试全部 {total_addrs} 个解析地址）")),
-        None => Err(anyhow!("没有可用地址完成建连")),
+    match frpx_common::httpc::connect_happy_eyeballs_with(&addrs, deadline, dial).await {
+        Err(error) if error.is::<frpx_common::httpc::ConnectTimeout>() => Err(error).with_context(|| {
+            format!("等待建连超时（dialServerTimeout = {dial_server_timeout} 秒，已为 TLS 和登录握手预留时间）")
+        }),
+        result => result,
     }
 }
 
@@ -348,14 +244,7 @@ fn parse_local_bind(raw: &str) -> Result<std::net::SocketAddr> {
     ))
 }
 
-/// 建立一条到服务端的底层连接（TCP，按需 TLS，按需 WebSocket）。
-///
-/// 套壳顺序与官方 frpc 一致：`TCP -> [TLS] -> [WebSocket]`，
-/// yamux 由 [`ServerLink`] 再套在外面。
-/// 把代理 URL 里的 `user:pass@` 抹掉，只留 `scheme://host:port`。
-///
-/// 代理密码写进日志是真实事故（日志会被收集、转发、贴到 issue 里），
-/// 所以**每一处**打代理地址的地方都必须过这里。
+/// 记录代理 URL 时仅保留协议和目标地址。
 fn redact_proxy(url: &str) -> String {
     match url.rsplit_once('@') {
         Some((_, rest)) => match url.split_once("://") {
@@ -572,10 +461,8 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
                     )
                 }
             })?;
-        let cfg_for_dial = Arc::new(cfg.clone());
-        let s = dial_any(addrs, dial_by, cfg.dial_server_timeout, move |addr| {
-            let cfg = cfg_for_dial.clone();
-            async move { dial_server(&cfg, addr).await }
+        let s = dial_any(addrs, dial_by, cfg.dial_server_timeout, |addr| {
+            dial_server(cfg, addr)
         })
         .await
         .with_context(|| format!("连接服务端 {server} 失败"))?;
@@ -1129,7 +1016,7 @@ mod tests {
     }
 
     /// `dialServerTimeout = 0` 的不设超时语义下，多地址仍应错峰尝试：
-    /// 首地址黑洞时第二个地址会在 `DIAL_STAGGER` 后启动并连通。
+    /// 首地址黑洞时第二个地址会在 250 毫秒后启动并连通。
     #[tokio::test]
     async fn 零超时下多地址仍会错峰回退() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

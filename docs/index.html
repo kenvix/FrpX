@@ -27,7 +27,7 @@
   <a class="brand" href="#/overview">
     <img class="brand-mark" src="assets/icon-128.png" alt="FrpX" width="26" height="26">
     <span>FrpX</span>
-    <span class="brand-sub" id="verBadge">1.4.4</span>
+    <span class="brand-sub" id="verBadge">1.4.5</span>
   </a>
 
   <div class="header-spacer"></div>
@@ -102,7 +102,7 @@
 <!-- ============ Overview ============ -->
 <section class="page" id="page-home" hidden>
   <div class="hero">
-    <span class="hero-badge reveal"><span class="dot"></span><span data-i18n="hero-badge">v1.4.4 · 与 frp 0.72.1 实测互通</span></span>
+    <span class="hero-badge reveal"><span class="dot"></span><span data-i18n="hero-badge">v1.4.5 · 与 frp 0.72.1 实测互通</span></span>
     <h1 class="reveal"><span data-i18n="hero-title-1">把内网服务</span><span class="grad" data-i18n="hero-title-2">安全地</span><span data-i18n="hero-title-3">带到公网</span></h1>
     <p class="lead reveal" data-i18n="hero-lead">FrpX 是用 Rust 编写的反向代理工具，支持 frp v1 和 v2 协议。客户端从内网主动连接服务端，将外部请求转发到本地应用。</p>
     <div class="hero-actions reveal">
@@ -124,7 +124,7 @@
   <div class="stats">
     <div class="stat reveal" data-count="3.5" data-suffix=" MB"><div class="stat-value">3.5 MB</div><div class="stat-label" data-i18n="stat-memory">空载服务端常驻内存</div></div>
     <div class="stat reveal" data-count="140"><div class="stat-value">140</div><div class="stat-label" data-i18n="stat-fixes">已修复安全问题</div></div>
-        <div class="stat reveal" data-count="2828"><div class="stat-value">2828</div><div class="stat-label" data-i18n="stat-tests">自动化测试</div></div>
+        <div class="stat reveal" data-count="2848"><div class="stat-value">2848</div><div class="stat-label" data-i18n="stat-tests">自动化测试</div></div>
     <div class="stat reveal" data-count="8"><div class="stat-value">8</div><div class="stat-label" data-i18n="stat-proxies">代理类型</div></div>
   </div>
 
@@ -181,54 +181,55 @@
 <!-- ============ Installation ============ -->
 <section class="page" id="page-install" hidden>
   <h1 data-i18n="inst-title">安装</h1>
-  <p class="lead" data-i18n="inst-lead">三种方式，按你的场景选。</p>
+  <p class="lead" data-i18n="inst-lead">可直接下载发行包，也可使用 Cargo 从源码安装或构建。</p>
 
-  <h2 data-i18n="inst-h1">方式一：下载预编译二进制</h2>
-  <p data-i18n="inst-p1">从 Releases 取对应平台的包：</p>
+  <p><a href="https://github.com/kenvix/FrpX/releases">GitHub Releases</a> · <a data-i18n="inst-build" href="https://github.com/kenvix/FrpX/blob/main/docs/build-profiles.md">构建配置与安装包选择</a> · <a data-i18n="inst-ops" href="https://github.com/kenvix/FrpX/blob/main/docs/operations.md">升级与回退指南</a></p>
+
+  <h2 data-i18n="inst-h1">下载发行包</h2>
+  <p data-i18n="inst-p1">在 GitHub Releases 中选择与操作系统和处理器架构匹配的压缩包。</p>
   <div class="table-wrap">
     <table>
       <thead><tr><th data-i18n="th-platform">平台</th><th data-i18n="th-file">文件</th><th data-i18n="th-notes">说明</th></tr></thead>
       <tbody>
         <tr><td>Windows amd64</td><td><code>frpx-windows-amd64.zip</code></td><td data-i18n="inst-win">frps.exe / frpc.exe</td></tr>
-        <tr><td>Linux amd64</td><td><code>frpx-linux-amd64.tar.gz</code></td><td data-i18n="inst-lin-amd">全静态 musl</td></tr>
-        <tr><td>Linux arm64</td><td><code>frpx-linux-arm64.tar.gz</code></td><td data-i18n="inst-lin-arm">全静态，无 glibc 依赖</td></tr>
-        <tr><td>Linux armhf</td><td><code>frpx-linux-arm-hf.tar.gz</code></td><td data-i18n="inst-lin-armhf">全静态 musl 硬浮点</td></tr>
-        <tr><td>Linux mipsel</td><td><code>frpx-linux-mipsle.tar.gz</code></td><td data-i18n="inst-lin-mipsle">OpenWrt mipsel_24kc（最佳努力）</td></tr>
-        <tr><td>Linux mips</td><td><code>frpx-linux-mips.tar.gz</code></td><td data-i18n="inst-lin-mips">OpenWrt mips_24kc（最佳努力）</td></tr>
+        <tr><td>Linux amd64</td><td><code>frpx-linux-amd64.tar.gz</code></td><td data-i18n="inst-lin-amd">x64，musl，O3</td></tr>
+        <tr><td>Linux arm64</td><td><code>frpx-linux-arm64.tar.gz</code></td><td data-i18n="inst-lin-arm">ARM64，musl，O3</td></tr>
+        <tr><td>Linux armhf</td><td><code>frpx-linux-arm-hf.tar.gz</code></td><td data-i18n="inst-lin-armhf">ARMv7，musl，硬浮点，O3</td></tr>
+        <tr><td>Linux mipsel</td><td><code>frpx-linux-mipsle.tar.gz</code></td><td data-i18n="inst-lin-mipsle">OpenWrt mipsel_24kc，小端序</td></tr>
+        <tr><td>Linux mips</td><td><code>frpx-linux-mips.tar.gz</code></td><td data-i18n="inst-lin-mips">OpenWrt mips_24kc，大端序</td></tr>
         <tr><td>Android</td><td><code>frpx-android.zip</code></td><td data-i18n="inst-android">aarch64 与 x86_64</td></tr>
-        <tr><td data-i18n="inst-src">源码</td><td><code>frpx-src.tar.gz</code></td><td data-i18n="inst-src-note">完整源码快照</td></tr>
+        <tr><td data-i18n="inst-src">源码</td><td>Source code (zip / tar.gz)</td><td data-i18n="inst-src-note">GitHub 按发行标签生成的源码包</td></tr>
       </tbody>
     </table>
   </div>
 
-  <h2 data-i18n="inst-h2">方式二：通过 Cargo / crates.io</h2>
-  <p data-i18n="inst-p2">frpx-* 新 crate 尚未发布到 crates.io；发布前可在仓库根目录用 Cargo 从源码安装，发布后可用相同的包名从 crates.io 安装：</p>
-  <pre><code>cargo install frpx-server frpx-client</code></pre>
+  <h2 data-i18n="inst-h2">从本地仓库安装</h2>
+  <p data-i18n="inst-p2">在仓库根目录按需执行以下命令。Cargo 会把程序安装到其 bin 目录。</p>
+  <pre><code>cargo install --locked --path server
+cargo install --locked --path client</code></pre>
 
   <div class="callout">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
     <div>
-      <strong data-i18n="inst-ver-t">版本号是分开的</strong>
-      <p data-i18n="inst-ver-d">crates.io 上的版本与本页 Release 的版本相互独立。比如 Release 是 v0.7.7 而 crates.io 上的构建可能更早，因为 crates.io 不允许重发同一版本号，连修个 README 也得升版本。功能以 Release 为准。</p>
+      <strong data-i18n="inst-ver-t">程序名称</strong>
+      <p data-i18n="inst-ver-d">发行包内的程序名为 frps 和 frpc。通过 Cargo 安装或构建时，程序名为 frpx-server 和 frpx-client。</p>
     </div>
   </div>
 
-  <h2 data-i18n="inst-h3">方式三：从源码构建</h2>
+  <h2 data-i18n="inst-h3">仅构建程序</h2>
   <pre><code>git clone https://github.com/kenvix/FrpX
-cd FrpX
-cargo build --release
-# 产物在 target/release/ 下</code></pre>
+cargo build --manifest-path FrpX/Cargo.toml --release --locked -p frpx-server -p frpx-client</code></pre>
 
-  <h2 data-i18n="inst-h4">验证安装</h2>
-  <pre><code>frpx-server -V     # frpx-server 1.4.4
-frpx-server -v     # 0.72.1    输出 frp 协议版本
-frpx-client -V     # frpx-client 1.4.4</code></pre>
+  <h2 data-i18n="inst-h4">核对版本</h2>
+  <pre><code>frpx-server -V     # frpx-server 1.4.5
+frpx-server -v     # 0.72.1
+frpx-client -V     # frpx-client 1.4.5</code></pre>
 
   <div class="callout">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
     <div>
-      <strong data-i18n="inst-v-t">-v 为什么输出 0.72.1</strong>
-      <p data-i18n="inst-v-d">使用 -v 查看兼容的 frp 版本，使用 -V 查看 FrpX 版本。</p>
+      <strong data-i18n="inst-v-t">FrpX 版本与兼容版本</strong>
+      <p data-i18n="inst-v-d">-V 显示 FrpX 发行版本。-v、--version 和 --frp-version 显示兼容的上游 frp 版本。</p>
     </div>
   </div>
 </section>

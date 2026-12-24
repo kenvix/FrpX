@@ -12,222 +12,97 @@ cargo test --workspace --locked
 
 ## 二、Linux 测试分布
 
-FrpX v1.4.4 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
+以下结果使用工作区的默认功能集。各操作系统还会运行相应的平台专用测试。
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| 客户端单元测试 | 534 | 0 |
-| 公共库单元测试 | 1103 | 7 |
+| 客户端单元测试 | 537 | 0 |
+| 公共库单元测试 | 1120 | 7 |
 | 服务端库单元测试 | 847 | 1 |
 | 服务端命令行单元测试 | 49 | 0 |
 | 集成测试 | 293 | 0 |
 | 文档示例 | 2 | 10 |
-| **合计** | **2828** | **18** |
+| **合计** | **2848** | **18** |
 
 <!-- test-ignored: windows=21 linux=18 -->
 
-## 三、测试覆盖了什么
+## 三、测试范围
 
-不只是单元测试，以下几类是有实际抓包/真栈参与的：
+| 功能 | 检查内容 |
+| --- | --- |
+| 端到端转发 | 启动 frps、frpc 和回显服务，核对经过隧道的实际数据 |
+| QUIC | 使用 Quinn 端点完成握手和数据传输 |
+| frp 兼容性 | 读取上游客户端和服务端生成的消息，核对编解码结果 |
+| NLink | [端到端测试](server/tests/nlink_e2e.rs)覆盖协商、恢复和扩展能力 |
+| WebSocket | 分段读取带掩码和不带掩码的数据，核对帧边界、控制帧、截断处理和 Pong 队列上限 |
+| TCP 多路复用 | 分别检查客户端和服务端的保活超时、持续接收数据、关闭保活和并发流数量限制 |
+| 访问者重连 | 检查等待控制会话的 15 秒超时，以及开始等待前或等待期间关闭通知通道时的退出行为 |
+| 地址选择 | 核对单地址建连、多地址回退、共享超时及其余连接尝试的取消行为 |
 
-| 类型 | 说明 |
-|---|---|
-| 真实 QUIC 栈握手 | 起真 `quinn` endpoint，不是 mock |
-| 端到端集成 | 真 frps + 真 frpc + 真内网回显服务 |
-| 官方密文解密回归 | 用官方 frpc/frps 真实抓下来的密文做解密断言 |
-| NLink 逐项覆盖 | `server/tests/nlink_e2e.rs` 的 16 条用例一一对应 8 项能力 |
-| 打包产物核对 | 包内二进制与源产物逐个 sha256 比对 |
+### WebSocket 回环转发
 
----
+使用 FrpX 1.4.5 的源码构建 frps 和 frpc，在 WSL2 中通过回环网络连接回显服务。使用 `transport.protocol = "websocket"`，分别开启和关闭 TLS 与 TCP 多路复用，组成四种配置。每种配置都测试短消息、双向传输 2 MiB 数据和并发传输 512 KiB 数据。共完成 60 次字节比对，发送和接收的数据均一致。
 
-## 三之二、值得记住的修复
+### 协议细节
 
-有些缺陷不值得单独写一篇文档，但"为什么代码长成这样"必须留个记号，
-否则将来有人会"顺手简化"掉关键的几行。
+- SSH 网关的 `verify_raw_token` 验证原始令牌。OIDC 模式的工作连接通过 `Credential::wire_value` 获取线上凭据。
+- 限速转发在一个方向读到 EOF 后关闭对应的写端，另一个方向仍可交付剩余数据。HTTP CONNECT 在转发前保留双方已经读入缓冲区的数据。
+- 会话恢复使用一次性令牌，保留监听端口、虚拟主机和访问者状态。`ResumeCommit` 的分片总量受 8 MiB 的字节预算限制。
+- VNet 重新连接后更新本地地址和路由。重试间隔按指数增长，最长为 300 秒。NatHole 测试覆盖六种模式选择分支。
 
-| 版本 | 缺陷 | 关键点 |
-|---|---|---|
-| **0.7.7** | SSH 网关 token 认证**永远失败** | `--token` 是用户在 SSH 命令行给的**原始 token**，代码却拿去比对 `auth_key(token, ts)` 派生值（复用了 `verify_login`）。加到 CI 的 `e2e_ssh_gateway.py` 一跑就暴露：任何正确 token 都被拒。修法：新增 `verify_raw_token` 做常量时间原始值比较；OIDC 模式明确拒绝 `--token` 并提示用 authorizedKeysFile |
-| **0.7.7** | OIDC 部署下**所有工作连接被拒** | 工作连接固定发 `auth_key(token, ts)`，而 OIDC 分支要解析 JWT ⇒ 报「不是合法的 JWT（应当有 3 段，实际 1 段）」。表现为控制连接登录成功、面板显示已注册，但一条隧道都用不了。修法：`Credential::wire_value(ts)` 决定线上形态，`ServerLink` 持有 `token_source`，每条工作连接现取 |
-| **0.7.4** | 限流转发在半关闭后不释放工作连接 | `relay_throttled` 原先用 `try_join!` 等两个方向都结束。客户端只关一个方向时，另一侧的 `read()` 一直挂着，`try_join!` 永不返回 ⇒ 工作连接与 fd 泄漏。修法：`copy_throttled` 读到 EOF 后**主动 shutdown 写端**，对端收到 FIN 也会读到 EOF。测试 `限流转发在半关闭后必须返回释放连接`，用 `timeout` 包住，回归时 2 秒失败而不是挂死 |
-| **0.7.4** | `ResumeCommit` 分片上限按"片数"限不合理 | 0.7.2 写死"最多 64 片"（≈512 KiB）。改成按**字节预算**（8 MiB），片数由预算推出。额外加了一道"累计字节"检查——片数合法但每片塞满时仍可能超预算 |
-| **0.7.4** | HTTP vhost CONNECT 的早期数据被丢掉 | 客户端没等 200 就把隧道数据发来时，`read_head` 已把字节预读进 `HttpIo` 缓冲；随后直接对底层流做 `relay_between` 会跳过缓冲。修法：CONNECT 分支先 `take_buffered()` 补写上游，再用 `PrefixedStream` 把工作连接预读字节补回下游。带正 `Content-Length` 或 `Transfer-Encoding` 的 CONNECT 按官方口径回 400 |
-| **0.7.4** | VNet 重连后旧地址/旧路由残留，连续失败重试无上限 | `ip addr replace` / `New-NetIPAddress` 换 IP 时会留下旧地址和旧直连路由；改为显式删除旧地址。连续失败改为指数退避并封顶 300 秒，同时把超大失败计数限制在安全移位范围内，避免溢出成 0 后疯狂重试；并为每次登记分配代次，旧 `JoinGuard` 晚到的 Drop 只能跳过，不能删新连接的路由 |
-| **0.7.3** | NatHole 的六个 mode 分支只测了一个 | 补 `mode_选择的六个分支与官方一致`，把六种 `(easy, hard, regular)` 组合的首选 mode 全钉死。之前只测 `easy==2` 那一支，其余写错不会被发现 |
-| **0.7.2** | 续传是 bearer 会话（`user + client_id + session_id`） | 三个值都是**标识**不是凭证。加一次性令牌（HMAC 绑定四项 + 用一次就作废）。但明文链路上仍可被抢先消费——`transport.tls.force = true` 才是根治 |
-| **0.7.2** | `ResumeCommit` 超 8 KiB 静默降级 | 名单装不下时客户端只能拒发，对账能力退化成 10 秒宽限期。改自动分片，单帧时线上格式不变 |
-| **0.7.1** | 续传只恢复"名单"，没恢复监听器 | 之前续传回 `ok=1` 但端口没保留，等于重连。改成保留同一份 `ClientState`（监听器 / 端口 / vhost / visitor 全在） |
-| **0.7.0** | HTTP 插件在 Linux 上偶发挂起 | `HttpIo::fill()` 改用 `read_buf` 直接写自有缓冲——`select!` 取消 future 时，局部数组里的字节会跟着消失 |
+## 四、持续集成
 
----
+[CI 工作流](.github/workflows/ci.yml)包含以下检查。
 
-## 四、CI
+| 类别 | 范围 |
+| --- | --- |
+| 编译与代码检查 | Rustfmt、Clippy、关闭默认功能后的编译检查，以及 Rust 1.89.0 兼容性 |
+| 测试 | 在 Linux、Windows 和 macOS 上执行工作区测试。Linux 另有发布模式集成测试、Miri 和模糊测试 |
+| 跨平台构建 | Linux x64、ARM64 和 ARMv7 的 musl 构建、OpenWrt x86_64 容器测试，以及 MIPS 和 MIPSLE 的试验性构建 |
+| 互操作性 | 虚拟主机、加密和压缩、SSH 网关、OIDC、上游 frp 互操作和故障恢复 |
+| 文档 | 比较 NLink 生成结果，读取测试日志并核对文档中的版本、测试总数及各平台忽略的测试数 |
+| 依赖 | 检查依赖公告及 `cargo vet` 记录，具体设置见下一节 |
 
-`.github/workflows/ci.yml` 在每次 push / PR 上跑：
+可复用已成功完成的测试日志核对文档。以下示例使用 Linux 测试日志。
 
-1. `fmt --check` + `clippy -D warnings`
-2. Linux / Windows / macOS 三系统全量测试
-3. 三个 musl 目标的交叉构建
-4. 端到端冒烟，含四个真二进制 e2e：
-   `e2e_vhost_crypto.py`（加密压缩矩阵）、`e2e_ssh_gateway.py`（SSH 网关数据面）、
-   `e2e_oidc.py`（自建 IdP + RS256 验签）、
-   `e2e_interop_reverse.py`（官方 frps 0.72.1 + FrpX 客户端 frpc，tcp / http）
-5. 文档生成物漂移拦截：`sync_nlink_doc.py --check`
-6. 文档数字一致性：`check-docs-consistency.py --test-output`（读 test job 报告，
-   不重跑测试；版本号 + 真实测试总数 + 按平台的 ignored 数）
-7. MSRV 门：用 1.89.0 工具链 `cargo build --workspace`
-8. fuzz 冒烟：6 个 `cargo-fuzz` target 各跑 60 秒，崩溃产物作为 artifact
-9. 供应链基线：`cargo vet --locked`（`supply-chain/` 与 `Cargo.lock` 必须同步；
-   exemption 过期或新依赖没有覆盖时直接红灯）
-10. 依赖告警门禁：`cargo audit --deny warnings --ignore RUSTSEC-2026-0543`
-    （`rustsec/audit-check` 只对 vulnerability 判红，warning 由这一步显式拦截；
-    唯一放行的是 chrono 的无修复 unmaintained 告警）
-
-`e2e_nathole_netns.py` 需要 root 与 iproute2/iptables，**不进 CI**，手动跑。
-
-**第三方 GitHub Action 全部 pin 到 commit SHA**（不用浮动 tag，避免上游被投毒）。
-cosign 签名失败即红灯，不会"警告后继续"。
-
----
-
-## 五、依赖安全：做到哪一步，把措辞说准
-
-这一节刻意写得很啰嗦，因为这类描述最容易被读成比实际更强的承诺。
-
-| 工具 | 实际管什么 | 当前状态 |
-|---|---|---|
-| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | **0 条 vulnerability、1 条 allowed warning**（`chrono 0.4.45` unmaintained，RUSTSEC-2026-0543，上游无修复版本；371 个 lockfile 包 / 367 个外部依赖；cargo-audit 0.23.0 / RustSec DB 2026-12-17） |
-| `cargo deny` | 许可证、来源、重复依赖 | 通过 |
-| `cargo vet` | 人工审计记录 | **370 条 exemption（config 371 条条目）；`cargo vet --locked` 通过** |
-
-**关键澄清**：`cargo vet` 的 370 条 exemption 的意思是「**暂时接受、未经人工审计**」，
-**不等于"依赖经过人工审计"**。本仓库任何地方都不该被读成后者。
-`Cargo.lock` 共 371 个包（367 外部 + 3 个 FrpX crate + 1 个 vendored `rustls`）；
-`supply-chain/config.toml` 有 371 条 exemption 条目，其中 `rustls` 是本地 path crate，
-不计入 cargo-vet 的 370 条 exemption。CI 的 `cargo vet --locked` 会在 store 与
-lockfile 不同步时直接红灯。
-
-**`cargo audit` 的 exit 0 只表示"没有 vulnerability"**：`unmaintained` / `unsound`
-的 warning 默认只打印、不改变退出码（`rustix 1.1.5` 的 unsound
-RUSTSEC-2026-0486 就曾在 exit 0 下被漏掉；锁文件已升到 1.1.6）。CI 因此另外跑
-`cargo audit --deny warnings --ignore RUSTSEC-2026-0543`，把 warning 当失败；当前
-唯一放行的是 `chrono 0.4.45` 的无修复 unmaintained 告警（经 `russh-util` 进入
-SSH 网关的依赖图）。将来出现新的 warning 会直接红灯，必须升级消除，或带理由加进
-`--ignore` 并同步更新本节。
-
-`cargo audit` 的 "0 条 vulnerability" 也不等于"没有漏洞"——它只能发现**已经公开
-并收录**的公告。
-
----
-
-## 六、发布产物校验
-
-每次发版必须过这几道：
-
-```bash
-# 打三平台包（包内统一命名 frps / frpc，附示例配置与 README）
-# `@release` = `cargo metadata` 认定的 target_directory + /release，
-# 不要写死 `target/release`：本机构建目录可能被挪到别的盘。
-python scripts/release.py pack \
-  --target windows_amd64:@release \
-  --target linux_amd64:/path/to/amd64 \
-  --target linux_arm64:/path/to/arm64 \
-  --target linux_arm_hf:/path/to/armhf \
-  --target linux_mipsle:/path/to/mipsel \
-  --target linux_mips:/path/to/mips \
-  --out dist/release
-
-# 源码包（可复现：同一个树打两次字节一致，脚本自己验）
-python scripts/make_src_tarball.py
-
-# 生成校验和 + Ed25519 分离签名
-python scripts/release.py checksum --dir dist/release --sign \
-    --key dist/keys/release.key --pub dist/keys/release.pub
-
-# 本地验签 + 校验
-python scripts/release.py verify --dir dist/release
-
-# 发版闸门：本地 dist/release 与 GitHub Release 资产一一对应
-python scripts/verify_dist_matches_release.py --check-android
+```text
+python scripts/sync_nlink_doc.py --check
+python scripts/check-docs-consistency.py --platform linux --test-output test-output.txt
 ```
 
-`pack` 打完包会**自动解包自检**：包内 `frps` / `frpc` 与源产物逐个 sha256 比对，
-不一致直接非零退出。最后那道闸门核对**资产名称 + sha256 全部一致**，任何一侧
-多了少了都会红。
+## 五、依赖检查
 
-`release.py` 不依赖第三方 Python 包，也不依赖 Rust 工具链。签名缺失或失败会
-**非零退出**；确实要发未签名制品需显式加 `--allow-unsigned`。
+| 工具 | 检查内容 |
+| --- | --- |
+| `cargo audit` | 按 `Cargo.lock` 中的版本查找 RustSec 已发布的公告 |
+| `cargo deny` | 许可证、依赖来源及重复依赖 |
+| `cargo vet` | 依赖版本是否有相应的审计或豁免记录 |
 
-### 签名密钥
+CI 将 `cargo audit` 的警告视为错误，针对 `chrono` 的 RUSTSEC-2026-0543 单独设置了例外。更新依赖时，请同时检查 [CI 配置](.github/workflows/ci.yml)和 [cargo vet 配置](supply-chain/config.toml)。`exemptions` 列出暂时接受、尚未完成人工审计的版本。
 
-Ed25519，公钥指纹 `763896b5d759c6cbe1f208c3c35c9f71`，历次发布用同一把，可以连续验签。
+## 六、发布与安装包
 
-### 跨平台构建要点
+[发布工作流](.github/workflows/release.yml)按目标平台构建。首个发布任务创建对应版本的 GitHub Release，后续任务把各自的安装包添加到同一版本。因此某个平台的文件可能稍晚出现。各平台的进度可在 [GitHub Actions](https://github.com/kenvix/FrpX/actions/workflows/release.yml) 中查看。
 
-**Linux amd64**：在 Linux 机器上原生 `cargo build --release`，产物是 glibc 动态链接。
+| 目标 | 构建方式 |
+| --- | --- |
+| Windows x64 | 使用 MSVC 工具链，发行包内为 `frps.exe` 和 `frpc.exe` |
+| Linux x64、ARM64、ARMv7 | 使用 musl 目标。默认包和 `performance` 包共用 O3 构建结果 |
+| MIPS、MIPSLE | 使用对应的 OpenWrt SDK 和字节序。核对目标设备的 musl 加载器和 IPK 架构 |
+| Android ARM64、x64 | 使用 NDK，最低 API 级别为 26。ARM64 另提供小体积安装包 |
+| Docker | 客户端和服务端分别发布镜像，使用对应架构的 Linux 默认包 |
 
-**Linux arm64**：用 `aarch64-linux-gnu-gcc` 交叉编译，并加
-`RUSTFLAGS="-C target-feature=+crt-static"` 得到全静态、无 glibc 依赖的二进制。
-`aws-lc-rs`（`aws-lc-sys`）需要 C/C++ 工具链（非 FIPS 构建不需要 CMake），交叉时
-**必须**同时指明两个变量：
-
-```bash
-export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-```
-
-> 漏掉 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` 会退到主机链接器，
-> 报 `rust-lld: error: --fix-cortex-a53-843419 is only supported on AArch64` ——
-> 这个报错看着像架构问题，实际是链接器选错了。
-
-**内存**：fat LTO（`lto=true, codegen-units=1`）的单次链接峰值约 1.34 GB。
-在 1.8 GB 内存的机器上会被 OOM 杀掉（`signal: 9, SIGKILL`），`-j 1` 也救不了
-——因为它是**单次链接**就要这么多，不是并发导致的。两种情况下的对策：
-机器内存 ≥ 2.5 GB 用默认 fat LTO；不够就设 `CARGO_PROFILE_RELEASE_LTO=thin`
-（产物约大 20%，功能一致）。
-
-**Android**：先编出两个 target，再交给 `pack_android.py`：
-
-```bash
-NDK=/path/to/android-ndk
-BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin   # Windows 上是 windows-x86_64
-export CC_aarch64_linux_android=$BIN/aarch64-linux-android26-clang
-export AR_aarch64_linux_android=$BIN/llvm-ar
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
-export CC_x86_64_linux_android=$BIN/x86_64-linux-android26-clang
-export AR_x86_64_linux_android=$BIN/llvm-ar
-export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$CC_x86_64_linux_android
-
-cargo build --release --target aarch64-linux-android -p frpx-server -p frpx-client
-cargo build --release --target x86_64-linux-android  -p frpx-server -p frpx-client
-python scripts/pack_android.py
-```
-
-包名里的 `26` 是 `minSdk 26`；用别的 API 级别就把文件名后缀一起改掉。
-
-### 为什么这些闸门是必须的
-
-历史上有过两次真实事故：
-
-- **v0.5.6 安卓包**打进了上一版的二进制；
-- **8.0 MB 异常包**（正常 4 MB 左右，多出的是没被清掉的调试产物）。
-
-两次都是"包名和版本号都对，但里面的东西不对"。所以现在的原则是：
-**不信任文件名和 Cargo.toml 里的版本号，只信任二进制本身**。
-
----
+[构建配置](docs/build-profiles.md)列出了不同架构的安装包、Cargo 配置、编译命令和输出路径。GitHub Release 的签名由 CI 使用 Cosign 生成。安装时用大写的 `-V` 核对程序版本，再按[升级与回退指南](docs/operations.md)检查服务和应用。
 
 ## 七、性能基准与 I/O 模型
 
-> 下面的数字都绑定「某台主机 + 某个负载 + 某组构建选项」；它们不是 WAN 吞吐
-> 保证，也不是 CI 门禁。仓库目前没有性能 CI job。引用时请连同条件一起引用。
+本节按测试环境和负载列出测量结果。历史版本的内存占用、编译选项和吞吐量仅适用于对应的构建。当前安装包的配置见[构建配置](docs/build-profiles.md)。
 
-### 内存：3.5 MB 是空载值，不是 100 条隧道的值
+### 服务端常驻内存
 
-round-11 在单台 Windows 11 + WSL2 Ubuntu 22.04.5 主机（AMD Ryzen 9 7945HX，
-32 逻辑 CPU，内核 `4.4.0-26100-Microsoft`；4 CPU 行用 `taskset -c 0-3` +
-`TOKIO_WORKER_THREADS=4` + `GOMAXPROCS=4`）上，用 `scripts/bench_mem.py` 对
-HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
+以下数据来自提交 `493e35d` 的发布构建。测试环境为 Windows 11 上的 Ubuntu 22.04.5，处理器为 AMD Ryzen 9 7945HX，共 32 个逻辑处理器。限制为 4 个逻辑处理器时，测试进程绑定到 CPU 0 至 3，`TOKIO_WORKER_THREADS` 和 `GOMAXPROCS` 均设为 4。
+
+两组均使用 FrpX 客户端。表中列出服务端常驻内存的中位数和上游 frps 与 FrpX 的比值，单次测量另有标注。`bench_mem.py` 在采样前关闭测试连接，因此表中数据反映隧道注册后的内存占用。
 
 | 场景 | frpx-server VmRSS | 官方 frps 0.72.1 VmRSS | 比值 |
 |---|---:|---:|---:|
@@ -238,70 +113,26 @@ HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
 | 100 条隧道（4 CPU 固定） | 7,620 KiB（7.4 MiB） | 21,696 KiB（21.2 MiB） | 2.8× |
 | 1000 条隧道（4 CPU 固定，单次） | 8,032 KiB | 33,320 KiB（32.5 MiB） | 4.1× |
 
-* 官方对照臂是**官方 frps 0.72.1 + 本仓库 frpx-client**（`bench_mem.py` 的方式），
-  不是官方 frpc 配对；官方空载 18,012 KiB 是 5 次采样中位数。
-* `bench_mem.py` 探测完每个 `remote_port` 后立即关闭连接，所以这些是稳态会话表
-  开销，**不含正在传输的连接**。3.5 MB 只在空载（连客户端都没有）时复现：
-  3,528 KiB = 3.45 MiB。
-* 活跃转发另算：4 CPU 下 10→100 条持续持有 128 KiB 回显的 TCP 转发，FrpX
-  每连接增加 224–244 KiB（两轮 244.0 / 224.4），官方 219.3 / 206.0；100 条
-  活跃连接时 FrpX 服务端约 27–29 MiB，与 `2 × 128 KiB` relay buffer 的量级一致。
-* 旧文案「同负载下 3.5 MB vs 28.8–31.8 MB」把空载 FrpX 与更重负载的官方数字
-  放在一起；同机官方 0.72.1 在 N=1000 时是 32.5 MiB。各负载点实测差距是
-  **2.1–5.1 倍，不是数量级**。
-* round-12 在更新构建（`ac1a0ca`，WSL2）上复跑同一脚本：空载 3,504 KiB、
-  N=100 32-CPU 11,176 KiB、4-CPU 7,132 KiB、0 隧道 4,752 / 4,300 KiB；同机
-  官方在噪声内。量级与上表一致，比值 2.3–5.2 倍；N=1000 与活跃转发未重跑。
+在提交 `ac1a0ca` 上重复测量，空载为 3,504 KiB。注册 100 条隧道后，使用 32 个和 4 个逻辑处理器时分别为 11,176 KiB 和 7,132 KiB。
 
-### 吞吐：回环基线
+在另一组 4 个逻辑处理器的测试中，持续发送 128 KiB 回显数据的 TCP 连接从 10 条增加到 100 条。每增加一条活动连接，旧版 FrpX 服务端的 RSS 增加约 224 至 244 KiB。1.4.4 引入按需借用缓冲区的机制，空闲连接的测量结果见下文。
 
-`scripts/bench_relay.py` 在回环上测一条 TCP 代理的端到端 goodput（Python 对端 /
-后端，计时只含传输阶段；`--direction up` 或 `down`）。round-11 的 4 CPU WSL2
-审计（默认 tcpMux、TCP 代理、256 MiB、3 次）为：FrpX 77.7 / 98.8 / 87.8 →
-中位数 **87.8 MiB/s**；官方 frps+frpc 0.72.1 92.0 / 85.3 / 66.8 → **85.3 MiB/s**。
-round-12 没有重跑这一组（存储日志仍支持该结果）。这是同机基线，不是通用吞吐
-保证；旧源码注释里的 1.6 Gbps / 530 Mbps 等绝对数字属于没有保留原始记录的轶事
-（见下）。
+### 回环吞吐量
 
-同一脚本在 **Windows 11 本机**（AMD Ryzen 9 7945HX，32 逻辑 CPU，Python 3.12.2，
-release 构建自 `77a59a3`，128 MiB / 单流 / MiB/s）上的加密数据面 profile 对比。
-round-11 单批中位数是 tcpMux 开 59.2 / 54.8 / 69.8 / 69.2、关 46.0 / 54.2 /
-63.5 / 62.7（z / 包级 3 / 全局 3 / 官方）。round-12 用同一批二进制复跑，并做了
-4 轮交错（每轮轮换 profile 顺序；每格 10 个样本，官方 6 个），合并中位数：
+`scripts/bench_relay.py` 只对实际传输阶段计时。在 4 个逻辑处理器的 WSL2 环境中，使用默认 TCP 多路复用传输 256 MiB，三轮测得的吞吐量中位数分别为 FrpX 87.8 MiB/s、上游 frp 0.72.1 85.3 MiB/s。
 
-| 模式 | z+LTO | 包级 opt-level 3 | 全局 opt-level 3 | 官方 0.72.1\* |
+下表记录 Windows 11 x64 上的加密 TCP 回环测试。使用 Ryzen 9 7945HX、Python 3.12.2、提交 `77a59a3` 的发布构建，每次通过单条连接传输 128 MiB。三种 FrpX 配置交替运行，每种取 10 个样本，上游版本取 6 个样本。单位为 MiB/s，表中列出中位数。
+
+| 模式 | z+LTO | 包级 opt-level 3 | 全局 opt-level 3 | 官方 0.72.1 |
 |---|---:|---:|---:|---:|
 | 加密，tcpMux 开 | 56.37 | 54.88 | 61.34 | 69.09 |
 | 加密，tcpMux 关 | 54.64 | 53.47 | 63.72 | 68.51 |
 
-\* 官方列是两批共 n=6 的合并中位数（round-11 的 69.15 / 62.72 与 round-12 的
-56.10 / 72.94）；同轮 `--official-bin-dir` 的 FrpX 臂是包级 3，合并中位数
-57.23 / 55.89。官方臂波动很大：仅跨一批 69.2→56.1（tcpMux 开）、
-62.7→72.9（关）；明文更甚（官方明文 tcpMux 开：round-11 60.9–115.9，
-round-12 54.0–128.2）。**不要把单个官方点或单批中位数当精确基线。**
+相对于按体积优化的构建，全局 O3 在开启和关闭 TCP 多路复用时的吞吐量中位数分别提高 8.8% 和 16.6%。这些数据来自 v1 协议的 CFB 加密转发。独立的 AES-GCM 运算测试见下表。
 
-按 10 样本合并中位数：**包级 3 相对 z 是 −2.6%（tcpMux 开）/ −2.2%（关）**，
-在 v1 加密端到端上属噪声内（round-12 单批复跑：关 52.7 vs 55.6、开 58.5 vs
-56.6；4 轮交错：开 +3.2% / 关 −3.6%）。**全局 3 相对 z 是 +8.8% / +16.6%**
-（单批复跑：开 +8.9% / 关 +27.3%），方向稳定为正，但不是 round-11 单批的 18–38%。
-相对 `493e35d` 的全新重建基线（49.7 / 38.0 MiB/s），当前 z 合并中位数
-56.4 / 54.6 是 **+13.4% / +43.9%**；单个 59.2 / 46.0 批次噪声大，不能当固定值。
-同机官方加密仍快于 FrpX（合并 FrpX 包级 3 57.23 / 55.89 vs 官方 69.09 / 68.51，
-约 +21–23%），但不再是 2 倍。
+### 编译优化级别的历史对比
 
-round-11 明文批次里常被引用的 44.6 与 70.9 也要按原始数据读：
-`pkg3-plain-mux` 那批三个样本是 [44.63, 40.46, 73.83]（中位数 44.63，三取二
-低于 45），不是「偶尔一次」；70.9 是另一个 `official-plain-mux` 批里 **FrpX
-臂**的值（FrpX 70.89，官方 94.19），44.6 那批没有同轮官方值。round-12 复测
-`pkg3-plain-mux` 中位数 82.35（80.5–97.5），44.6 不具代表性。明文单批波动
-极大（`z` 明文 tcpMux 开 28.5–75.5；官方明文 tcpMux 开 54.0–128.2，跨度
-137%）：**单批中位数不能支持 <20% 的 profile 差异判断，要看合并/交错样本与
-min–max**；官方对照也需更多重复与交错。
-
-### release profile：为什么默认还是 z，但 frpx-common 用 3
-
-同一 probe 源码、同一主机、仅改 `opt-level`（LTO 开），内存内微基准。round-11
-首测后，round-12 用同一批 probe 二进制顺序复测两轮（MiB/s，复测范围）：
+下表比较三种构建配置。三组都启用 LTO，仅调整优化等级。“包级 3”指主程序按体积优化，`frpx-common` 和部分加密依赖使用 O3。表中数据为同一台主机上两轮内存测试的范围。
 
 | 路径（MiB/s） | z+LTO | 包级 3 | 全局 3 |
 |---|---:|---:|---:|
@@ -311,26 +142,7 @@ min–max**；官方对照也需更多重复与交错。
 | `AeadWriter::seal` | 228.2–249.2 | 596.1–621.2 | 767.5–838.0 |
 | raw AES-256-GCM | 268.4–283.5 | 393.2–409.2 | 2019.6–2023.9 |
 
-round-11 首测的单次值（z / 包级 / 全局）：v1 CFB 加密 497.1 / 424.8 / 668.8、
-解密 497.1 / 414.0 / 675.7；`ProxyStream` 写 469.3 / 520.5 / 622.1、读
-470.2 / 506.5 / 652.1；`AeadWriter::seal` 236.1 / 591.7 / 744.2；raw
-AES-256-GCM 273.5 / 401.2 / 2004.8。
-
-* **AES-GCM / AEAD 的包级收益可复现**：`AeadWriter::seal` 236→596–621 MiB/s
-  （约 2.5–2.6×），raw AES-256-GCM 273→393–409（+47%）；全局 3 的 raw GCM 约
-  2020、seal 768–838。包级 3 的 v1 CFB 复测比 z 快约 6%（529–532 vs 480–507），
-  round-11 的「424.8 / 414.0 低于 z」是单次噪声。
-* **`ProxyStream` 的包级 +10% 没有稳定复现**：复测写 +3–7%、读反而略低于 z
-  （474.6–485.9 vs 491.8–493.2）。它不再是包级 3 的主要依据。
-* **端到端只测了 v1/CFB**：`scripts/bench_relay.py` 没有 `--protocol v2`；
-  AES-GCM 路径的端到端尚未测。包级 3 的 v1 E2E 10 样本合并中位数相对 z 为
-  −2.6% / −2.2%（噪声内）；它的定位是「体积代价小 + AEAD 微基准收益明确 +
-  v1 E2E 持平」，不是 E2E 更快。
-* 全局 3 的 v1 CFB 复测约为 z 的 1.3–1.4×，`ProxyStream` 约 1.3–1.4×，raw GCM
-  约 7.3–7.5×；端到端加密相对 z 为 +8.8% / +16.6%（10 样本合并）。
-
-release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `panic=abort` /
-`strip`）。round-11 在 rustc 1.92.0、HEAD `77a59a3` 上测过三档 profile：
+在相同的 LTO、`codegen-units=1`、`panic=abort` 和符号剥离设置下，Windows x64 的程序大小如下。该组测试使用 rustc 1.92.0 和提交 `77a59a3`。
 
 | 配置 | frpx-server | frpx-client |
 |---|---:|---:|
@@ -338,9 +150,7 @@ release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `pan
 | 包级 3（`frpx-common` + 加密依赖） | 6,316,544 B（+9.5%） | 5,127,168 B（+11.6%） |
 | 全局 3 | 9,232,384 B（+60.0%） | 6,797,312 B（+47.9%） |
 
-当前发布 profile（z+LTO + 包级 3）在提交前 HEAD `7e88a13` 的干净 `git archive`
-快照上重测（Windows x86_64、rustc 1.100.1、`cargo build --release --locked`；
-2026-12-18，同一快照分别加/不加本轮 aws-lc-rs 统一补丁）：
+2026 年 12 月 18 日在 Windows x64 上使用 rustc 1.100.1 和提交 `7e88a13`，比较了采用包级 O3 时各个依赖共用 aws-lc-rs 前后的程序大小。
 
 | 配置 | frpx-server | frpx-client |
 |---|---:|---:|
@@ -348,12 +158,59 @@ release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `pan
 | 包级 3，统一后（rcgen/russh/OIDC 复用 aws-lc-rs） | 6,909,952 B | 5,587,968 B |
 | 差值 | −358,912 B（−4.94%） | −286,720 B（−4.88%） |
 
-统一后二进制里 `ring-0.17` 标记 0 次（统一前 server / client 为 36 / 20 次），
-`aws_lc_0_48` 两边均 9 次，`cargo tree --locked -i ring` 为空。统一后仍比上表
-round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 aws-lc-rs
-与当前 rustc，不是 ring 残留；z / 全局 3 两档没有在 1.100.1 上重测。
+### FrpX 1.4.5 客户端建立连接
 
-上述数据来自历史版本。FrpX 1.4.4 的 x86、x64 和 ARM 默认包统一使用全局 O3，MIPS 默认包沿用混合优化。详见[构建配置](docs/build-profiles.md)。
+客户端直接连接 frps 时，将现有配置的引用传给连接函数。只有一个候选地址时，当前任务直接建立连接。多个地址共用超时时间，一个地址连接成功后就取消其余尝试。
+
+下表只统计传递一次配置所需的堆分配。测试环境为 WSL2、Ubuntu 22.04.5 x64、Rust 1.100.1，编译选项为 `opt-level=0`。从默认的 `ClientConfig` 创建配置，关闭 TLS，添加指定数量的 TCP 代理。代理名称使用 `tcp-0000` 等格式，本地地址为 `127.0.0.1:22`，远端端口从 6000 起依次递增。每组重复三次，结果一致。
+
+| 代理数量 | 1.4.4 分配次数 | 1.4.4 申请字节数 | 1.4.5 分配次数 | 1.4.5 申请字节数 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 12 | 2,170 | 0 | 0 |
+| 100 | 313 | 98,870 | 0 | 0 |
+| 1,000 | 3,013 | 969,170 | 0 | 0 |
+
+计数器只在执行 `Arc::new(cfg.clone())` 或向闭包传递配置引用时开启，累计成功的 `alloc`、`alloc_zeroed` 和 `realloc` 请求。数据不包含配置构造、域名解析、建立套接字和 TLS 握手。申请字节数是累计值，进程常驻内存另行测量。
+
+### FrpX 1.4.5 WebSocket 接收
+
+在 WSL2 的 Ubuntu 22.04 x64 中，用 Rust 1.100.1 的发布配置编译，处理器为 Ryzen 9 7945HX。内存流每次最多提供 16 KiB，调用方的缓冲区为 64 KiB。各版本交替运行五轮，表中列出中位数。计时从读取帧开始，到交付全部载荷结束，不计入测试数据的生成、输出缓冲区的创建或结果检查。
+
+#### 独立读取一帧
+
+每轮分别读取 200 个 64 KiB 帧、16 个 1 MiB 帧和 4 个 4 MiB 帧。每帧使用新的接收流。下表中的容量是 `WsStream::raw` 的最大容量，不含调用方缓冲区、TLS 和发送队列。
+
+| 帧载荷 | 1.4.4 接收缓冲区峰值 | 1.4.5 接收缓冲区峰值 |
+| ---: | ---: | ---: |
+| 64 KiB | 128 KiB | 16 KiB |
+| 1 MiB | 2 MiB | 16 KiB |
+| 4 MiB | 8 MiB | 16 KiB |
+
+对于带掩码的 64 KiB 帧，1.4.4 在交付首批载荷前读取了 65,550 字节，1.4.5 读取了 16,384 字节。实际使用时，只要帧头完整且已有载荷到达，就可以开始交付数据，无需等待预读缓冲区填满。
+
+#### 在同一连接上连续读取
+
+每轮通过同一个 `WsStream` 连续读取 128 个 64 KiB 帧，共 8 MiB 载荷。吞吐量按有效载荷计算。
+
+| 帧类型 | 1.4.5 吞吐量（MiB/s） | 相比 1.4.4 | 每 MiB 底层读取次数 |
+| --- | ---: | ---: | ---: |
+| 不带掩码 | 7,567 | 约 +40% | 64.12 |
+| 带掩码 | 6,764 | 约 +38% | 64.12 |
+
+调用方平均分五次读完一个 64 KiB 帧。帧尾不足 4 KiB 时，接收端可同时预读下一帧的开头，避免为少量剩余字节单独读取底层流。这里测量的是内存流持续可读时的处理速度。实际转发还包括网络收发、加密和任务调度等开销。
+
+### FrpX 1.4.5 TCP 多路复用
+
+在 Windows 11 x64 上用 Rust 1.100.1 的发布模式编译 `TapStream::poll_read` 测试程序。处理器为 Ryzen 9 7945HX。底层流每次返回 1 字节或 `Pending`，每组轮询 1,000 万次。下表列出 11 组的中位数，单位为纳秒/次。
+
+| 底层读取结果 | 保活 | 1.4.4 | 1.4.5 |
+| --- | --- | ---: | ---: |
+| 返回 1 字节 | 开启 | 28.70 | 28.45 |
+| 返回 1 字节 | 关闭 | 29.52 | 2.71 |
+| 等待数据 | 开启 | 3.01 | 2.55 |
+| 等待数据 | 关闭 | 3.13 | 1.85 |
+
+关闭保活后，读取 1 字节的耗时中位数减少 26.81 纳秒。启用保活时，两组成功读取的四分位区间重叠。测试仅计入读取操作和保活计时，不含套接字收发、TLS 或 yamux 协议处理。
 
 ### FrpX 1.4.4 转发性能
 
@@ -413,94 +270,62 @@ cargo test --release -p frpx-common --lib throughput_portable_vs_dispatched -- -
 
 KCP 编码测试每轮调用 `FecEncoder::encode` 一万次，计入分片分配和释放，按输入报文的字节数计算吞吐量。Snappy 帧校验使用 SSE4.2。以上测量均在内存中进行，不包含网络收发。仓库中的 `benchmark_fec_simd_throughput` 单独测量纠错运算，范围小于完整编码测试。
 
-### I/O 模型：默认 Tokio/mio；io_uring 是可选 Linux 裸 TCP 后端
+### I/O 与内存管理
 
-* **Linux socket（默认）**：Tokio 的 I/O driver → mio epoll（`epoll_create1` /
-  `epoll_wait` / `epoll_ctl`）。未启用 `tokio_unstable`，也不使用 Tokio 自带的
-  `io-uring` feature（它只覆盖文件系统 I/O）。
-* **Windows socket**：Tokio → mio 的 `CompletionPort` +
-  `GetQueuedCompletionStatusEx`，socket 就绪由 AFD poll 的完成包通知。可以叫
-  「IOCP-backed readiness」，但**不是项目自有 IOCP**，也没有 overlapped
-  `WSARecv` / `WSASend`。
-* **Linux io_uring（可选，默认关，round-12 `71f4061` 起）**：
-  `common/src/io_uring_relay.rs` 用 `io-uring 0.7.17` 的低层 ring + 预注册固定
-  缓冲 + `IORING_OP_READ_FIXED` / `WRITE_FIXED` + eventfd 通知（Tokio `AsyncFd`
-  等待），只服务**两端都是裸 `TcpStream`** 的中继（允许隔着已消费前缀的
-  `PrefixedStream` / `BoxStream`）。开关分两层：编译期
-  `--features frpx-common/io-uring`（Linux 专属可选依赖，默认关），运行期
-  `FRPX_IO_URING=off|auto|require`（不设置即 Off；`1`/`on`/`true` 等价于
-  `auto`；`require` 在安装失败时报错）。TLS / yamux / 加密 / 压缩 / 限流等
-  包装层仍走 epoll。`auto` 只在**安装阶段**失败时回退 epoll（此时还没读走
-  字节），运行期错误直接返回。另可设置 `FRPX_IO_URING_SPLICE=1`（默认关）启用
-  `IORING_OP_SPLICE` 的 socket→pipe→socket 零拷贝路径；启动时 pipe 探针遇
-  `EINVAL`/`ENOSYS`/`EOPNOTSUPP` 会在同一 ring 内回退固定缓冲 READ/WRITE。
-  WSL2（内核 6.18）上做过真实 server+client e2e、strace 与 SHA-256 校验，
-  WSL1（4.4）验证 `ENOSYS` → `auto` 回退；WSL2 回环中位数 epoll 131.6 vs
-  uring-fixed 122.0 vs uring-rw 129.1 vs splice 约 116 MiB/s，**吞吐提升未定论**
-  （噪声大、非裸机，splice 在 6.18 常经 io-wq）。微基准里 io_uring 的 read/write
-  操作数明显更少，但端到端 strace 显示控制面和其他路径仍走 epoll，总 syscall
-  数不一定下降。
+| 路径 | 实现 |
+| --- | --- |
+| Linux 套接字 | Tokio 通过 mio 使用 epoll |
+| Windows 套接字 | mio 使用 IOCP 接收 AFD 的就绪通知 |
+| Linux TUN | 通过 `AsyncFd` 执行非阻塞读写 |
+| Windows Wintun | 专用线程等待接收事件，接收队列的字节预算为 4 MiB |
+| TCP 双向转发 | 每个方向按需借用 128 KiB 缓冲区。没有待写数据时归还缓冲区，每个工作线程最多缓存两块 |
+| WebSocket 和 WSS | 1.4.5 按帧头解析载荷长度，分段交付数据。单帧载荷上限为 16 MiB，预读窗口为 16 KiB |
+| yamux | 1.4.5 在驱动任务中记录接收时间。将 `transport.tcpMuxKeepaliveInterval` 设为 `0` 时跳过接收计时，服务端仍检查没有活跃流的空闲会话 |
 
-  **Round 29 复测（HEAD `3e15eae`，WSL2 6.18，release，Idle）**：客户端默认
-  `tls_enable=true` + `tcp_mux=true`，工作连接会套 TLS / yamux，**默认配置下
-  io_uring 快路径不生效**；必须两端同时 `tls_enable=false` + `tcp_mux=false`，
-  并编译 feature、设置 `FRPX_IO_URING=auto|require`，才会进入裸 `TcpStream` 分支。
-  无 TLS / 无 mux 端到端中位数（3 次）：epoll 21.0 vs uring-fixed 17.9 vs
-  uring-splice 21.3 MiB/s；`io_uring_relay_bench`（256 MiB × 5）：epoll 85.7 vs
-  fixed 87.3 vs rw 60.5 vs splice 84.1 MiB/s。**吞吐没有可复现收益**，splice 的
-  CPU 约 1.7×；WSL1 4.4 上 `auto` 实测 `ENOSYS`→epoll 回退成功（65.8 MiB/s），
-  `require` 按预期失败。因此 release 仍不默认编译/开启 io_uring；CI 新增 feature
-  编译与 `io_uring_relay` 单测，防止可选路径腐烂。
-* **Windows Wintun**：不是 IOCP —— 专用阻塞线程 `WaitForMultipleObjectsEx` +
-  字节预算 RX 队列（round-12 起为 4 MiB，旧版 256 槽）；满环时使用可复用
-  `timeBeginPeriod(1)` 高精度 timer 重试。Wintun 只暴露 waitable event，没有 completion handle。
-* **Linux TUN**：`AsyncFd` + 每包一次非阻塞 `read` / `write`，没有 io_uring、
-  没有批量收包。
-* **relay**：默认 `copy_bidirectional_with_sizes(..., 128 KiB, 128 KiB)`；每条
-  活跃 relay 有 2 × 128 KiB 堆缓冲（Tokio `Box<[u8]>`），没有 pooling。只有
-  开了 io_uring feature + `FRPX_IO_URING` 且两端为裸 TCP 时才走上面的固定缓冲
-  后端。
+WebSocket 的预读窗口仅指接收端从底层流预读的数据。握手时已读入的数据、调用方的缓冲区、TLS 缓冲区和发送队列单独计算。当前帧还有数据尚未到达时，若剩余载荷和调用方的可写空间均不少于 4 KiB，接收端会直接读入调用方的缓冲区。较小的读取请求和不足 4 KiB 的帧尾共用预读窗口，下一帧的字节保留到解析其帧头时再处理。Ping、Pong 和 Close 始终按完整控制帧处理。
 
-### 复现
+#### Linux 可选的 io_uring 后端
 
-```bash
-# 内存（仅 Linux，读 /proc/<pid>/status）。官方对照臂是官方 frps + frpx-client。
-python3 scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
-python3 scripts/bench_mem.py --frpx-bin-dir target/release \
-  --official-frps /path/to/frp_0.72.1_linux_amd64/frps --tunnels 0,100 --repeat 3
+编译时启用 `--features frpx-common/io-uring`，并在运行时设置 `FRPX_IO_URING`。默认值为 `off`。`auto` 在初始化失败时回退到 epoll，`require` 则报告错误。一旦开始传输，运行时错误会直接返回。
 
-# 回环 TCP goodput（Windows / Linux）；--rss 仅 Linux，采样传输期间的 VmRSS。
-# 注意：只测 v1/CFB，没有 --protocol v2。
-python3 scripts/bench_relay.py --frpx-bin-dir target/release
-python3 scripts/bench_relay.py --frpx-bin-dir target/release \
-  --official-bin-dir /path/to/frp_0.72.1_linux_amd64
-python3 scripts/bench_relay.py --frpx-bin-dir target/release \
-  --encrypt --no-tcp-mux --mib 128 --repeat 3 --json bench.json
-python3 scripts/bench_relay.py --frpx-bin-dir target/release \
-  --streams 10 --mib 8 --rss
+只有两端都能直接取得 TCP 套接字的转发才使用此后端。TLS、yamux、加密、压缩和限速等路径继续使用 Tokio。默认开启 TLS 和 TCP 多路复用的工作连接也使用 Tokio。
 
-# 可选 Linux io_uring 裸 TCP 后端（默认关；需要 Linux + 支持 io_uring 的内核）。
-cargo build --release -p frpx-server -p frpx-client --features frpx-common/io-uring
-FRPX_IO_URING=auto ./target/release/frpx-server -c frps.toml
-cargo run --release -p frpx-common --example io_uring_relay_bench --features io-uring -- \
-  --mib=256 --runs=5 --slots=2 --buf=131072
+[io_uring 实现](common/src/io_uring_relay.rs)使用固定缓冲区和 eventfd 通知。可选的 `FRPX_IO_URING_SPLICE=1` 通过管道执行 splice。不支持该操作时，初始化阶段可改用固定缓冲区读写。
+
+在 WSL2 6.18 上使用提交 `3e15eae` 的发布构建，关闭 TLS 和多路复用后的三轮回环传输中位数如下。
+
+| 路径 | 端到端吞吐量（MiB/s） | 独立转发测试（256 MiB，5 轮，MiB/s） |
+| --- | ---: | ---: |
+| epoll | 21.0 | 85.7 |
+| io_uring 固定缓冲区 | 17.9 | 87.3 |
+| io_uring 普通读写 | 未测量 | 60.5 |
+| io_uring splice | 21.3 | 84.1 |
+
+该环境下各轮端到端吞吐量差异较大，未观察到稳定的提升。部署前可在目标机器上使用实际业务负载比较吞吐量和 CPU 时间。
+
+### 复现性能测试
+
+先构建发布版的服务端和客户端。以下命令假设使用 Cargo 默认输出目录。
+
+```text
+cargo build --release --locked -p frpx-server -p frpx-client
+python scripts/bench_mem.py --frpx-bin-dir target/release --tunnels 0,100 --repeat 3
+python scripts/bench_relay.py --frpx-bin-dir target/release
+python scripts/bench_relay.py --frpx-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3
+python scripts/bench_relay.py --frpx-bin-dir target/release --streams 10 --mib 8 --rss
 ```
 
-两个 bench 脚本都要求 release 二进制，都不是 CI 门禁。`bench_mem.py` 的官方
-对照臂是官方 frps + frpx-client；`bench_relay.py --official-bin-dir` 是官方
-frps + frpc 配对，别混用两组数字。`io_uring_relay_bench` 只是示例程序，也
-不是 CI 门禁。
+`bench_mem.py` 和 `--rss` 需要 Linux 的 `/proc`。`bench_mem.py --official-frps` 使用上游服务端与 FrpX 客户端配对。`bench_relay.py --official-bin-dir` 同时使用上游服务端和客户端，测量 v1 协议的回环传输。
 
----
+在支持 io_uring 的 Linux 内核上，可独立比较转发后端。
 
-## 八、发版前的人工核对清单
+```text
+cargo run --locked --release -p frpx-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072
+```
 
-脚本能查的都查了，剩下这几条得人来看：
+## 八、发布前检查
 
-- [ ] `cargo test --workspace` 全绿，失败数为 0
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` 0 告警
-- [ ] 每个包里的二进制版本串与本次发版号一致（Windows 包直接跑 `-V` 验证）
-- [ ] 发版闸门 `verify_dist_matches_release.py` 输出"完全一致"
-- [ ] README 的版本徽章、文档站版本号、`Cargo.toml` 三处已同步
-- [ ] 改过 relay / crypto / 发布配置时，按「性能基准与 I/O 模型」重跑并更新数字
-- [ ] Release 说明里如实写了没做的事（不为了清单好看去勾）
+- 确认工作区测试、格式检查和 Clippy 已通过，测试报告与文档中的数字一致。
+- 核对 `Cargo.toml`、发行标签、程序的 `-V` 输出和文档站版本号。
+- 运行与本次改动相关的传输和互操作测试，并在相同负载下比较性能。
+- 检查各目标平台的构建结果、发布文件及镜像，记录实际测试的操作系统和架构。

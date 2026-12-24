@@ -32,7 +32,10 @@ assert!(config.honeypot_enabled);
 | `frp` | 读写 frp v1 和 v2 消息，管理工作连接 |
 | `auth` | 处理令牌和 OIDC 身份验证 |
 | `security` | 检查 IP 访问规则和角色权限 |
+| `httpc` | 发起 HTTP 请求，使用 `connect_happy_eyeballs_with` 连接已解析的候选地址 |
 | `http_relay` | 读取 HTTP 消息头并转发请求和响应 |
+| `ws` | 完成 WebSocket 握手，按字节流交付数据帧并处理控制帧 |
+| `frp::mux` | 管理 yamux 会话、并发流和保活超时 |
 | `nlink` | 协商 FrpX 扩展功能 |
 
 ## 构建与测试
