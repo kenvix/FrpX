@@ -1,24 +1,21 @@
-# 构建档位与体积优先产物
+# FrpX 构建配置
 
-本文说明 Linux 发布资产的四个构建档位、命名和选择边界。测试与发布校验见 [QUALITY.md](../QUALITY.md)，OpenWrt 安装见 [openwrt/README.md](../openwrt/README.md)。
+## 一、选择安装包
 
-> **现状边界**：`performance`、`min-size`、`min-size-oz` 尚无 ARMv7 / ARMv8 / MIPS 真机性能或内存实测；流水线对 UPX 候选只做 `upx -t` 完整性验证，不执行真机运行或性能测试。下面区分设计意图与已验证事实，**不声称任一档位更快、更小或更省内存**。
+| 平台 | 默认包 | 其他选项 |
+|---|---|---|
+| Windows x64、Android x64 和 ARM64 | 全局 O3 | Android ARM64 另提供 `frpx-android-arm64-min-size.zip` |
+| Linux x64 | 全局 O3 | `performance` 与默认包使用相同的二进制文件 |
+| Linux ARMv7、ARM64 | 全局 O3 | `performance` 与默认包使用相同的二进制文件，`min-size` 使用全局 `-Os` |
+| MIPS、MIPSLE | `mips-default`，全局 `-Oz`，中继、加密和压缩依赖使用 O3 | `performance`、`min-size`、`min-size-oz` |
 
-## 一、先选档位
+`cargo build --release` 默认使用 `opt-level = 3`。各配置都使用 fat LTO、`codegen-units = 1`、`panic = "abort"` 和 `strip = true`。Linux x64 和 ARM 的发布任务只编译一次高性能版，再分别用默认包名和 `performance` 包名打包。Docker 镜像使用默认包。
 
-| profile | 定位 | 优化级别 | UPX |
-|---|---|---|---|
-| `release` | 兼容默认档，介于性能与体积之间；资产短名不变 | 全局 `z`，热点包覆盖为 `3` | 否 |
-| `performance` | 性能优先，面向吞吐、延迟敏感的部署 | 全局 `3`（O3） | 否 |
-| `min-size` | 普通体积优先，适合闪存或安装包空间紧的设备 | 全局 `s`（`-Os`），原热点包覆盖也改为 `s` | 有条件 |
-| `min-size-oz` | 仅 MIPS / MIPSLE 的额外极限体积档 | 全局 `z`（`-Oz`） | 有条件 |
+### 运行时指令集选择
 
-四档都沿用 `release` 的 fat LTO、`codegen-units = 1`、`panic = "abort"`、`strip = true`。默认 `release` 的“热点包”包括 `frpx-common`、AES-GCM 相关依赖和 `snap` 等；`performance` 全局 O3，不再需要这些覆盖。
+x86 和 x64 版在首次处理至少 32 字节的 KCP 纠错分片时检测处理器和操作系统支持的指令集。程序优先使用 AVX-512F 与 AVX-512BW，其次使用 AVX2，并缓存选定的函数。短分片或缺少相应指令集时使用通用实现。编码和丢包恢复共用同一套计算逻辑。
 
-- 想保持现有行为、现有脚本和短文件名：选 `release`。它不是纯性能档，也不是纯体积档。
-- 更在意吞吐/延迟，且能接受更激进的优化可能带来的代码体积增长：试 `performance`。它不做 UPX，因此没有 UPX 的启动解压开销。
-- ARMv7、ARMv8、OpenWrt x86_64，或愿意尝试普通体积优化：选 `min-size`。`-Os` 可能牺牲 AES-GCM、v1 CFB 等热点的吞吐。
-- 仅 MIPS / MIPSLE：在 `min-size` 之外还可选 `min-size-oz`。`-Oz` 比 `-Os` 更偏向体积，但不保证一定更小，也不保证更快；请按实际字节和真机体验二选一。其他架构没有 `min-size-oz` 资产。
+Snappy 接收端按处理器能力选择 x86 SSE4.2 或 ARM64 CRC 扩展来校验帧。其他平台使用查表算法。普通 TCP 转发不执行 KCP 纠错。
 
 ## 二、Cargo 用法与产物目录
 
@@ -27,6 +24,7 @@
 | 档位 | 命令 | 原始产物目录（未指定 / 指定 `--target`） |
 |---|---|---|
 | `release` | `cargo build --release --locked -p frpx-server -p frpx-client` | `target/release/` / `target/<triple>/release/` |
+| `mips-default` | `cargo build --profile mips-default --locked --target <triple>` | `target/<triple>/mips-default/` |
 | `performance` | `cargo build --profile performance --locked -p frpx-server -p frpx-client` | `target/performance/` / `target/<triple>/performance/` |
 | `min-size` | `cargo build --profile min-size --locked -p frpx-server -p frpx-client` | `target/min-size/` / `target/<triple>/min-size/` |
 | `min-size-oz` | `cargo build --profile min-size-oz --locked -p frpx-server -p frpx-client` | `target/min-size-oz/` / `target/<triple>/min-size-oz/` |
@@ -37,13 +35,13 @@
 
 | rustc target | 资产平台名 `<platform>` | OpenWrt `DISTRIB_ARCH` | IPK `Architecture` | 可用档位 |
 |---|---|---|---|---|
-| `x86_64-unknown-linux-musl` | `linux-amd64` | `x86_64` | `x86_64` | `release` / `performance` / `min-size` |
+| `x86_64-unknown-linux-musl` | `linux-amd64` | `x86_64` | `x86_64` | `release` / `performance` |
 | `aarch64-unknown-linux-musl` | `linux-arm64` | `aarch64_*` | `aarch64_cortex-a53` | `release` / `performance` / `min-size` |
 | `armv7-unknown-linux-musleabihf` | `linux-arm-hf` | `arm_cortex-a*` 带 vfp / neon | `arm_cortex-a7_neon-vfpv4` | `release` / `performance` / `min-size` |
-| `mipsel-unknown-linux-musl` | `linux-mipsle` | `mipsel_24kc` | `mipsel_24kc` | `release` / `performance` / `min-size` / `min-size-oz` |
-| `mips-unknown-linux-musl` | `linux-mips` | `mips_24kc` | `mips_24kc` | `release` / `performance` / `min-size` / `min-size-oz` |
+| `mipsel-unknown-linux-musl` | `linux-mipsle` | `mipsel_24kc` | `mipsel_24kc` | `mips-default` / `performance` / `min-size` / `min-size-oz` |
+| `mips-unknown-linux-musl` | `linux-mips` | `mips_24kc` | `mips_24kc` | `mips-default` / `performance` / `min-size` / `min-size-oz` |
 
-`performance`、`min-size` 覆盖全部五行；`min-size-oz` 只覆盖最后两行。平台名固定用 `linux-mipsle`（不是 `mipsel`）、`linux-arm-hf`（不是 `armhf`）。Windows、Android 等不在本文的变体范围。
+`performance` 覆盖全部五行，`min-size` 适用于 ARM 和 MIPS；`min-size-oz` 只覆盖最后两行。平台名固定用 `linux-mipsle`（不是 `mipsel`）、`linux-arm-hf`（不是 `armhf`）。Windows、Android 等不在本文的变体范围。
 
 **tar.gz**：默认档是短名 `frpx-<platform>.tar.gz`，即 `frpx-linux-amd64.tar.gz`、`frpx-linux-arm64.tar.gz`、`frpx-linux-arm-hf.tar.gz`、`frpx-linux-mipsle.tar.gz`、`frpx-linux-mips.tar.gz`。其他档位是：
 
@@ -88,15 +86,9 @@ variant ∈ { performance, min-size, min-size-oz }
 - 条件里的“更小”只比较**同一个二进制压缩前后**，不比较 `min-size` 与 `release`，也不比较 `-Oz` 与 `-Os`。`min-size` 里没有被替换的二进制仍是原样的 `-Os` 产物；即使替换成功，也不保证比默认包小。
 - `upx -t` 只验证压缩数据可完整还原；本步骤不运行压缩后的二进制，更不代表目标路由器上的性能或兼容性已验证。UPX 下载包的 SHA-256 校验和 `upx -t` 是两件事。
 
-## 五、性能、体积与内存权衡
+## 五、性能与体积
 
-**`performance`**：全局 O3 可能让计算密集路径（加密、压缩、转发循环）受益，但默认 `release` 已把热点包设为 O3，差别主要在其余 crate；更激进的优化也可能增大代码体积。没有新档位的实测数字，不能承诺相对默认一定更快。相比体积档，它没有 UPX 解压开销。
-
-**`min-size` / `min-size-oz`**：降低了原热点包的优化级别，可能减少磁盘占用，但 AES-GCM、v1 CFB 等热点吞吐可能下降。`-Oz`（Rust `opt-level="z"`，对应 LLVM `-Oz` 语义档）比 `-Os` 更激进地偏向体积；Rust 的 `s` 与 `z` 都已关闭循环向量化，但不同后端/目标上的字节数仍不保证单调。在计算能力弱、缓存小的 MIPS 设备上更应关注实际吞吐；`-Os` / `-Oz` 都不保证相对默认或彼此一定更小、更快。`min-size-oz` 不是默认升级项，只有目标设备确实需要极限体积且能接受取舍时才选。
-
-**UPX**：压缩成功时减少的是可执行文件的磁盘字节，启动时要把程序解压到内存，增加启动 CPU 与延迟；`--lzma` 通常比 UPX 默认的 NRV 解压更慢。Linux ELF 解压后的代码不再像普通 ELF 那样按文件页在多进程间共享，常驻内存（RSS）可能高于未压缩版本，解压峰值也需要余量。长期驻留的守护进程只在启动时付一次解压成本，但内存占用会持续；配置多个实例时更应实测。tar.gz / IPK 本身已经压缩，最终下载包不一定等比例缩小。不能把 UPX 描述为省内存。
-
-旧 [QUALITY.md](../QUALITY.md) 中的体积和吞吐表来自默认 `release` 的历史测量，不是这三个新档位或 UPX 的实测结论。新档位缺少实测时，不引用旧数字代替，也不把“采用体积优化”写成“已证实更小”。
+选择 `min-size` 时，建议在目标设备上同时测量安装体积、启动时间和持续吞吐量。UPX 会增加启动时的解压开销。
 
 ## 六、qemu、musl 与 OpenWrt 边界
 

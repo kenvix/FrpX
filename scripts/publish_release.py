@@ -9,6 +9,11 @@ import sys
 import time
 
 RELEASE_NOTES = {
+    "v1.4.2": (
+        "FrpX 1.4.2 默认以全局 O3 构建 x86、x64 和 ARM 程序。Linux x64 和 ARM 的 performance 包与默认包使用同一份二进制文件。"
+        "Linux ARM 和 Android ARM64 另提供 min-size 版，MIPS 保留原有选项。\n\n"
+        "KCP 纠错会在运行时选择 AVX-512BW、AVX2 或通用实现。Snappy 帧校验支持 SSE4.2 和 ARM64 CRC 扩展。旧处理器无需单独下载兼容版。"
+    ),
     "v1.1.0": (
         "FrpX 首个正式版本。支持 Nginx 动态网站注册与 HoneyPot 共享封禁表。"
         "各平台的软件包构建完成后会依次发布到此处。"

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """打包 Android 交付物：`frpx-android.zip`（文件名不带版本号，与桌面包一致）。
 
-包内结构（二进制改名成官方风格 `frps` / `frpc`，与桌面版一致）：
+使用 `--arm-min-size` 时，从 `min-size` 目录打包 ARM64 程序，生成 `frpx-android-arm64-min-size.zip`。
+
+默认包包含以下文件。
 
 ```
 frpx-android-aarch64/frps    frps 的 aarch64 构建
@@ -117,6 +119,7 @@ def main() -> int:
         action="store_true",
         help="不再往 dist/release 复制一份（CI 上那里没有意义）",
     )
+    ap.add_argument("--arm-min-size", action="store_true", help="单独打包 ARM64 体积优化版")
     args = ap.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -125,16 +128,19 @@ def main() -> int:
     target = cargo_target_dir()
     log(f"版本 {ver}，源产物目录 {target}")
 
-    stage = out / "stage"
+    profile = "min-size" if args.arm_min_size else "release"
+    stage = out / ("stage-arm-min-size" if args.arm_min_size else "stage")
     if stage.exists():
         shutil.rmtree(stage)
 
     real: dict[str, Path] = {}
     for arch, triple in ARCHS:
+        if args.arm_min_size and arch != "aarch64":
+            continue
         d = stage / f"frpx-android-{arch}"
         d.mkdir(parents=True)
         for dst, src in BINS:
-            s = target / triple / "release" / src
+            s = target / triple / profile / src
             if not s.is_file():
                 raise SystemExit(f"缺少产物：{s}\n  先按脚本开头的命令编译该 target")
             shutil.copy2(s, d / dst)
@@ -146,7 +152,7 @@ def main() -> int:
         raise SystemExit("缺少 README-ANDROID.md，找过：" + ", ".join(str(p) for p in README_CANDIDATES))
     shutil.copy2(readme, stage / "README-ANDROID.md")
 
-    zip_path = out / "frpx-android.zip"
+    zip_path = out / ("frpx-android-arm64-min-size.zip" if args.arm_min_size else "frpx-android.zip")
     if zip_path.exists():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

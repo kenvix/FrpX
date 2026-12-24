@@ -601,33 +601,9 @@ fn truncated_snappy_eof(remaining: usize) -> io::Error {
     ))
 }
 
-/// CRC-32C（Castagnoli）查表。`snap` 1.1.2 的 crc32 模块是私有的，
-/// 这里按标准反射多项式实现，避免为几十行代码额外加一个依赖。
-const fn crc32c_table() -> [u32; 256] {
-    const POLY: u32 = 0x82F6_3B78;
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { (c >> 1) ^ POLY } else { c >> 1 };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-const CRC32C_TABLE: [u32; 256] = crc32c_table();
-
-fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc = CRC32C_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
+#[path = "snappy_crc.rs"]
+mod snappy_crc;
+use snappy_crc::crc32c;
 
 /// Snappy framing 规定的 masked CRC-32C：
 /// `((crc >> 15) | (crc << 17)) + 0xa282ead8`（wrapping）。

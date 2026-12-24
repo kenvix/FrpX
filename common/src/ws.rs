@@ -1,11 +1,6 @@
 //! WebSocket（RFC 6455）最小实现 —— 只做 frp 传输需要的那部分。
 //!
-//! # 为什么手写而不是引 `tokio-tungstenite`
-//!
-//! 我们要的功能只有两件：把一条已经建立的 TCP/TLS 连接**升级**成 WebSocket，
-//! 以及把字节流按帧读写。`tokio-tungstenite` 会带进 `httparse` / `http` /
-//! `byteorder` / `utf-8` 一整套依赖，而 release profile 是 `lto + opt-level=s`，
-//! 为一个 300 行的状态机付这个体积代价不划算。
+//! 在已建立的 TCP 或 TLS 连接上完成协议升级，并按帧读写二进制数据。
 //!
 //! # 与官方 frp 的兼容点
 //!

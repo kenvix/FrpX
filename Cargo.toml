@@ -3,7 +3,7 @@ resolver = "2"
 members = ["common", "server", "client"]
 
 [workspace.package]
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 rust-version = "1.89"
 authors = ["FrpX contributors"]
@@ -17,7 +17,7 @@ repository = "https://github.com/kenvix/FrpX"
 #   default-features 覆盖。server/client 在各自的 default feature 列表里
 #   逐项转发 nlink/vnet/kcp/pprof，默认构建的行为保持不变；这样
 #   `--no-default-features` 才会真正关掉 frpx-common 的可选能力。
-frpx-common = { path = "common", version = "1.4.1", default-features = false }
+frpx-common = { path = "common", version = "1.4.2", default-features = false }
 
 # 外部依赖（统一在此处锁定版本，保证各 crate 一致）
 # frp v2 控制通道加密，对应官方 go 实现的 HKDF-SHA256 + AES-256-GCM
@@ -141,170 +141,56 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "registry", "std"] }
 
-# release 优化：默认体积优先（opt-level="z"）+ 全量 LTO，降低二进制体积与常驻内存。
-# round 22 实测（提交前 HEAD 7e88a13、Windows x86_64、rustc 1.100.1）：默认 profile
-# 在统一 aws-lc-rs 前为 7,268,864 / 5,874,688 B，去掉重复的 ring 后为
-# 6,909,952 / 5,587,968 B（-358,912 / -286,720 B，-4.94% / -4.88%）；仍比
-# round 11 的包级 3 值大 9.4% / 9.0%（aws-lc-rs + 新 rustc）。z / 全局 3 两档
-# 没有在新工具链上重测。
-# 以下 round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0）与 round 12 复测
-# （同一批二进制；3 批复测 + 4 轮交错，每格 10 样本合并中位数）仍用于 profile 对比：
-#   * 全局 opt-level = 3：frpx-server 5,770,752 -> 9,232,384 B（+60.0%）、
-#     frpx-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环 v1 加密中继
-#     tcpMux 开/关相对 z 约 +8.8% / +16.6%（不是单批的 +18–38%）。
-#   * 包级 opt-level = 3（frpx-common + 加密依赖）：+9.5% / +11.6%；v1 加密中继
-#     tcpMux 开/关相对 z 为 −2.6% / −2.2%（10 样本合并，属噪声内）。
-#     它的强证据是 v2/AES-GCM 内存微基准：AeadWriter::seal 236 -> 596–621 MiB/s
-#     （约 2.5×），raw AES-256-GCM 273 -> 393–409 MiB/s（+47%）；v1 CFB 复测
-#     480–507 -> 529–532 MiB/s（此前“低于 z”是单次噪声）。bench_relay.py 只测
-#     v1/CFB，v2/AES-GCM 的端到端尚无测试。
-# 因此保留 "z" 作为整体默认，只对热点 crate 做包级提级：体积代价小，AEAD 微基准
-# 收益明确，v1 端到端与 z 持平。若更看重加密吞吐且不介意 +48–60% 体积，可把默认
-# 改成 "3"（v1 端到端约再 +9–17%）。噪声与原始数字见 QUALITY.md。
+# Portable binaries select CPU-specific kernels at runtime.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
 
-# 热点在 frpx-common：v1 CFB、v2 AES-GCM 封装、ProxyStream 与 relay 代码。
-# server / client 及其余依赖继续按 z 编译，以控制产物体积。
-[profile.release.package.frpx-common]
-opt-level = 3
-
-# 只提 frpx-common 不够：AES-GCM/AES-NI 与 Snappy 的底层实现仍按 z 编译时，
-# raw AES-256-GCM 只有约 1.5x（全局 3 时约 7.3x）。这里显式提级这些依赖。
-[profile.release.package.aes]
-opt-level = 3
-
-[profile.release.package.aes-gcm]
-opt-level = 3
-
-[profile.release.package.ghash]
-opt-level = 3
-
-[profile.release.package.polyval]
-opt-level = 3
-
-[profile.release.package.ctr]
-opt-level = 3
-
-[profile.release.package.aead]
-opt-level = 3
-
-[profile.release.package.universal-hash]
-opt-level = 3
-
-[profile.release.package.snap]
-opt-level = 3
-
-# ---------------------------------------------------------------------------
-# 可选发布配置：性能优先 / 体积优先 / MIPS 极限体积
-# ---------------------------------------------------------------------------
-# 默认 `release` 保持不变：全局体积优先（"z"），热点中继 / 加密依赖用 3。
-# 下列 profile 供不同部署取舍；`--profile <name>` 的产物位于
-# target/<triple>/<name>/。
-#
-# * performance：性能优先。所有 crate 统一 O3（九条显式覆盖防止将来继承偏移），
-#   保留 release 的 fat LTO、codegen-units=1、panic=abort 与 strip。
-# * min-size：体积优先（ARMv7 / ARMv8 / OpenWrt）。所有 crate（含依赖）
-#   统一 -Os，不沿用默认 release 中热点依赖的 O3 覆盖。发布流水线仅在
-#   UPX 实测能进一步减小二进制且校验通过时，才发布压缩后的版本。
-# * min-size-oz：MIPS 专属极限体积。所有 crate 统一 -Oz；同样在 UPX
-#   确有收益且校验通过时才采用压缩产物。
 [profile.performance]
 inherits = "release"
-opt-level = 3
-
-[profile.performance.package.frpx-common]
-opt-level = 3
-
-[profile.performance.package.aes]
-opt-level = 3
-
-[profile.performance.package.aes-gcm]
-opt-level = 3
-
-[profile.performance.package.ghash]
-opt-level = 3
-
-[profile.performance.package.polyval]
-opt-level = 3
-
-[profile.performance.package.ctr]
-opt-level = 3
-
-[profile.performance.package.aead]
-opt-level = 3
-
-[profile.performance.package.universal-hash]
-opt-level = 3
-
-[profile.performance.package.snap]
-opt-level = 3
 
 [profile.min-size]
 inherits = "release"
-opt-level = "s"
-
-[profile.min-size.package.frpx-common]
-opt-level = "s"
-
-[profile.min-size.package.aes]
-opt-level = "s"
-
-[profile.min-size.package.aes-gcm]
-opt-level = "s"
-
-[profile.min-size.package.ghash]
-opt-level = "s"
-
-[profile.min-size.package.polyval]
-opt-level = "s"
-
-[profile.min-size.package.ctr]
-opt-level = "s"
-
-[profile.min-size.package.aead]
-opt-level = "s"
-
-[profile.min-size.package.universal-hash]
-opt-level = "s"
-
-[profile.min-size.package.snap]
 opt-level = "s"
 
 [profile.min-size-oz]
 inherits = "release"
 opt-level = "z"
 
-[profile.min-size-oz.package.frpx-common]
+# Preserve the mixed size/speed profile for the default MIPS packages.
+[profile.mips-default]
+inherits = "release"
 opt-level = "z"
 
-[profile.min-size-oz.package.aes]
-opt-level = "z"
+[profile.mips-default.package.frpx-common]
+opt-level = 3
 
-[profile.min-size-oz.package.aes-gcm]
-opt-level = "z"
+[profile.mips-default.package.aes]
+opt-level = 3
 
-[profile.min-size-oz.package.ghash]
-opt-level = "z"
+[profile.mips-default.package.aes-gcm]
+opt-level = 3
 
-[profile.min-size-oz.package.polyval]
-opt-level = "z"
+[profile.mips-default.package.ghash]
+opt-level = 3
 
-[profile.min-size-oz.package.ctr]
-opt-level = "z"
+[profile.mips-default.package.polyval]
+opt-level = 3
 
-[profile.min-size-oz.package.aead]
-opt-level = "z"
+[profile.mips-default.package.ctr]
+opt-level = 3
 
-[profile.min-size-oz.package.universal-hash]
-opt-level = "z"
+[profile.mips-default.package.aead]
+opt-level = 3
 
-[profile.min-size-oz.package.snap]
-opt-level = "z"
+[profile.mips-default.package.universal-hash]
+opt-level = 3
+
+[profile.mips-default.package.snap]
+opt-level = 3
 
 # ---------------------------------------------------------------------------
 # Vendored patch: rustls 0.23.46 (see third_party/rustls/FRPX-PATCH.md)

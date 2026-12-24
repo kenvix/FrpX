@@ -34,6 +34,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+#[path = "fec_simd.rs"]
+mod fec_simd;
+
 /// 每组的数据分片数（kcp-go `ListenWithOptions(..., 10, 3)` 的第一个参数）。
 pub const DATA_SHARDS: usize = 10;
 /// 每组的校验分片数。
@@ -97,7 +100,7 @@ const fn build_log() -> [u8; 256] {
 
 /// GF(2^8) 乘法。
 #[inline]
-fn gf_mul(a: u8, b: u8) -> u8 {
+const fn gf_mul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         0
     } else {
@@ -284,9 +287,7 @@ impl ShardGroup {
                     continue;
                 }
                 let src = self.shards[slot].as_ref().expect("available 里必为 Some");
-                for (dst, &b) in out.iter_mut().zip(src.iter()) {
-                    *dst ^= gf_mul(coeff, b);
-                }
+                fec_simd::apply(&mut out, src, coeff);
             }
             recovered.push(out);
         }
@@ -584,9 +585,7 @@ impl FecEncoder {
                     continue;
                 }
                 let src = &self.pending[j][FEC_HEADER_SIZE..];
-                for (dst, &b) in parity[FEC_HEADER_SIZE..].iter_mut().zip(src.iter()) {
-                    *dst ^= gf_mul(*coeff, b);
-                }
+                fec_simd::apply(&mut parity[FEC_HEADER_SIZE..], src, *coeff);
             }
             out.push(parity);
         }

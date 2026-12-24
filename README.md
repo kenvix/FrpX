@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.1-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.2-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -60,7 +60,7 @@ bilaterally, and fully reversible — zero impact on official frp. See
 
 ### Option 1: crates.io (recommended for Rust users)
 
-The three `frpx-*` crates use workspace version `1.4.1` and are **not yet
+The three `frpx-*` crates use workspace version `1.4.2` and are **not yet
 published on crates.io**; they will become available after the release is
 published there. Until then, download the binaries from
 [Releases](https://github.com/kenvix/FrpX/releases) (Option 2). Once the
@@ -87,7 +87,7 @@ The crates.io and docs.rs links below go live after publication.
 | **frpx-client** | Client executable (equivalent to official `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **Version and availability**: `frpx-*` are new crate names and are not yet
-> published on crates.io; they use workspace version `1.4.1`. Releases before
+> published on crates.io; they use workspace version `1.4.2`. Releases before
 > 1.4.0 used the `nfrp-*` crate names, which remain on crates.io (latest
 > `0.7.11`). For reproducible artifacts, use
 > [Option 2: download binaries](#option-2-download-binaries).
@@ -338,7 +338,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-On Linux, 2812 automated tests passed, including real QUIC stack handshakes, end-to-end
+On Linux, 2815 automated tests passed, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -369,25 +369,15 @@ Requires Rust 1.89+. Windows uses the MSVC toolchain.
 You can also download a release package; the binaries inside are named `frps` /
 `frpc`, matching upstream.
 
-**Build profiles (five Linux/OpenWrt release targets):**
+**Build profiles**
 
-| Profile | Optimization | UPX |
-|---|---|---|
-| `release` (default) | global `z`; hot crates at `3` | No |
-| `performance` | global `3` (O3) | No |
-| `min-size` | global `s` (-Os) | Conditional |
-| `min-size-oz` (MIPS / MIPSLE only) | global `z` (-Oz) | Conditional |
+The default x86, x64 and ARM binaries use global O3. On Linux x64 and ARM,
+the `performance` packages contain the same binaries as the default packages.
+ARM also offers `min-size` (-Os). MIPS retains its mixed default, O3, -Os and
+-Oz variants. Size builds use UPX only if packing succeeds and saves space.
 
-`release`, `performance`, and `min-size` cover all five Linux/OpenWrt targets;
-`min-size-oz` is available only for MIPS and MIPSLE. Windows and Android are
-outside this variant scope. `min-size` and `min-size-oz` use UPX only when
-compression succeeds, `upx -t` passes, and the result is strictly smaller; the
-two binaries are judged independently. UPX-compressed binaries self-extract on
-every startup, adding startup CPU time and latency, and their resident memory
-may rise. These profiles have no new measured performance, size, or memory
-figures yet; none is guaranteed faster, smaller, or lighter than `release`. See
-[docs/build-profiles.md](docs/build-profiles.md) for naming, selection
-guidance, and verification boundaries.
+KCP selects AVX-512BW, AVX2 or portable error correction at runtime. Snappy
+uses hardware CRC32C when available. See [build profiles](docs/build-profiles.md).
 
 ### Server (public host)
 
@@ -942,18 +932,14 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 
 ## Quality assurance
 
-<!-- test-ignored: windows=16 linux=13 -->
+<!-- test-ignored: windows=18 linux=15 -->
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2812 passed / 0 failed / 13 ignored (Linux)
+cargo test --workspace                                  # 2815 passed / 0 failed / 15 ignored (Linux)
 ```
 
-The ignored count differs by platform: Windows has 16 (3 Wintun device tests
-that need administrator rights and `wintun.dll`, three manual microbenchmarks
-`bench_vhost_lookup`, VNet frame-cursor and HTTP fixed-relay, plus 10 doc
-examples marked `ignore`); Linux has 13 (the microbenchmarks plus the 10 doc
-examples). None of them are broken tests.
+Linux skips five manual benchmarks and ten documentation examples. Windows also skips three Wintun device tests that require administrator privileges and `wintun.dll`.
 
 CI runs the same three gates on every push / PR, plus the full test suite on
 three operating systems, cross-builds for three musl targets, and an end-to-end

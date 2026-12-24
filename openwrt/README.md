@@ -8,27 +8,23 @@
 |---|---|---|---|
 | `aarch64_*` | `frpx-linux-arm64.tar.gz` | aarch64-unknown-linux-musl | `performance`、`min-size` |
 | `arm_cortex-a*` 带 vfp / neon | `frpx-linux-arm-hf.tar.gz` | armv7-unknown-linux-musleabihf | `performance`、`min-size` |
-| `x86_64` | `frpx-linux-amd64.tar.gz` | x86_64-unknown-linux-musl | `performance`、`min-size` |
+| `x86_64` | `frpx-linux-amd64.tar.gz` | x86_64-unknown-linux-musl | `performance` |
 | `mipsel_24kc` | `frpx-linux-mipsle.tar.gz` | mipsel-unknown-linux-musl | `performance`、`min-size`、`min-size-oz` |
 | `mips_24kc` | `frpx-linux-mips.tar.gz` | mips-unknown-linux-musl | `performance`、`min-size`、`min-size-oz` |
 
 ## 档位与产物怎么选
 
-| 档位 | 编译口径 | UPX | 资产示例（ARMv8 / MIPSLE） |
+| 档位 | 优化级别 | UPX | 资产示例（ARMv8 / MIPSLE） |
 |---|---|---|---|
-| `release` | 全局 `z`，热点包覆盖 `3`；保持原行为 | 否 | `frpx-linux-arm64.tar.gz`、`frpx_<version>_aarch64_cortex-a53.ipk` |
+| `release` | x64、ARM 使用全局 O3，MIPS 使用混合优化 | 否 | `frpx-linux-arm64.tar.gz`、`frpx_<version>_aarch64_cortex-a53.ipk` |
 | `performance` | 全局 O3，性能优先 | 否 | `frpx-performance-linux-arm64.tar.gz`、`frpx-performance_<version>_aarch64_cortex-a53.ipk` |
-| `min-size` | 全局 `-Os`，原热点包覆盖也降为 `s` | 有条件 | `frpx-min-size-linux-arm64.tar.gz`、`frpx-min-size_<version>_aarch64_cortex-a53.ipk` |
+| `min-size` | ARM 和 MIPS 使用全局 `-Os` | 有条件 | `frpx-min-size-linux-arm64.tar.gz`、`frpx-min-size_<version>_aarch64_cortex-a53.ipk` |
 | `min-size-oz` | 全局 `-Oz`，仅 MIPS / MIPSLE | 有条件 | `frpx-min-size-oz-linux-mipsle.tar.gz`、`frpx-min-size-oz_<version>_mipsel_24kc.ipk` |
 
 变体 tar 统一为 `frpx-<variant>-<platform>.tar.gz`，默认短名仍是 `frpx-<platform>.tar.gz`。IPK 文件名是 `<package>_<version>_<arch>.ipk`：默认 `package=frpx`，变体为 `frpx-<variant>`。`min-size-oz` 只存在 `frpx-min-size-oz-linux-mipsle.tar.gz` 与 `frpx-min-size-oz-linux-mips.tar.gz`，其他架构没有对应的 tar 或 ipk。
 
-怎么选：
+x86_64 和 ARM 的默认包与 `performance` 包使用同一份高性能程序。ARM 和 MIPS 设备如需节省闪存空间，可选择 `min-size`。MIPS 还提供 `min-size-oz`。
 
-- 想沿用原行为、原脚本和短文件名：选 `release`。
-- 更在意吞吐与延迟、空间相对宽裕：试 `performance`。它不做 UPX，没有启动解压开销。
-- 闪存或安装包空间紧，愿意尝试体积优先：ARMv7、ARMv8、OpenWrt x86_64 与 MIPS 都可选 `min-size`。
-- 仅 MIPS / MIPSLE：可再考虑 `min-size-oz`。它与 `min-size` 二选一，不保证一定更小或更快。
 
 **注意**：新档位尚无 ARMv7 / ARMv8 / MIPS 真机性能或内存实测，不能保证比默认更小或更快。`min-size`、`min-size-oz` 降低了原热点包的优化级别，可能牺牲 AES-GCM、v1 CFB 等热点吞吐；`-Os`、`-Oz` 都不保证相对默认或彼此必然更小。
 

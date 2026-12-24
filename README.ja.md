@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.1-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.2-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 
 ### 方法 1: crates.io（Rust ユーザーに推奨）
 
-3 つの `frpx-*` クレートはワークスペースバージョン `1.4.1` を使用しており、
+3 つの `frpx-*` クレートはワークスペースバージョン `1.4.2` を使用しており、
 **crates.io にはまだ公開されていません**。リリースが crates.io に公開された
 後に利用可能になります。それまでは
 [Releases](https://github.com/kenvix/FrpX/releases) からバイナリを取得してください
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **バージョンと提供状況**: `frpx-*` は新しいクレート名で、crates.io には
-> まだ公開されていません。ワークスペースバージョンは `1.4.1` です。
+> まだ公開されていません。ワークスペースバージョンは `1.4.2` です。
 > 1.4.0 より前のリリースは `nfrp-*` というクレート名を使用しており、こちらは
 > crates.io に残っています（最新は `0.7.11`）。再現可能な成果物が必要なら
 > [方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード) を使ってください。
@@ -303,7 +303,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-Linux で自動テスト 2812 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+Linux で自動テスト 2815 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -332,24 +332,13 @@ Rust 1.89 以上が必要です。Windows では MSVC ツールチェーンを�
 リリースパッケージをダウンロードすることもできます。内部のバイナリ名は
 `frps` / `frpc` で公式と同じです。
 
-**ビルドプロファイル（Linux / OpenWrt の 5 リリースターゲット）:**
+**ビルドプロファイル**
 
-| プロファイル | 最適化 | UPX |
-|---|---|---|
-| `release`（既定） | グローバル `z`、ホットクレートは `3` | なし |
-| `performance` | グローバル `3`（O3） | なし |
-| `min-size` | グローバル `s`（-Os） | 条件付き |
-| `min-size-oz`（MIPS / MIPSLE のみ） | グローバル `z`（-Oz） | 条件付き |
-
-`release`・`performance`・`min-size` は 5 つの Linux / OpenWrt ターゲットすべてが
-対象で、`min-size-oz` は MIPS / MIPSLE のみです。Windows と Android はこの
-バリアントの対象外です。`min-size` と `min-size-oz` が UPX を使うのは、圧縮成功・
-`upx -t` 通過・元より厳密に小さい、の 3 条件を満たした場合だけで、2 つの
-バイナリは個別に判定されます。UPX 圧縮されたバイナリは起動のたびに自己解凍する
-ため、起動時の CPU 時間と遅延が増え、常駐メモリが増える可能性があります。
-新しいプロファイルの性能・サイズ・メモリはまだ実測されておらず、`release` より
-速い・小さい・省メモリとは保証できません。命名、選び方、検証範囲は
-[docs/build-profiles.md](docs/build-profiles.md) を参照してください。
+x86、x64、ARM の標準ビルドには全体に O3 を適用します。Linux x64 と ARM の
+`performance` パッケージには標準版と同じ実行ファイルが含まれます。ARM では
+`min-size`（-Os）も選べます。MIPS では従来の標準版、O3、-Os、-Oz を提供します。
+KCP の誤り訂正では、実行時に AVX-512BW、AVX2、汎用処理のいずれかを選択します。
+[ビルド設定](docs/build-profiles.md)
 
 ### サーバー（公開ホスト）
 
@@ -875,17 +864,14 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 
 ## 品質保証
 
-<!-- test-ignored: windows=16 linux=13 -->
+<!-- test-ignored: windows=18 linux=15 -->
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2812 通過 / 0 失敗 / 13 ignored（Linux）
+cargo test --workspace                                  # 2815 通過 / 0 失敗 / 15 ignored（Linux）
 ```
 
-ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
-`wintun.dll` が必要な Wintun テスト 3 件、手動マイクロベンチ `bench_vhost_lookup`・
-VNet フレームカーソル・HTTP 定長リレー各 1 件、`ignore` 指定のドキュメント例 10 件）、
-Linux は 13 件（マイクロベンチとドキュメント例）です。壊れたテストを飛ばしているのではありません。
+Linux では手動ベンチマーク 5 件とドキュメントの例 10 件を省略します。Windows ではさらに、管理者権限と `wintun.dll` が必要な Wintun テスト 3 件を省略します。
 
 CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 つの OS での
 全テスト、3 つの musl ターゲットへのクロスビルド、エンドツーエンドの

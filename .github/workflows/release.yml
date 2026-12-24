@@ -96,11 +96,18 @@ jobs:
         if: matrix.ipk_arch != ''
         run: python scripts/build_ipk.py --bin-dir target/${{ matrix.target }}/release --arch ${{ matrix.ipk_arch }} --out .
 
+      - name: Package performance aliases from the same optimized binaries
+        if: matrix.ipk_arch != ''
+        run: |
+          python scripts/release.py pack --target ${{ matrix.platform }}:target/${{ matrix.target }}/release --variant performance --out .
+          python scripts/build_ipk.py --bin-dir target/${{ matrix.target }}/release --arch ${{ matrix.ipk_arch }} --package-name frpx-performance --out .
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: |
             ${{ matrix.asset }}
+            frpx-performance-*.tar.gz
             *.ipk
           if-no-files-found: error
 
@@ -109,6 +116,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/publish_release.py ${{ matrix.asset }} ${{ matrix.ipk_arch }}
+
+      - name: Publish performance aliases
+        if: ${{ !inputs.dry_run && matrix.ipk_arch != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py --assets frpx-performance-${{ matrix.platform }}.tar.gz frpx-performance_*_${{ matrix.ipk_arch }}.ipk
 
   build-mips:
     name: ${{ matrix.name }}
@@ -159,7 +172,7 @@ jobs:
           echo "SDK_BIN=$(dirname "$(realpath "$GCC")")" >> "$GITHUB_ENV"
           echo "STAGING_DIR=$PWD/sdk/staging_dir" >> "$GITHUB_ENV"
 
-      - name: build --release (-Zbuild-std)
+      - name: build --profile mips-default (-Zbuild-std)
         env:
           CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.gcc_prefix }}-gcc
           CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.gcc_prefix }}-gcc
@@ -172,7 +185,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$SDK_BIN:$PATH"
-          cargo +nightly build --release --workspace \
+          cargo +nightly build --profile mips-default --workspace \
             -Z build-std=std,panic_abort \
             --target ${{ matrix.target }} \
             -p frpx-server -p frpx-client
@@ -182,18 +195,18 @@ jobs:
         run: |
           import re, subprocess
           for name in ("frpx-server", "frpx-client"):
-              path = f"target/${{ matrix.target }}/release/{name}"
+              path = f"target/${{ matrix.target }}/mips-default/{name}"
               elf = subprocess.check_output(["file", "-b", path], text=True)
               if not (re.search("ELF 32-bit .*MIPS", elf) and
                       re.search("statically linked|static-pie|interpreter /lib/ld-musl-", elf)):
                   raise SystemExit(f"{path}: {elf}")
 
       - name: Package archive
-        run: python scripts/release.py pack --target ${{ matrix.platform }}:target/${{ matrix.target }}/release --out .
+        run: python scripts/release.py pack --target ${{ matrix.platform }}:target/${{ matrix.target }}/mips-default --out .
 
       - name: Package OpenWrt
         if: matrix.ipk_arch != ''
-        run: python scripts/build_ipk.py --bin-dir target/${{ matrix.target }}/release --arch ${{ matrix.ipk_arch }} --out .
+        run: python scripts/build_ipk.py --bin-dir target/${{ matrix.target }}/mips-default --arch ${{ matrix.ipk_arch }} --out .
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -209,14 +222,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/publish_release.py ${{ matrix.asset }} ${{ matrix.ipk_arch }}
 
-  # ---------------------------------------------------------------------------
-  # 可选构建变体（仅正常发版；mips_only 是给历史 tag 补包，不重建变体）
-  #   performance   全局 O3，注重性能，不做 UPX。
-  #   min-size      全局 -Os，注重体积；仅当 UPX 实测更小且通过校验才压缩。
-  # ARMv7 / ARMv8 / OpenWrt x86_64、MIPS 均提供 performance 与 min-size；
-  # 仅 MIPS / MIPSLE 另外提供 min-size-oz（全局 -Oz，同样条件启用 UPX）。
-  # 默认 release 资产仍由上面的 build/build-mips 产出，短名完全兼容。
-  # ---------------------------------------------------------------------------
+  # ARM size builds use a separate profile. Performance packages reuse release binaries.
   variants-linux:
     if: ${{ !inputs.mips_only }}
     name: variant-${{ matrix.variant }}-${{ matrix.platform }}
@@ -225,38 +231,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: performance
-            profile: performance
-            compress: false
-            platform: linux-amd64
-            target: x86_64-unknown-linux-musl
-            ipk_arch: x86_64
-            package: frpx-performance
-            asset: frpx-performance-linux-amd64.tar.gz
-          - variant: performance
-            profile: performance
-            compress: false
-            platform: linux-arm64
-            target: aarch64-unknown-linux-musl
-            ipk_arch: aarch64_cortex-a53
-            package: frpx-performance
-            asset: frpx-performance-linux-arm64.tar.gz
-          - variant: performance
-            profile: performance
-            compress: false
-            platform: linux-arm-hf
-            target: armv7-unknown-linux-musleabihf
-            ipk_arch: arm_cortex-a7_neon-vfpv4
-            package: frpx-performance
-            asset: frpx-performance-linux-arm-hf.tar.gz
-          - variant: min-size
-            profile: min-size
-            compress: true
-            platform: linux-amd64
-            target: x86_64-unknown-linux-musl
-            ipk_arch: x86_64
-            package: frpx-min-size
-            asset: frpx-min-size-linux-amd64.tar.gz
           - variant: min-size
             profile: min-size
             compress: true
@@ -525,24 +499,31 @@ jobs:
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$BIN/x86_64-linux-android${API}-clang"
           cargo build --locked --release --target aarch64-linux-android -p frpx-server -p frpx-client
           cargo build --locked --release --target x86_64-linux-android  -p frpx-server -p frpx-client
+          cargo build --locked --profile min-size --target aarch64-linux-android -p frpx-server -p frpx-client
         timeout-minutes: 40
 
       - name: package (pack_android.py)
         # --out . 让产物落在 workspace 内，upload-artifact 才收得到
         # （默认输出目录是仓库上一层的 dist/android）。
-        run: python3 scripts/pack_android.py --out . --no-sync-release
+        run: |
+          python3 scripts/pack_android.py --out . --no-sync-release
+          python3 scripts/pack_android.py --out . --no-sync-release --arm-min-size
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android
-          path: frpx-android.zip
+          path: |
+            frpx-android.zip
+            frpx-android-arm64-min-size.zip
           if-no-files-found: error
 
       - name: Publish release assets
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/publish_release.py frpx-android.zip
+        run: |
+          python scripts/publish_release.py frpx-android.zip
+          python scripts/publish_release.py frpx-android-arm64-min-size.zip
 
   checksums:
     name: checksums + signature

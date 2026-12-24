@@ -3,8 +3,7 @@
 //! # 为什么不引 reqwest / hyper
 //!
 //! 需要的能力只有三件：GET 一个 JSON、POST 一个 form、走 http(s) 代理。
-//! 而 `reqwest` 会带进 hyper + tower + 一堆异步抽象，在 `lto + opt-level=s`
-//! 的 release profile 下体积代价很大，且这里没有连接池 / 重定向 / cookie 的需求。
+//! 这里无需连接池、重定向或 Cookie 管理。
 //! rustls 本来就在依赖里（frp 的 TLS 传输用它），复用它即可。
 //!
 //! # 覆盖范围与边界

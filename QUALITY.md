@@ -12,19 +12,19 @@ cargo test --workspace --locked
 
 ## 二、Linux 测试分布
 
-FrpX v1.4.1 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
+FrpX v1.4.2 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
 | 客户端单元测试 | 534 | 0 |
-| 公共库单元测试 | 1087 | 2 |
+| 公共库单元测试 | 1090 | 4 |
 | 服务端库单元测试 | 847 | 1 |
 | 服务端命令行单元测试 | 49 | 0 |
 | 集成测试 | 293 | 0 |
 | 文档示例 | 2 | 10 |
-| **合计** | **2812** | **13** |
+| **合计** | **2815** | **15** |
 
-<!-- test-ignored: windows=16 linux=13 -->
+<!-- test-ignored: windows=18 linux=15 -->
 
 ## 三、测试覆盖了什么
 
@@ -353,14 +353,16 @@ release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `pan
 round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 aws-lc-rs
 与当前 rustc，不是 ring 残留；z / 全局 3 两档没有在 1.100.1 上重测。
 
-结论：round-11 的 profile 对比里，全局 3 的体积代价 +48–60%，v1 加密端到端相对 z
-约 **+9–17%**（10 样本合并；单批复测 +8.9% / +27.3%），相对包级 3 约 +12–19%；
-回环明文没有稳定收益。按「体积优先」的产品目标，保留 `opt-level="z"` 作为整体
-默认，只给 `frpx-common` 与 `aes` / `aes-gcm` / `ghash` / `polyval` / `ctr` /
-`aead` / `universal-hash` / `snap` 设 `opt-level=3`（当时测得的体积 +9.5% /
-+11.6%；依据是 AES-GCM 微基准，不是 v1 E2E）。如果更看重加密吞吐，可以把默认改成
-`"3"` 并删掉包级表——按当时数据换来 v1 加密回环约 +9–17%（相对 z）与 raw GCM 约
-7.3–7.5×，代价是 +48–60% 体积。再改 profile 或热点代码后请按上述方法重测。
+上述数据来自历史版本。FrpX 1.4.2 的 x86、x64 和 ARM 默认包统一使用全局 O3，MIPS 默认包沿用混合优化。详见[构建配置](docs/build-profiles.md)。
+
+### 运行时指令集测试
+
+在支持 AVX2、AVX-512BW 和 SSE4.2 的 x86_64 主机上运行以下测试。每组测试取七轮中位数。KCP 测试覆盖全部 256 个纠错系数、非对齐内存和分片边界。Snappy 测试覆盖不同偏移和最长 64 KiB 的输入。
+
+```text
+cargo test --release -p frpx-common --lib benchmark_fec_simd_throughput -- --ignored --nocapture
+cargo test --release -p frpx-common --lib throughput_portable_vs_dispatched -- --ignored --nocapture
+```
 
 ### I/O 模型：默认 Tokio/mio；io_uring 是可选 Linux 裸 TCP 后端
 
